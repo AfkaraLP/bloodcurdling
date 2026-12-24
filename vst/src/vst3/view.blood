@@ -1,7 +1,5 @@
-/// The plugin's window as the host sees it: IPlugView, and the timer that keeps it alive.
-///
-/// On Linux the host owns the event loop. The view registers a timer with it, and every beat asks
-/// the plugin's editor to handle its input and draw.
+/// The plugin's window as the host sees it: IPlugView. A timer keeps it alive (see `clock.blood`),
+/// and every beat asks the plugin's editor to handle its input and draw.
 namespace vst.vst3
 
 extern service ViewSlots {
@@ -20,6 +18,7 @@ extern service ViewSlots {
     @c_symbol("vst_v_can_resize") fn can_resize() -> std.ffi.CFn<fn(Face) -> i32>
     @c_symbol("vst_v_constrain") fn constrain() -> std.ffi.CFn<fn(Face, u64) -> i32>
     @c_symbol("vst_v_timer") fn timer() -> std.ffi.CFn<fn(Face)>
+    @c_symbol("vst_v_scale") fn scale() -> std.ffi.CFn<fn(Face, f32) -> i32>
 }
 
 @derive(Copy)
@@ -34,17 +33,27 @@ priv struct View {
     stretches: bool
     /// The host's IPlugFrame. Hosts own it, and take it back with `setFrame(0)`.
     frame: u64
-    /// The host's IRunLoop while the window is open, held.
+    /// How much larger than usual the host's screen shows things.
+    scale: f32
+    /// What makes it tick while the window is open: the host's IRunLoop, held, or the system's timer.
     run_loop: u64
+    clock: u64
+    /// The host's window while ours is open.
+    parent: u64
     /// The editor's own handle while the window is open.
     open: u64
 }
 
 priv const VIEW_FACE: u64 = 16
 priv const TIMER_FACE: u64 = 32
-priv const VIEW_TABLE: u64 = 48
+priv const SCALE_FACE: u64 = 48
+priv const VIEW_TABLE: u64 = 64
 priv const TIMER_TABLE: u64 = VIEW_TABLE + 8 * 16
-priv const VIEW_SCRATCH: u64 = TIMER_TABLE + 8 * 4
+priv const SCALE_TABLE: u64 = TIMER_TABLE + 8 * 4
+priv const VIEW_SCRATCH: u64 = SCALE_TABLE + 8 * 4
+
+/// What this system's hosts call the kind of window they give.
+priv const PARENT_KIND: str = if std.os.target() is .Windows { "HWND" } else if std.os.target() is .MacOs { "NSView" } else { "X11EmbedWindowID" }
 
 /// Makes the window for the plugin at `owner`, not open yet. 0 if it has no editor.
 priv fn new_view(owner: u64) -> u64 needs { std.Unsafe, Mem, Code, ViewSlots } {
@@ -58,12 +67,14 @@ priv fn new_view(owner: u64) -> u64 needs { std.Unsafe, Mem, Code, ViewSlots } {
         vst.Link.of(vst.Desk.new(move m.board.share(), m.specs))
     }
     let .Some(link) = desk else { return 0 }
-    let v = View { owner, plugin, link, refs: 1, width, height, stretches, frame: 0, run_loop: 0, open: 0 }
+    let v = View { owner, plugin, link, refs: 1, width, height, stretches, frame: 0, scale: 1.0, run_loop: 0, clock: 0, parent: 0, open: 0 }
     poke<u64>(cell, std.hot.box_new_shared<View>(v))
     poke<u64>(cell + VIEW_FACE, cell + VIEW_TABLE)
     poke<u64>(cell + VIEW_FACE + 8, cell)
     poke<u64>(cell + TIMER_FACE, cell + TIMER_TABLE)
     poke<u64>(cell + TIMER_FACE + 8, cell)
+    poke<u64>(cell + SCALE_FACE, cell + SCALE_TABLE)
+    poke<u64>(cell + SCALE_FACE + 8, cell)
     let unknown = [ViewSlots.query().raw(), ViewSlots.retain().raw(), ViewSlots.release().raw()]
     let table = [
         ViewSlots.supports().raw(), ViewSlots.attached().raw(), ViewSlots.removed().raw(), ViewSlots.wheel().raw()
@@ -73,9 +84,11 @@ priv fn new_view(owner: u64) -> u64 needs { std.Unsafe, Mem, Code, ViewSlots } {
     for i in 0..3 {
         poke<u64>(cell + VIEW_TABLE + 8 * i, unknown[i])
         poke<u64>(cell + TIMER_TABLE + 8 * i, unknown[i])
+        poke<u64>(cell + SCALE_TABLE + 8 * i, unknown[i])
     }
     for i in 0..table.len() { poke<u64>(cell + VIEW_TABLE + 24 + 8 * i, table[i]) }
     poke<u64>(cell + TIMER_TABLE + 24, ViewSlots.timer().raw())
+    poke<u64>(cell + SCALE_TABLE + 24, ViewSlots.scale().raw())
     cell + VIEW_FACE
 }
 
@@ -113,11 +126,12 @@ priv fn send_edits(v: View) needs { std.Unsafe, Mem, Host } {
     }
 }
 
-priv fn close(cell: u64) needs { std.Unsafe, Mem, Host, Code } {
+priv fn close(cell: u64) needs { std.Unsafe, Mem, Host, Code, Clock } {
     let v = get(cell)
     if v.open == 0 { return }
     // First of all, so that a beat can't arrive in the middle.
-    put(cell, View { open: 0, run_loop: 0, ..v })
+    put(cell, View { open: 0, run_loop: 0, clock: 0, ..v })
+    stop_clock(cell, v.parent, v.clock)
     if v.run_loop != 0 {
         let _ = Host.ptr(method(v.run_loop, 6), v.run_loop, cell + TIMER_FACE)
         let _ = Host.unary(method(v.run_loop, 2), v.run_loop)
@@ -131,7 +145,7 @@ priv fn close(cell: u64) needs { std.Unsafe, Mem, Host, Code } {
     provide { std.Unsafe } {
         if iid == 0 || out == 0 { return BAD_ARGUMENT }
         let want = read_iid(iid)
-        let at = if want == VIEW || want == UNKNOWN { VIEW_FACE } else if want == TIMER { TIMER_FACE } else { 0 }
+        let at = if want == VIEW || want == UNKNOWN { VIEW_FACE } else if want == TIMER { TIMER_FACE } else if want == CONTENT_SCALE { SCALE_FACE } else { 0 }
         if at == 0 { poke<u64>(out, 0); return NO_INTERFACE }
         let v = get(f.cell)
         put(f.cell, View { refs: v.refs + 1, ..v })
@@ -147,7 +161,7 @@ priv fn close(cell: u64) needs { std.Unsafe, Mem, Host, Code } {
     }
 }
 @c_fn("vst_v_release") pub fn v_release(f: Face) -> u32 {
-    provide { std.Unsafe } { provide { Mem, Host, Code, Threads } {
+    provide { std.Unsafe } { provide { Mem, Host, Code, Threads, Clock } {
         let v = get(f.cell)
         if v.refs > 1 { put(f.cell, View { refs: v.refs - 1, ..v }); return v.refs - 1 }
         close(f.cell)
@@ -159,38 +173,58 @@ priv fn close(cell: u64) needs { std.Unsafe, Mem, Host, Code } {
     } }
 }
 @c_fn("vst_v_supports") pub fn v_supports(f: Face, kind: u64) -> i32 {
-    provide { std.Unsafe } { if kind != 0 && peek_text(kind, 64) == "X11EmbedWindowID" { OK } else { FALSE } }
+    provide { std.Unsafe } { if kind != 0 && peek_text(kind, 64) == PARENT_KIND { OK } else { FALSE } }
 }
 @c_fn("vst_v_attached") pub fn v_attached(f: Face, parent: u64, kind: u64) -> i32 {
-    provide { std.Unsafe } { provide { Mem, Host, Code } {
-        if parent == 0 || kind == 0 || peek_text(kind, 64) != "X11EmbedWindowID" { return BAD_ARGUMENT }
+    provide { std.Unsafe } { provide { Mem, Host, Code, Clock } {
+        if parent == 0 || kind == 0 || peek_text(kind, 64) != PARENT_KIND { return BAD_ARGUMENT }
         close(f.cell)
         let v = get(f.cell)
-        let open = Code.ask(vst.Call.edit(v.plugin, .Open { parent: .X11 { window: parent.to_u32() }, link: v.link, width: v.width, height: v.height }))
+        let open = Code.ask(vst.Call.edit(v.plugin, .Open { parent: vst.Parent.of(parent), link: v.link, width: v.width, height: v.height }))
         if open == 0 { return FAILED }
         let run_loop: u64 = 0
-        if v.frame != 0 {
+        if v.frame != 0 && std.os.target() is .Linux {
             let scratch = f.cell + VIEW_SCRATCH
             write_iid(scratch, RUN_LOOP)
             poke<u64>(scratch + 16, 0)
             if Host.query(method(v.frame, 0), v.frame, scratch, scratch + 16) == OK { run_loop = peek<u64>(scratch + 16) }
         }
-        put(f.cell, View { open, run_loop, ..v })
+        put(f.cell, View { open, run_loop, parent, clock: start_clock(f.cell, parent), ..v })
         let _ = with_main(v.owner) { m => m.board.with { b => b.open_window() } }
         if run_loop != 0 { let _ = Host.timer(method(run_loop, 5), run_loop, f.cell + TIMER_FACE, 16) }
         OK
     } }
 }
 @c_fn("vst_v_removed") pub fn v_removed(f: Face) -> i32 {
-    provide { std.Unsafe } { provide { Mem, Host, Code } { close(f.cell) } }
+    provide { std.Unsafe } { provide { Mem, Host, Code, Clock } { close(f.cell) } }
     OK
 }
 @c_fn("vst_v_timer") pub fn v_timer(f: Face) {
-    provide { std.Unsafe } { provide { Mem, Host, Code } {
+    provide { std.Unsafe } { provide { Mem, Host, Code } { beat(f.cell) } }
+}
+/// One tick of the window, whoever's timer it is.
+priv fn beat(cell: u64) needs { std.Unsafe, Mem, Host, Code } {
+    let v = get(cell)
+    if v.open == 0 { return }
+    let _ = Code.ask(vst.Call.edit(v.plugin, .Tick { view: v.open }))
+    send_edits(v)
+}
+/// On a screen with small pixels everything needs more of them. A Mac's hosts count in points, and
+/// don't ask. A window that keeps its size can't follow, and the host is told.
+@c_fn("vst_v_scale") pub fn v_scale(f: Face, scale: f32) -> i32 {
+    provide { std.Unsafe } { provide { Host } {
         let v = get(f.cell)
-        if v.open == 0 { return }
-        let _ = Code.ask(vst.Call.edit(v.plugin, .Tick { view: v.open }))
-        send_edits(v)
+        if !(scale >= 0.25 && scale <= 8.0) { return BAD_ARGUMENT }
+        if !v.stretches || std.os.target() is .MacOs { return FALSE }
+        if scale == v.scale { return OK }
+        let width = std.num.max((v.width.to_f32() * scale / v.scale).round().to_u32(), 1)
+        let height = std.num.max((v.height.to_f32() * scale / v.scale).round().to_u32(), 1)
+        if v.open == 0 || v.frame == 0 { put(f.cell, View { scale, width, height, ..v }); return OK }
+        put(f.cell, View { scale, ..v })
+        // The host makes room, and says so with `onSize`, which is what resizes ours.
+        let room = f.cell + VIEW_SCRATCH
+        poke<ViewRect>(room, ViewRect { left: 0, top: 0, right: width.to_i32(), bottom: height.to_i32() })
+        Host.resize(method(v.frame, 3), v.frame, f.cell + VIEW_FACE, room)
     } }
 }
 @c_fn("vst_v_wheel") pub fn v_wheel(f: Face, distance: f32) -> i32 { FALSE }

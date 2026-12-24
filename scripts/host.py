@@ -5,15 +5,22 @@
     host.py build/Drive.vst3 --traps    also expect it to trap, and to be survived
     host.py build/Drive.vst3 --window shot.png
                                         open its editor off screen, drag the first knob, take a picture
+    host.py build/Gain.vst3 --type 280 215 "-6 dB"
+                                        click on a value there, and type another
 """
-import ctypes as C, math, os, struct, sys, time, zlib
+import _ctypes, ctypes as C, math, os, struct, sys, threading, time, zlib
 
 P, I, U, D, F = C.c_uint64, C.c_int32, C.c_uint32, C.c_double, C.c_float
 
-def iid(a, b, c, d): return b"".join(x.to_bytes(4, "big") for x in (a, b, c, d))
+def iid(a, b, c, d):
+    """An interface's id. Windows keeps the first half in COM's order."""
+    x = b"".join(x.to_bytes(4, "big") for x in (a, b, c, d))
+    return x[3::-1] + x[5:3:-1] + x[7:5:-1] + x[8:] if sys.platform == "win32" else x
 COMPONENT = iid(0xE831FF31, 0xF2D54301, 0x928EBBEE, 0x25697802)
 PROCESSOR = iid(0x42043F99, 0xB7DA453C, 0xA569E79D, 0x9AAEC33D)
 CONTROLLER = iid(0xDCD7BBE3, 0x7742448D, 0xA874AACC, 0x979C759E)
+TIMER = iid(0x10BDD94F, 0x41424774, 0x821FAD8F, 0xECA72CA9)
+CONTENT_SCALE = iid(0x65ED9690, 0x8AC44525, 0x8AADEF7A, 0x72EA703F)
 HANDLER_2 = iid(0xF040B4B3, 0xA36045EC, 0xABCDC045, 0xB4D5A2CC)
 
 class Setup(C.Structure): _fields_ = [("mode", I), ("size", I), ("frames", I), ("rate", D)]
@@ -83,7 +90,10 @@ def note(on, key, velocity=1.0, frame=0):
 class Plugin:
     def __init__(self, bundle, index=0):
         name = os.path.basename(bundle.rstrip("/"))[:-5]
-        self.lib = C.CDLL(f"{bundle}/Contents/x86_64-linux/{name}.so")
+        inside = {"darwin": f"MacOS/{name}", "win32": f"x86_64-win/{name}.vst3"}.get(sys.platform, f"x86_64-linux/{name}.so")
+        self.lib = C.CDLL(os.path.abspath(f"{bundle}/Contents/{inside}"))
+        opened = {"darwin": ["bundleEntry"], "win32": []}.get(sys.platform, ["ModuleEntry"])
+        for f in opened: getattr(self.lib, f).argtypes = [P]; getattr(self.lib, f).restype = C.c_bool; assert getattr(self.lib, f)(0)
         self.lib.GetPluginFactory.restype = P
         self.factory = self.lib.GetPluginFactory()
         self.count = call(self.factory, 4, I)
@@ -148,14 +158,130 @@ class Plugin:
             best = min(best, time.perf_counter() - t)
         return best / (blocks * n / 48000)
 
-class Editor:
-    """The plugin's editor in an X11 window that sits off screen, so nobody sees it."""
-    def __init__(self, plugin):
-        self.p, self.log, self.timers, self.unsaved = plugin, [], [], 0
+class XWindow:
+    """A window on an X server, off screen, so nobody sees it."""
+    KIND = b"X11EmbedWindowID"
+    def __init__(self, w, h):
+        self.w, self.h = w, h
         x = self.x = C.CDLL("libX11.so.6")
-        for f in "XOpenDisplay", "XDefaultRootWindow", "XCreateSimpleWindow", "XGetImage": getattr(x, f).restype = C.c_void_p
+        for f in "XOpenDisplay", "XDefaultRootWindow", "XCreateWindow", "XGetImage": getattr(x, f).restype = C.c_void_p
         self.d = C.c_void_p(x.XOpenDisplay(None)); assert self.d, "no X server"
         x.XSetErrorHandler(None)
+        attrs = (C.c_ulong * 14)(); C.cast(attrs, C.POINTER(I))[22] = 1          # override_redirect
+        self.win = C.c_void_p(x.XCreateWindow(self.d, C.c_void_p(x.XDefaultRootWindow(self.d)), -4000, -4000, w, h, 0, 0, 0, None, C.c_ulong(1 << 9), attrs))
+        self.comp = C.CDLL("libXcomposite.so.1"); self.comp.XCompositeRedirectWindow(self.d, self.win, 0)
+        x.XMapWindow(self.d, self.win); x.XSync(self.d, 0)
+        self.handle = self.win.value
+    def find(self):
+        a, b, kids, n = C.c_void_p(), C.c_void_p(), C.POINTER(C.c_ulong)(), U()
+        self.x.XQueryTree(self.d, self.win, C.byref(a), C.byref(b), C.byref(kids), C.byref(n)); self.child = kids[0]
+    def pump(self): self.x.XSync(self.d, 0)
+    def mouse(self, what, x, y):
+        kind = {"down": 4, "up": 5, "move": 6}[what]
+        e = (C.c_long * 24)(); C.cast(e, C.POINTER(I))[0] = kind; e[3], e[4] = self.d.value, self.child
+        ints = C.cast(e, C.POINTER(I)); ints[16], ints[17], ints[21] = x, y, 0 if what == "move" else 1
+        self.x.XSendEvent(self.d, C.c_ulong(self.child), 0, C.c_long(0), e); self.x.XSync(self.d, 0)
+    def key(self, letter):
+        self.x.XKeysymToKeycode.argtypes = [C.c_void_p, C.c_ulong]
+        e = (C.c_long * 24)(); C.cast(e, C.POINTER(I))[0] = 2; e[3], e[4] = self.d.value, self.child
+        ints = C.cast(e, C.POINTER(I)); ints[21] = self.x.XKeysymToKeycode(self.d, 0xFF0D if letter == "\r" else ord(letter))
+        self.x.XSendEvent(self.d, C.c_ulong(self.child), 0, C.c_long(0), e); self.x.XSync(self.d, 0)
+    def pixels(self):
+        self.x.XSync(self.d, 0)
+        self.comp.XCompositeNameWindowPixmap.restype = C.c_ulong
+        pix = self.comp.XCompositeNameWindowPixmap(self.d, self.win); self.x.XSync(self.d, 0)
+        img = self.x.XGetImage(self.d, C.c_ulong(pix), 0, 0, self.w, self.h, C.c_ulong(0xFFFFFFFF), 2)
+        return self.w, self.h, C.string_at(C.cast(img + 16, C.POINTER(P))[0], self.w * self.h * 4)
+    def resize(self, w, h): self.w, self.h = w, h; self.x.XResizeWindow(self.d, self.win, w, h); self.pump()
+    def close(self): self.x.XDestroyWindow(self.d, self.win); self.x.XCloseDisplay(self.d)
+
+class WinWindow:
+    """A window on Windows, behind the others. It has to be on the screen, as nothing is drawn elsewhere."""
+    KIND = b"HWND"
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        u = self.u = C.WinDLL("user32"); g = self.g = C.WinDLL("gdi32")
+        for lib, names in (u, "CreateWindowExW GetWindow GetDC SendMessageW"), (g, "CreateCompatibleDC CreateCompatibleBitmap SelectObject"):
+            for n in names.split(): getattr(lib, n).restype = P
+        u.SetProcessDpiAwarenessContext(C.c_int64(-4))
+        # A popup that never takes the focus or a place in the task bar.
+        self.handle = u.CreateWindowExW(0x08000080, "STATIC", "host", 0x80000000 | 0x02000000, 0, 0, w, h, P(0), P(0), P(0), P(0))
+        assert self.handle, f"no window: error {C.GetLastError()}"
+        u.SetWindowPos(P(self.handle), P(1), 0, 0, 0, 0, 1 | 2 | 16 | 64)          # last, shown, and without the focus
+    def find(self): self.child = self.u.GetWindow(P(self.handle), 5); assert self.child, "there is no window in the host's"
+    def pump(self):
+        m = (C.c_byte * 48)()
+        while self.u.PeekMessageW(m, P(0), 0, 0, 1): self.u.TranslateMessage(m); self.u.DispatchMessageW(m)
+    def mouse(self, what, x, y):
+        self.u.SendMessageW(P(self.child), {"down": 0x201, "up": 0x202, "move": 0x200}[what], P(0 if what == "up" else 1), C.c_int64((y & 0xFFFF) << 16 | (x & 0xFFFF)))
+    def key(self, letter):
+        # To whoever has the keyboard, as the system would.
+        self.u.GetFocus.restype = P; self.u.SendMessageW(P(self.u.GetFocus()), 0x102, P(ord(letter)), C.c_int64(1))
+    def pixels(self):
+        self.pump()
+        w, h, g, u = self.w, self.h, self.g, self.u
+        screen = u.GetDC(P(0)); dc = g.CreateCompatibleDC(P(screen)); bitmap = g.CreateCompatibleBitmap(P(screen), w, h); old = g.SelectObject(P(dc), P(bitmap))
+        assert u.PrintWindow(P(self.handle), P(dc), 2), "the window can't be photographed"
+        g.SelectObject(P(dc), P(old))
+        info = struct.pack("<IiiHHIIiiIII", 40, w, -h, 1, 32, 0, 0, 0, 0, 0, 0, 0); out = C.create_string_buffer(w * h * 4)
+        assert g.GetDIBits(P(dc), P(bitmap), 0, h, out, info, 0) == h
+        g.DeleteObject(P(bitmap)); g.DeleteDC(P(dc)); u.ReleaseDC(P(0), P(screen))
+        return w, h, out.raw
+    def resize(self, w, h): self.w, self.h = w, h; self.u.SetWindowPos(P(self.handle), P(0), 0, 0, w, h, 2 | 4 | 16); self.pump()
+    def close(self): self.u.DestroyWindow(P(self.handle)); self.pump()
+
+class Point(C.Structure): _fields_ = [("x", D), ("y", D)]
+class Rect(C.Structure): _fields_ = [("x", D), ("y", D), ("w", D), ("h", D)]
+class MacWindow:
+    """A window on a Mac, at a corner and behind the others."""
+    KIND = b"NSView"
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        from ctypes import util
+        self.o = C.CDLL(util.find_library("objc")); C.CDLL("/System/Library/Frameworks/AppKit.framework/AppKit")
+        self.cg = C.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"); self.cf = C.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        self.o.objc_getClass.restype = self.o.sel_registerName.restype = P
+        self.app = self.send(self.cls("NSApplication"), "sharedApplication")
+        self.send(self.app, "setActivationPolicy:", None, (C.c_int64, 1))      # no icon in the dock
+        self.win = self.send(self.send(self.cls("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:", P, (Rect, Rect(0, 0, w, h)), (P, 0), (P, 2), (C.c_bool, False))
+        self.send(self.win, "setReleasedWhenClosed:", None, (C.c_bool, False))
+        self.handle = self.send(self.win, "contentView")
+        self.send(self.win, "orderBack:", None, (P, 0))
+    def cls(self, name): return self.o.objc_getClass(name.encode())
+    def send(self, to, what, ret=P, *args):
+        return C.CFUNCTYPE(ret, P, P, *[t for t, _ in args])(C.cast(self.o.objc_msgSend, C.c_void_p).value)(to, self.o.sel_registerName(what.encode()), *[v for _, v in args])
+    def find(self):
+        kids = self.send(self.handle, "subviews"); assert self.send(kids, "count") == 1, "there is no view in the host's"
+        self.child = self.send(kids, "objectAtIndex:", P, (P, 0))
+    def pump(self): self.cf.CFRunLoopRunInMode.argtypes = [P, D, C.c_bool]; self.cf.CFRunLoopRunInMode(P.in_dll(self.cf, "kCFRunLoopDefaultMode").value, 0.0, False)
+    def mouse(self, what, x, y):
+        kind = {"down": 1, "up": 2, "move": 6}[what]
+        e = self.send(self.cls("NSEvent"), "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:", P,
+                      (P, kind), (Point, Point(x, self.h - y)), (P, 0), (D, time.monotonic()), (P, self.send(self.win, "windowNumber")), (P, 0), (P, 0), (P, 1), (F, 1.0))
+        self.send(self.win, "sendEvent:", None, (P, e))
+    def key(self, letter):
+        text = self.send(self.cls("NSString"), "stringWithUTF8String:", P, (C.c_char_p, letter.encode()))
+        e = self.send(self.cls("NSEvent"), "keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:", P,
+                      (P, 10), (Point, Point(0, 0)), (P, 0), (D, time.monotonic()), (P, self.send(self.win, "windowNumber")), (P, 0), (P, text), (P, text), (C.c_bool, False), (C.c_uint16, 0))
+        self.send(self.win, "sendEvent:", None, (P, e))
+    def pixels(self):
+        # What the screen shows of this window. Only the user can let a program see the others.
+        self.send(self.cls("CATransaction"), "flush", None); time.sleep(0.1); self.pump()
+        shot = self.cg.CGWindowListCreateImage; shot.restype = P; shot.argtypes = [Rect, U, U, U]
+        image = shot(Rect(math.inf, math.inf, 0, 0), 8, self.send(self.win, "windowNumber", U), 1 | 8)
+        assert image, "the window can't be photographed"
+        for f in "CGImageGetWidth", "CGImageGetHeight", "CGColorSpaceCreateDeviceRGB", "CGBitmapContextCreate": getattr(self.cg, f).restype = P
+        w, h = self.cg.CGImageGetWidth(P(image)), self.cg.CGImageGetHeight(P(image)); out = C.create_string_buffer(w * h * 4)
+        context = self.cg.CGBitmapContextCreate(out, P(w), P(h), P(8), P(w * 4), P(self.cg.CGColorSpaceCreateDeviceRGB()), U(0x2002))
+        self.cg.CGContextDrawImage.argtypes = [P, Rect, P]; self.cg.CGContextDrawImage(context, Rect(0, 0, w, h), image)
+        return w, h, out.raw
+    def resize(self, w, h): self.w, self.h = w, h; self.send(self.win, "setContentSize:", None, (Point, Point(w, h))); self.pump()
+    def close(self): self.send(self.win, "close", None); self.pump()
+
+class Editor:
+    """The plugin's editor, in a window that isn't in anybody's way."""
+    def __init__(self, plugin):
+        self.p, self.log, self.timers, self.unsaved = plugin, [], [], 0
         t = C.CFUNCTYPE
         self.handler = HostObject(t(I, P, U)(lambda _, i: self.log.append(("begin", i)) or 0),
                                   t(I, P, U, D)(lambda _, i, v: self.log.append(("set", i, v)) or 0),
@@ -170,54 +296,74 @@ class Editor:
         self.loop = HostObject(t(I, P, P, I)(lambda *a: 0), t(I, P, P)(lambda *a: 0),
                                t(I, P, P, P)(lambda _, h, ms: self.timers.append(h) or 0), t(I, P, P)(lambda _, h: self.timers.remove(h) or 0))
         def query(_, what, out): C.cast(out, C.POINTER(P))[0] = self.loop.ptr; return 0
-        self.frame = HostObject(t(I, P, P, P)(lambda *a: 0)); q = t(I, P, P, P)(query)
+        def make_room(_, view, rect): r = C.cast(rect, C.POINTER(I)); self.resize(r[2] - r[0], r[3] - r[1]); return 0
+        self.frame = HostObject(t(I, P, P, P)(make_room)); q = t(I, P, P, P)(query)
         self.frame.fns.append(q); self.frame.table[0] = C.cast(q, C.c_void_p).value
         self.view = call(plugin.k, 17, P, (C.c_char_p, b"editor"))
         assert self.view, "this plugin has no editor"
-        r = (I * 4)(); assert call(self.view, 9, I, (P, C.addressof(r))) == 0
-        self.w, self.h = r[2] - r[0], r[3] - r[1]
-        attrs = (C.c_ulong * 14)(); C.cast(attrs, C.POINTER(I))[22] = 1          # override_redirect
-        root = C.c_void_p(x.XDefaultRootWindow(self.d))
-        x.XCreateWindow.restype = C.c_void_p
-        self.win = C.c_void_p(x.XCreateWindow(self.d, root, -4000, -4000, self.w, self.h, 0, 0, 0, None, C.c_ulong(1 << 9), attrs))
-        comp = self.comp = C.CDLL("libXcomposite.so.1"); comp.XCompositeRedirectWindow(self.d, self.win, 0)
-        x.XMapWindow(self.d, self.win); x.XSync(self.d, 0)
+        self.w, self.h = self.size()
+        self.host = (MacWindow if sys.platform == "darwin" else WinWindow if sys.platform == "win32" else XWindow)(self.w, self.h)
         assert call(self.view, 12, I, (P, self.frame.ptr)) == 0
-        assert call(self.view, 4, I, (P, self.win.value), (C.c_char_p, b"X11EmbedWindowID")) == 0, "the editor didn't open"
-        assert self.timers, "the editor asked for no timer"
-        self.beat()
-        a, b, kids, n = C.c_void_p(), C.c_void_p(), C.POINTER(C.c_ulong)(), U()
-        x.XQueryTree(self.d, self.win, C.byref(a), C.byref(b), C.byref(kids), C.byref(n)); self.child = kids[0]
+        assert call(self.view, 3, I, (C.c_char_p, self.host.KIND)) == 0 and call(self.view, 3, I, (C.c_char_p, b"nonsense")) != 0
+        assert call(self.view, 4, I, (P, self.host.handle), (C.c_char_p, self.host.KIND)) == 0, "the editor didn't open"
+        # Only Linux hosts run the timer. Asking for a beat works everywhere, and doesn't wait for one.
+        if sys.platform.startswith("linux"): assert self.timers, "the editor asked for no timer"
+        out, ident = P(), C.create_string_buffer(TIMER, 16)
+        assert call(self.view, 0, I, (P, C.addressof(ident)), (P, C.addressof(out))) == 0; self.ticker = out.value
+        call(self.view, 2, U)
+        self.beat(); self.host.find()
+    def size(self): r = (I * 4)(); assert call(self.view, 9, I, (P, C.addressof(r))) == 0; return r[2] - r[0], r[3] - r[1]
+    def resize(self, w, h):
+        self.w, self.h = w, h; self.host.resize(w, h)
+        size = (I * 4)(0, 0, w, h)
+        assert call(self.view, 10, I, (P, C.addressof(size))) == 0, "the editor should follow the host's window"
+    def zoom(self, scale):
+        """What a host says on a screen with small pixels. Returns whether the window follows."""
+        out, ident = P(), C.create_string_buffer(CONTENT_SCALE, 16)
+        assert call(self.view, 0, I, (P, C.addressof(ident)), (P, C.addressof(out))) == 0
+        answer = call(out.value, 3, I, (F, scale)); call(out.value, 2, U); return answer == 0
     def beat(self, times=1):
-        for _ in range(times):
-            self.x.XSync(self.d, 0)
-            for h in list(self.timers): call(h, 3, None)
-    def mouse(self, kind, x, y, button=0, state=0):
-        """kind: 4 press, 5 release, 6 move."""
-        e = (C.c_long * 24)(); C.cast(e, C.POINTER(I))[0] = kind; e[3], e[4] = self.d.value, self.child
-        ints = C.cast(e, C.POINTER(I)); ints[16], ints[17], ints[20], ints[21] = x, y, state, button
-        self.x.XSendEvent(self.d, C.c_ulong(self.child), 0, C.c_long(0), e); self.x.XSync(self.d, 0)
+        for _ in range(times): self.host.pump(); call(self.ticker, 3, None)
+    def ticks_alone(self):
+        """Whether a click arrives with nobody asking for a beat."""
+        if sys.platform.startswith("linux"): return True
+        end = time.monotonic() + 2
+        while time.monotonic() < end and not self.log: self.host.pump(); time.sleep(0.005)
+        return bool(self.log)
     def drag(self, x0, y0, x1, y1, steps=5):
-        self.mouse(4, x0, y0, 1); self.beat()
-        for i in range(1, steps + 1): self.mouse(6, x0 + (x1 - x0) * i // steps, y0 + (y1 - y0) * i // steps); self.beat()
-        self.mouse(5, x1, y1, 1); self.beat(2)
+        self.host.mouse("down", x0, y0); self.beat()
+        for i in range(1, steps + 1): self.host.mouse("move", x0 + (x1 - x0) * i // steps, y0 + (y1 - y0) * i // steps); self.beat()
+        self.host.mouse("up", x1, y1); self.beat(2)
+    def click(self, x, y): self.host.mouse("down", x, y); self.beat(); self.host.mouse("up", x, y); self.beat(2)
+    def write(self, text):
+        for letter in text + "\r": self.host.key(letter); self.beat()
     def picture(self, path):
-        self.x.XSync(self.d, 0)
-        self.comp.XCompositeNameWindowPixmap.restype = C.c_ulong
-        pix = self.comp.XCompositeNameWindowPixmap(self.d, self.win); self.x.XSync(self.d, 0)
-        img = self.x.XGetImage(self.d, C.c_ulong(pix), 0, 0, self.w, self.h, C.c_ulong(0xFFFFFFFF), 2)
-        data = C.string_at(C.cast(img + 16, C.POINTER(P))[0], self.w * self.h * 4)
-        rgb = bytearray(self.w * self.h * 3); rgb[0::3], rgb[1::3], rgb[2::3] = data[2::4], data[1::4], data[0::4]
-        rows = b"".join(b"\0" + rgb[y * self.w * 3:(y + 1) * self.w * 3] for y in range(self.h))
+        self.beat(2); w, h, data = self.host.pixels()
+        rgb = bytearray(w * h * 3); rgb[0::3], rgb[1::3], rgb[2::3] = data[2::4], data[1::4], data[0::4]
+        rows = b"".join(b"\0" + rgb[y * w * 3:(y + 1) * w * 3] for y in range(h))
         chunk = lambda k, b: struct.pack(">I", len(b)) + k + b + struct.pack(">I", zlib.crc32(k + b))
         with open(path, "wb") as f:
-            f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", self.w, self.h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+            f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+        return len(set(zip(data[0::4], data[1::4], data[2::4])))
     def cost(self, beats=120):
-        t = time.perf_counter(); self.beat(beats); return (time.perf_counter() - t) / beats
+        t = time.perf_counter()
+        for _ in range(beats): call(self.ticker, 3, None)
+        return (time.perf_counter() - t) / beats
     def close(self):
         assert call(self.view, 5, I) == 0 and not self.timers, "the timer should be gone"
+        for _ in range(5): self.host.pump(); time.sleep(0.02)
         assert call(self.view, 2, U) == 0, "the view should be freed"
-        self.x.XDestroyWindow(self.d, self.win); self.x.XCloseDisplay(self.d)
+        self.host.close()
+
+def outlive(p):
+    """A thread that used the plugin may end after the host has let go of its file."""
+    used, gone = threading.Event(), threading.Event()
+    about = C.create_string_buffer(440)
+    def work(): call(p.factory, 7, I, (I, 0), (P, C.addressof(about))); used.set(); gone.wait()
+    t = threading.Thread(target=work); t.start(); used.wait()
+    print("  unloads, and then a thread that used it ends", end="", flush=True)      # a crash comes right after this
+    (_ctypes.FreeLibrary if os.name == "nt" else _ctypes.dlclose)(p.lib._handle)
+    gone.set(); t.join(); print(": fine")
 
 def main():
     p = Plugin(sys.argv[1])
@@ -245,7 +391,7 @@ def main():
     print(f"  session: {len(data)} bytes, comes back; nonsense is refused")
     if "--traps" not in sys.argv: print(f"  cost: {p.cost(notes=(48, 52, 55, 60) if p.takes_notes else ()) * 100:.3f} % of one core")
     if "--window" in sys.argv:
-        e = Editor(p); before = call(p.k, 14, D, (U, knob))
+        e = Editor(p); before, at_first = call(p.k, 14, D, (U, knob)), p.save()
         # Somewhere there is a knob. Some need a long drag to reach their next step.
         spot, moves = None, []
         for step, reach in (24, 30), (24, 150):
@@ -259,8 +405,30 @@ def main():
         if e.unsaved:
             data, other = p.save(), Plugin(sys.argv[1]); assert other.load(data) == 0 and other.save() == data, "what the window changed should come back"
             other.close(); print(f"  the window changed more than parameters: the host was told, and a session of {len(data)} bytes brings it back")
-        e.picture(sys.argv[sys.argv.index("--window") + 1]); e.close()
+        # A press that does something every time, from the settings it began with. Pressing a button that is
+        # already chosen doesn't, nor does an item of a menu that has closed.
+        def answers(x, y):
+            assert p.load(at_first) == 0; e.beat(2); e.log.clear()
+            e.host.mouse("down", x, y); e.beat(2); heard = bool(e.log); e.host.mouse("up", x, y); e.beat(2)
+            return heard
+        spot = next(((x, y) for y in range(20, e.h, 24) for x in range(20, e.w, 24) if answers(x, y) and answers(x, y)), None)
+        if spot:
+            assert p.load(at_first) == 0; e.beat(2); e.log.clear(); e.host.mouse("down", *spot)
+            assert e.ticks_alone(), "the editor's own timer doesn't run"
+            e.host.mouse("up", *spot); e.beat(2)
+        else: print("  no press did anything, so whether the editor's own timer runs is unknown")
+        colors = e.picture(sys.argv[sys.argv.index("--window") + 1]); assert colors > 2, f"the window shows {colors} colors"
+        w, h = e.w, e.h
+        if sys.platform != "darwin" and e.zoom(1.5): assert abs(e.w - w * 1.5) <= 1 and abs(e.h - h * 1.5) <= 1 and e.size() == (e.w, e.h), "it should grow with the screen's scale"; e.beat(2); e.zoom(1.0); e.beat(2)
+        e.close()
+    if "--type" in sys.argv:
+        x, y, text = sys.argv[sys.argv.index("--type") + 1:][:3]; e = Editor(p); e.log.clear()
+        e.host.key("1"); e.beat(); assert not e.log, "a key nobody asked for should do nothing"
+        e.click(int(x), int(y)); e.log.clear(); e.write(text); moves = [l for l in e.log if l[0] == "set"]
+        assert moves, f"typing {text} at {x}, {y} changed nothing"
+        print(f"  typed {text}: {p.show(moves[-1][1], moves[-1][2])}"); e.close()
     p.stop(); assert p.close() == 0; print("  freed")
+    outlive(p)
 
 if __name__ == "__main__":
     try: main()

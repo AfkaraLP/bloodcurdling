@@ -37,6 +37,8 @@
 ![type O negative](https://img.shields.io/badge/blood_type-O_negative-8a0303?style=for-the-badge)
 ![VST3](https://img.shields.io/badge/VST-3-ff0000?style=for-the-badge)
 ![Linux](https://img.shields.io/badge/linux-x86--64-black?style=for-the-badge&logo=linux&logoColor=white)
+![macOS](https://img.shields.io/badge/macOS-apple_silicon-black?style=for-the-badge&logo=apple&logoColor=white)
+![Windows](https://img.shields.io/badge/windows-x86--64-black?style=for-the-badge)
 ![MIT](https://img.shields.io/badge/license-MIT-ff6600?style=for-the-badge)
 ![garlic free](https://img.shields.io/badge/garlic-free-39ff14?style=for-the-badge)
 
@@ -44,7 +46,7 @@
 
 **[🔪 START](#-your-first-victim)** ·
 **[💉 CODE](#-an-entire-plugin-yes-really)** ·
-**[⚰️ THE CRYPT](#%EF%B8%8F-the-crypt-37-plugins-37)** ·
+**[⚰️ THE CRYPT](#%EF%B8%8F-the-crypt-6-plugins-6)** ·
 **[📖 THE GUIDE](GUIDE.md)** ·
 **[☠️ FINE PRINT](#%EF%B8%8F-the-fine-print-written-in-blood)**
 
@@ -68,17 +70,32 @@
 | 🔬 | **Then it gets tortured natively**, for about a minute of sound: knobs at their extremes, 24 keys at once, blocks from 1 to 4096 frames. | `mise run check` |
 | 🪟 | **A window for free**, with a control for every parameter. Draw your own when you feel fancy. | `Face {}` |
 | 🎹 | **Voices, MPE, sidechain, presets, tempo, samples in the background**, all handled. | reading [the guide](GUIDE.md) |
-| 🚀 | **Eight notes at once with SIMD.** `poly` plays 8 notes with two filters each on **about 0.5 %** of one i5-1135G7 core. | your soul (MIT licensed) |
+| 🚀 | **Eight notes at once with SIMD.** The synth that `mise run new` digs up plays 8 notes on **about 0.2 %** of one i5-1135G7 core. | your soul (MIT licensed) |
 
 ## 🔪 YOUR FIRST VICTIM
 
-**You will need:** x86-64 Linux, [mise](https://mise.jdx.dev), and the Blood compiler, version 0.0.22:
+**You will need** a haunted house, [mise](https://mise.jdx.dev), and the Blood compiler, version 0.0.22. Three kinds of house will do:
+
+- 🐧 **Linux**, x86-64. Nothing else.
+- 🍎 **macOS 15 or newer**, Apple silicon. And Xcode's command line tools: `xcode-select --install`
+- 🪟 **Windows 10 or newer**, x86-64. And [Visual Studio's C++ build tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the Windows SDK, Git and PowerShell 7
+
+On Linux and macOS, summon the compiler like this:
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
 less install.sh                    # never invite a stranger in without looking
 sh install.sh --version 0.0.22
 export PATH="$HOME/.blood/bin:$PATH"
+```
+
+On Windows, like this, in PowerShell 7:
+
+```powershell
+irm https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile install.ps1
+Get-Content install.ps1            # strangers knock here too
+pwsh -File install.ps1 -Version 0.0.22
+$env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:PATH"
 ```
 
 **Now, at midnight:**
@@ -91,7 +108,7 @@ mise trust && mise install
 mise run listen beep notes=48,60   # IT'S ALIVE
 ```
 
-`listen` plays through PipeWire (`pw-play`). No DAW needed. The first run of anything compiles it, so go and light a candle.
+No DAW needed: `listen` plays through whatever your system has (on Linux, PipeWire's `pw-play`). The first run of anything compiles it, so go and light a candle.
 
 **Then raise your own:**
 
@@ -99,7 +116,7 @@ mise run listen beep notes=48,60   # IT'S ALIVE
 mise run new tape_echo             # or: mise run new my_synth instrument
 mise run check tape_echo           # types, proofs, torture
 mise run listen tape_echo song.wav # hear it scream
-mise run install tape_echo         # bury it in ~/.vst3
+mise run install tape_echo         # bury it where hosts dig
 ```
 
 It all lives in `plugins/tape_echo/src/tape_echo.blood`. One file. One coffin.
@@ -136,16 +153,14 @@ impl panel.Panel for Face { fn new() -> Self { Face {} } }
 
 That's [`examples/gain`](examples/gain/src/gain.blood). It even has a test.
 
-## ⚰️ THE CRYPT: 37 PLUGINS! *37!!*
+## ⚰️ THE CRYPT: 6 PLUGINS! *6!!*
 
 *Family portraits, taken by `mise run look` (they do show up in photographs):*
 
 | | |
 |:-:|:-:|
-| ![Golem's window](docs/golem.png) | ![Prism's window](docs/prism.png) |
-| `golem` | `prism` |
-| ![Clave's window](docs/clave.png) | ![Kit's window](docs/kit.png) |
-| `clave` | `kit` |
+| ![Tremolo's window](docs/tremolo.png) | ![XY Filter's window](docs/xy_filter.png) |
+| `tremolo` | `xy_filter` |
 
 ### 🍼 Baby bats: [`examples/`](examples)
 
@@ -160,81 +175,18 @@ Small, and each shows one thing. **Start here.**
 | 🪜 [`arp`](examples/arp/src/arp.blood) | sends notes on the beat |
 | 🎯 [`xy_filter`](examples/xy_filter/src/xy_filter.blood) | drag a dot, feel powerful |
 
-### 🧟 Full-grown monsters: [`plugins/`](plugins)
-
-<details open>
-<summary><b>🎹 INSTRUMENTS OF TORTURE</b> (10)</summary>
-
-| | |
-|---|---|
-| `fm_keys` | four sine waves that bend each other |
-| `golem` | wavetables, unison, and four routes from anything to anything |
-| `kit` | six drums made from scratch, and a sixteen-step pattern |
-| `mallet` | things to hit |
-| `pocket` | a sampler: your sound file, up and down the keyboard |
-| `poly` | two oscillators, a filter, sixteen notes, MPE |
-| `prism` | wavetables from your own WAV files |
-| `scribble` | a synthesizer whose wave you draw |
-| `undertow` | a bass for one finger |
-| `wire` | plucked and bowed strings |
-
-</details>
-
-<details>
-<summary><b>🌫️ ECHOES FROM BEYOND</b> (9): reverbs, delays and things that won't stay dead</summary>
-
-| | |
-|---|---|
-| `chapel` | convolution reverb: bring a recording of a room, or have one made |
-| `glacier` | shimmer reverb with a freeze |
-| `hollow` | a convolution reverb that makes its own rooms |
-| `loom` | a cloud of up to 24 grains |
-| `parrot` | a vocoder |
-| `retrace` | repeats, reverses, slows or stops what just happened |
-| `revenant` | stops a moment of sound and *keeps it* |
-| `scatter` | cuts the song into steps and does terrible things to each |
-| `wow_echo` | a tape delay with a wobble |
-
-</details>
-
-<details>
-<summary><b>🪓 BLUNT AND SHARP OBJECTS</b> (6): dynamics, EQ, dirt</summary>
-
-| | |
-|---|---|
-| `carve` | steps back only at the frequencies where the sidechain is loud |
-| `contour` | six-band dynamic equalizer |
-| `drive` | warm to filthy |
-| `duck` | a sidechain compressor that sees the kick coming |
-| `hush` | learns a noise, then silences it. Forever. |
-| `strata` | three-band compressor and drive, into a limiter |
-
-</details>
-
-<details>
-<summary><b>🔮 PUPPET MASTERS</b> (6): they make no sound, they make <i>others</i> do it</summary>
-
-| | |
-|---|---|
-| `chord` | one finger, whole chord. Its window is plain X11, no `panel` |
-| `clave` | rhythms on six rings |
-| `envoy` | a melody you draw, with chance and ratchets |
-| `orbit` | four rings of steps, each with its own length and speed |
-| `ripple` | echoes for notes instead of sound |
-| `strider` | walks through the chord you hold |
-
-</details>
+Want something polyphonic? `mise run new my_synth instrument` digs up a synth with sixteen notes, ready to be ruined by you.
 
 ## 🕯️ SPELLS
 
 ```sh
-mise run render drive in.wav out.wav "Drive=24 dB"         # curse a sound file
-mise run listen poly notes=48,60,64                        # summon a chord
-mise run look golem golem.png                              # photograph the beast
-mise run speed poly                                        # take its pulse
-mise run profile poly                                      # perform the autopsy
-mise run why drive                                         # ask the dead what killed them
-mise run params drive                                      # list its organs
+mise run render echo in.wav out.wav "Feedback=80 %"       # curse a sound file
+mise run listen beep notes=48,60,64                        # summon a chord
+mise run look tremolo bat.png                              # photograph the beast
+mise run speed beep                                        # take its pulse
+mise run profile beep                                      # perform the autopsy
+mise run why gain                                          # ask the dead what killed them
+mise run params echo                                       # list its organs
 mise run api Note                                          # consult the grimoire
 ```
 
@@ -244,7 +196,9 @@ mise run api Note                                          # consult the grimoir
 
 Even vampires have to be honest in a README:
 
-- 🐧 **Linux x86-64 and VST3 only.** 32-bit audio, mono or stereo.
+- 🏠 **VST3 only.** 32-bit audio, mono or stereo. No Intel Macs.
+- 🪟 **Blood itself calls its Windows support experimental.** All our plugins pass the same checks there as anywhere, but now you know.
+- 🍎 **Macs fear strangers.** A plugin somebody downloads needs Apple's blessing first: your own certificate, and notarization.
 - 🧪 **Not yet tried in a real DAW.** Be the first one into the haunted house, and please tell us what you find.
 - 🔍 **The playing is evidence, not a proof for every sound.** What the types and effects say (no I/O, no locks, no parameter out of range) holds for every input. A trap that needs a rare combination can still slip through.
 - 👂 **Nothing here knows what sounds good.** Clicks and wrong pitches pass every check, so listen.

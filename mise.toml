@@ -1,14 +1,13 @@
 # Tools and commands for building, checking and trying the plugins. `mise tasks` lists them.
 [tools]
-clang = "23.1.7"       # Blood links with it
-"conda:lld" = "23.1.7"  # and with this
+clang = { version = "23.1.7", os = ["linux", "windows"] }        # Blood links with it
+"conda:lld" = { version = "23.1.7", os = ["linux", "windows"] }  # and with this. A Mac has its own
 cmake = "4.5.1"        # Steinberg's validator
 ninja = "1.13.2"       # Steinberg's validator
 python = "3.14.11"     # scripts/
 
 [env]
-VST3_SDK = "{{config_root}}/.cache/vst3sdk"
-VALIDATOR = "{{config_root}}/.cache/validator/bin/Release/validator"
+PYTHONUTF8 = "1"
 
 [tasks.new]
 description = "Start a plugin: mise run new tape_echo [effect|instrument]"
@@ -23,7 +22,7 @@ description = "Typecheck and prove everything, or the plugins you name"
 run = "python scripts/dev.py check"
 
 [tasks.test]
-description = "Run a plugin's own `test` blocks, or every plugin's"
+description = "Run a plugin's own `test` blocks, the framework's with `framework`, or everything"
 run = "python scripts/dev.py test"
 
 [tasks.build]
@@ -35,7 +34,7 @@ description = "Build, then run Steinberg's validator and open the editor off scr
 run = "python scripts/dev.py validate"
 
 [tasks.install]
-description = "Build, then copy into ~/.vst3"
+description = "Build, then copy to where hosts look for plugins"
 run = "python scripts/dev.py install"
 
 [tasks.why]
@@ -47,15 +46,15 @@ description = "List a plugin's parameters"
 run = "python scripts/dev.py params"
 
 [tasks.speed]
-description = "Measure how much of a core a plugin takes: mise run speed drive"
+description = "Measure how much of a core a plugin takes: mise run speed echo"
 run = "python scripts/dev.py speed"
 
 [tasks.profile]
-description = "Show which lines of a plugin take the time: mise run profile drive, or: mise run profile drive window"
+description = "Show which lines of a plugin take the time: mise run profile echo, or: mise run profile echo window"
 run = "python scripts/dev.py profile"
 
 [tasks.render]
-description = "Run a sound file through a plugin: mise run render drive in.wav out.wav \"Drive=12 dB\""
+description = "Run a sound file through a plugin: mise run render echo in.wav out.wav \"Feedback=80 %\""
 run = "python scripts/dev.py render"
 
 [tasks.listen]
@@ -63,11 +62,9 @@ description = "The same, played right away. Instruments take notes=60,64,67"
 run = "python scripts/dev.py listen"
 
 [tasks.look]
-description = "Draw a plugin's window to a picture: mise run look drive out.png"
+description = "Draw a plugin's window to a picture: mise run look echo out.png"
 run = "python scripts/dev.py look"
 
 [tasks.validator]
 description = "Fetch the VST3 SDK and build Steinberg's own plugin validator (once)"
-run = "scripts/validator.sh"
-sources = ["scripts/validator.sh"]
-outputs = [".cache/validator/bin/Release/validator"]
+run = "python scripts/dev.py validator"

@@ -1,0 +1,99 @@
+/// Where the callbacks of Windows and macOS leave what happened, until [[Surface.next]] asks.
+///
+/// They run whenever the system likes, even in the middle of a call of ours, so they touch nothing
+/// but this block of C memory. All of it happens on the main thread.
+namespace surface
+
+// Where things are in the block, and then the events: a kind, a number, and a place.
+priv const HEAD: u64 = 0
+priv const TAIL: u64 = 8
+/// Whether something is being typed.
+priv const TYPING: u64 = 16
+/// The Mac's view counts from the bottom, so its callbacks need the height in points, and how many
+/// pixels a point has.
+priv const TALL: u64 = 24
+priv const SCALE: u64 = 32
+priv const FIRST: u64 = 40
+priv const MOST: u64 = 1024
+
+priv const MOVE: u32 = 1
+priv const PRESS: u32 = 2
+priv const RELEASE: u32 = 3
+priv const LEAVE: u32 = 4
+priv const WHEEL: u32 = 5
+priv const TEXT: u32 = 6
+priv const EXPOSED: u32 = 7
+
+@derive(Copy)
+priv struct Note { kind: u32, detail: u32, x: f32, y: f32 }
+
+priv fn word(at: u64) -> u64 needs { System } {
+    let w = [0u32; 2]
+    let _ = System.read(mut w, at, std.ffi.CSize.from_u64(8))
+    w[0].to_u64() | (w[1].to_u64() << 32)
+}
+priv fn set_word(at: u64, x: u64) needs { System } { let _ = System.write(at, [(x & 0xFFFF_FFFF).to_u32(), (x >> 32).to_u32()], std.ffi.CSize.from_u64(8)) }
+priv fn number(at: u64) -> f64 needs { System } { std.f64.from_bits(word(at)) }
+priv fn set_number(at: u64, x: f64) needs { System } { set_word(at, x.to_bits()) }
+priv fn note(at: u64) -> Note needs { System } {
+    let w = [0u32; 4]
+    let _ = System.read(mut w, at, std.ffi.CSize.from_u64(16))
+    Note { kind: w[0], detail: w[1], x: std.f32.from_bits(w[2]), y: std.f32.from_bits(w[3]) }
+}
+priv fn set_note(at: u64, n: Note) needs { System } { let _ = System.write(at, [n.kind, n.detail, n.x.to_bits(), n.y.to_bits()], std.ffi.CSize.from_u64(16)) }
+
+priv fn queue_new() -> u64 needs { System } { System.calloc(std.ffi.CSize.from_u64(1), std.ffi.CSize.from_u64(FIRST + 16 * MOST)) }
+
+priv fn queue_push(q: u64, n: Note) needs { System } {
+    let (head, tail) = (word(q + HEAD), word(q + TAIL))
+    let slot: u64 = tail % MOST
+    // The mouse moves more often than anybody looks. The last place is enough.
+    if n.kind == MOVE && tail > head {
+        let last = q + FIRST + 16 * ((tail - 1) % MOST)
+        if note(last).kind == MOVE { set_note(last, n); return }
+    }
+    if tail - head >= MOST { return }
+    set_note(q + FIRST + 16 * slot, n)
+    set_word(q + TAIL, tail + 1)
+}
+priv fn queue_next(q: u64) -> Report needs { System } {
+    let head = word(q + HEAD)
+    if head == word(q + TAIL) { return .Nothing }
+    set_word(q + HEAD, head + 1)
+    let n = note(q + FIRST + 16 * (head % MOST))
+    match n.kind {
+        1 => .User { event: .Move { x: n.x, y: n.y } }
+        2 => .User { event: .Press { x: n.x, y: n.y, shift: n.detail != 0 } }
+        3 => .User { event: .Release { x: n.x, y: n.y } }
+        4 => .User { event: .Leave }
+        5 => .User { event: .Wheel { x: n.x, y: n.y, steps: std.u32.cast_signed(n.detail).to_f32() / 1000.0 } }
+        6 => .User { event: .Key { key: key_of(n.detail) } }
+        _ => .Exposed
+    }
+}
+/// The key that types `letter`, as both systems have a letter for these three.
+priv fn key_of(letter: u32) -> Key {
+    match letter {
+        8 | 127 => .Backspace
+        13 | 3 => .Enter
+        27 => .Escape
+        _ => .Text { letter }
+    }
+}
+priv fn is_typed(letter: u32) -> bool { letter == 8 || letter == 13 || letter == 27 || letter == 3 || (letter >= 32 && letter < 0xF700) }
+
+test "moves run together, and a click is never lost" {
+    provide { std.Unsafe } { provide { System } {
+        let q = queue_new()
+        for i in 0..5000 { queue_push(q, Note { kind: MOVE, detail: 0, x: i.to_f32(), y: 1.0 }) }
+        queue_push(q, Note { kind: PRESS, detail: 4, x: 7.0, y: 8.0 })
+        queue_push(q, Note { kind: WHEEL, detail: std.i32.cast_unsigned(-1500), x: 0.0, y: 0.0 })
+        queue_push(q, Note { kind: TEXT, detail: 13, x: 0.0, y: 0.0 })
+        assert queue_next(q) == .User { event: .Move { x: 4999.0, y: 1.0 } }
+        assert queue_next(q) == .User { event: .Press { x: 7.0, y: 8.0, shift: true } }
+        assert queue_next(q) == .User { event: .Wheel { x: 0.0, y: 0.0, steps: -1.5 } }
+        assert queue_next(q) == .User { event: .Key { key: .Enter } }
+        assert queue_next(q) == .Nothing
+        System.free(q)
+    } }
+}

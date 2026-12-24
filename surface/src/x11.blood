@@ -1,0 +1,154 @@
+/// The surface on Linux: a window of the X server.
+namespace surface
+
+/// libxcb's functions, by address.
+@derive(Copy)
+priv struct Xcb {
+    connect: u64
+    connection_has_error: u64
+    disconnect: u64
+    get_setup: u64
+    setup_roots_iterator: u64
+    generate_id: u64
+    create_window: u64
+    map_window: u64
+    destroy_window: u64
+    configure_window: u64
+    create_gc: u64
+    put_image: u64
+    poll_for_event: u64
+    flush: u64
+    change_attributes: u64
+    set_focus: u64
+    ask_keys: u64
+    get_keys: u64
+}
+priv fn load_xcb() -> Option<Xcb> needs { System } {
+    let lib = System.dlopen(c"libxcb.so.1", 2)
+    if lib == 0 { return .None }
+    .Some(Xcb {
+        connect: System.dlsym(lib, c"xcb_connect")
+        connection_has_error: System.dlsym(lib, c"xcb_connection_has_error")
+        disconnect: System.dlsym(lib, c"xcb_disconnect")
+        get_setup: System.dlsym(lib, c"xcb_get_setup")
+        setup_roots_iterator: System.dlsym(lib, c"xcb_setup_roots_iterator")
+        generate_id: System.dlsym(lib, c"xcb_generate_id")
+        create_window: System.dlsym(lib, c"xcb_create_window")
+        map_window: System.dlsym(lib, c"xcb_map_window")
+        destroy_window: System.dlsym(lib, c"xcb_destroy_window")
+        configure_window: System.dlsym(lib, c"xcb_configure_window")
+        create_gc: System.dlsym(lib, c"xcb_create_gc")
+        put_image: System.dlsym(lib, c"xcb_put_image")
+        poll_for_event: System.dlsym(lib, c"xcb_poll_for_event")
+        flush: System.dlsym(lib, c"xcb_flush")
+        change_attributes: System.dlsym(lib, c"xcb_change_window_attributes")
+        set_focus: System.dlsym(lib, c"xcb_set_input_focus")
+        ask_keys: System.dlsym(lib, c"xcb_get_keyboard_mapping")
+        get_keys: System.dlsym(lib, c"xcb_get_keyboard_mapping_reply")
+    })
+}
+
+
+/// A window, and the connection it came through.
+@derive(Copy)
+priv struct X { xcb: Xcb, conn: u64, id: u32, gc: u32, depth: u8 }
+
+// Exposure, button press and release, pointer motion, and the pointer leaving.
+priv const EVENTS: u32 = 0x8000 | 4 | 8 | 0x40 | 0x20
+
+priv fn x_open(parent: vst.Parent, width: u32, height: u32) -> Option<Handles> needs { System } {
+    let .X11 { window: parent } = parent else { return .None }
+    let .Some(x) = load_xcb() else { return .None }
+    let number: i32 = 0
+    let conn = System.connect(x.connect, 0, mut number)
+    if System.connection_has_error(x.connection_has_error, conn) != 0 { System.disconnect(x.disconnect, conn); return .None }
+    // The root window, visual and depth of the first screen.
+    let screen = [0u32; 10]
+    let _ = System.read(mut screen, System.setup_roots_iterator(x.setup_roots_iterator, System.get_setup(x.get_setup, conn)).screen, std.ffi.CSize.from_u64(40))
+    let depth = ((screen[9] >> 16) & 255).to_u8()
+    let id = System.generate_id(x.generate_id, conn)
+    // Everything is said outright, so that a parent with another depth doesn't matter: the
+    // background (2), the border (8), the events (2048) and the colormap (8192).
+    let _ = System.create_window(x.create_window, conn, depth, id, parent, 0, 0, width.to_u16(), height.to_u16(), 0, 1, screen[8], 2 | 8 | 2048 | 8192, [0, 0, EVENTS, screen[1]])
+    let gc = System.generate_id(x.generate_id, conn)
+    let _ = System.create_gc(x.create_gc, conn, gc, id, 0, 0)
+    let _ = System.map_window(x.map_window, conn, id)
+    let _ = System.flush(x.flush, conn)
+    .Some(Handles { window: id.to_u64(), parent: parent.to_u64(), x: .Some(X { xcb: x, conn, id, gc, depth }) })
+}
+
+priv fn x_resize(h: Handles, width: u32, height: u32) needs { System } {
+    let .Some(w) = h.x else { return }
+    let _ = System.configure_window(w.xcb.configure_window, w.conn, w.id, 4 | 8, [width, height])
+}
+priv fn x_close(h: Handles) needs { System } {
+    let .Some(w) = h.x else { return }
+    let _ = System.destroy_window(w.xcb.destroy_window, w.conn, w.id)
+    let _ = System.flush(w.xcb.flush, w.conn)
+    System.disconnect(w.xcb.disconnect, w.conn)
+}
+
+priv fn x_next(h: Handles) -> Report needs { System } {
+    let .Some(w) = h.x else { return .Nothing }
+    loop {
+        let p = System.poll_for_event(w.xcb.poll_for_event, w.conn)
+        if p == 0 { return .Nothing }
+        let e = [0u32; 8]
+        let _ = System.read(mut e, p, std.ffi.CSize.from_u64(32))
+        System.free(p)
+        let detail = (e[0] >> 8) & 255
+        let (x, y) = (half(e[6]), half(e[6] >> 16))
+        match e[0] & 127 {
+            2 => if x_key(w, detail, e[7]) is .Some(key) { return .User { event: .Key { key } } }
+            4 => {
+                if detail == 1 { return .User { event: .Press { x, y, shift: e[7] & 1 == 1 } } }
+                if detail == 4 { return .User { event: .Wheel { x, y, steps: 1.0 } } }
+                if detail == 5 { return .User { event: .Wheel { x, y, steps: -1.0 } } }
+            }
+            5 => if detail == 1 { return .User { event: .Release { x, y } } }
+            6 => return .User { event: .Move { x, y } }
+            8 => return .User { event: .Leave }
+            12 => return .Exposed
+            _ => {}
+        }
+    }
+}
+priv fn x_take_keys(h: Handles, on: bool) needs { System } {
+    let .Some(w) = h.x else { return }
+    let _ = System.change_attributes(w.xcb.change_attributes, w.conn, w.id, 2048, [if on { EVENTS | 1 } else { EVENTS }])
+    let _ = System.set_focus(w.xcb.set_focus, w.conn, 2, if on { w.id } else { h.parent.to_u32() }, 0)
+    let _ = System.flush(w.xcb.flush, w.conn)
+}
+/// What a key means on the user's keyboard.
+priv fn x_key(w: X, code: u32, state: u32) -> Option<Key> needs { System } {
+    let p = System.get_keys(w.xcb.get_keys, w.conn, System.ask_keys(w.xcb.ask_keys, w.conn, code.to_u8(), 1), 0)
+    if p == 0 { return .None }
+    let words = [0u32; 10]
+    let _ = System.read(mut words, p, std.ffi.CSize.from_u64(32))
+    // Two meanings follow: without Shift, and with it.
+    let each = (words[0] >> 8) & 255
+    if each >= 2 { let _ = System.read(mut words, p + 32, std.ffi.CSize.from_u64(8)) }
+    System.free(p)
+    if each < 2 { return .None }
+    let digits = words[1] >= 0xFFAA && words[1] <= 0xFFB9
+    let symbol = if state & 1 == 1 || (digits && state & 16 != 0) { words[1] } else { words[0] }
+    if symbol == 0xFF0D || symbol == 0xFF8D { return .Some(.Enter) }
+    if symbol == 0xFF1B { return .Some(.Escape) }
+    if symbol == 0xFF08 { return .Some(.Backspace) }
+    // The keys of a number pad are their letters, moved up.
+    if symbol >= 0xFFAA && symbol <= 0xFFB9 { return .Some(.Text { letter: if symbol == 0xFFAC { 46 } else { symbol - 0xFF80 } }) }
+    if symbol >= 32 && symbol < 127 { .Some(.Text { letter: symbol }) } else { .None }
+}
+
+/// Sends rows `first` to `last`, in pieces the server accepts.
+priv fn x_show(h: Handles, pixels: [u32], width: u64, first: u64, last: u64) needs { System } {
+    let .Some(w) = h.x else { return }
+    let at_once = std.num.max(60000 / width, 1)
+    let y = first
+    while y < last {
+        let n = std.num.min(at_once, last - y)
+        let _ = System.put_image(w.xcb.put_image, w.conn, 2, w.id, w.gc, width.to_u16(), n.to_u16(), 0, y.to_i16(), 0, w.depth, (n * width * 4).to_u32(), pixels[y * width..(y + n) * width])
+        y += n
+    }
+    let _ = System.flush(w.xcb.flush, w.conn)
+}

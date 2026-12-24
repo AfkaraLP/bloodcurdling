@@ -256,3 +256,31 @@ test "a curve that jumps stays between its two heights" {
         }
     }
 }
+
+/// Draws one of everything, some of it far too large.
+priv fn scrawl(mut c: panel.Canvas) {
+    let red = panel.hex(0xFF0000)
+    c.fill(panel.rect(-10.0, -10.0, 60.0, 60.0), 0.0, panel.hex(0x203040))
+    c.fill(panel.rect(2.0, 2.0, 30.0, 30.0), 6.0, red)
+    c.line(panel.Point { x: 0.0, y: 3.0 }, panel.Point { x: 40.0, y: 37.0 }, 3.0, panel.hex(0x00FF00))
+    c.curve(panel.rect(0.0, 0.0, 40.0, 40.0), 2.0, panel.hex(0x0000FF)) { x => x }
+    c.stroke(panel.rect(1.0, 1.0, 38.0, 38.0), 4.0, 2.0, red)
+    c.text(panel.Point { x: 0.0, y: 24.0 }, 14.0, panel.hex(0xFFFFFF), "Wide")
+}
+@budget(max_steps: 100000000)
+priv fn clips() -> bool {
+    let size = panel.Size { width: 40, height: 40 }
+    let (whole, part) = (panel.Canvas.new(40, 40, size), panel.Canvas.new(40, 40, size))
+    scrawl(mut whole)
+    part.clip(panel.rect(11.0, 9.0, 15.0, 20.0))
+    scrawl(mut part)
+    for y in 0..40 { for x in 0..40 {
+        let open = x >= 11 && x < 26 && y >= 9 && y < 29
+        if part.pixels[y * 40 + x] != (if open { whole.pixels[y * 40 + x] } else { 0 }) { return false }
+    } }
+    part.unclip()
+    scrawl(mut part)
+    part.pixels[0] == whole.pixels[0]
+}
+/// Nothing is drawn outside of [[panel.Canvas.clip]], and what is inside looks the same.
+priv const CLIPS: Fact = Fact(clips())

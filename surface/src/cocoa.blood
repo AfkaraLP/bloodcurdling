@@ -1,0 +1,142 @@
+/// The surface on macOS: a view of our own, whose layer has the picture.
+namespace surface
+
+/// Our kind of view. Classes belong to the whole host, so its name has our code's address in it, and
+/// two plugins never share one.
+priv fn mac_class() -> Option<Obj> needs { System } {
+    let name = "BloodSurface${System.mac_down().raw()}_${System.mac_key().raw()}"
+    provide { std.mem.Arena } {
+        let .Some(name) = c_text(name) else { return .None }
+        if System.mac_find_class(name) is .Some(class) { return .Some(class) }
+        let .Some(class) = System.mac_new_class(System.ns_view(), name, 0) else { return .None }
+        let _ = System.mac_add_field(class, c"queue", 8, 3, c"^v")
+        let one = c"v@:@"
+        let _ = System.mac_add_method(class, System.mac_selector(c"acceptsFirstMouse:"), System.mac_yes().raw(), c"B@:@")
+        let _ = System.mac_add_method(class, System.mac_selector(c"acceptsFirstResponder"), System.mac_takes_keys().raw(), c"B@:")
+        let _ = System.mac_add_method(class, System.mac_selector(c"mouseDown:"), System.mac_down().raw(), one)
+        let _ = System.mac_add_method(class, System.mac_selector(c"mouseUp:"), System.mac_up().raw(), one)
+        let _ = System.mac_add_method(class, System.mac_selector(c"mouseMoved:"), System.mac_move().raw(), one)
+        let _ = System.mac_add_method(class, System.mac_selector(c"mouseDragged:"), System.mac_move().raw(), one)
+        let _ = System.mac_add_method(class, System.mac_selector(c"mouseExited:"), System.mac_leave().raw(), one)
+        let _ = System.mac_add_method(class, System.mac_selector(c"scrollWheel:"), System.mac_wheel().raw(), one)
+        let _ = System.mac_add_method(class, System.mac_selector(c"keyDown:"), System.mac_key().raw(), one)
+        System.mac_register(class)
+        .Some(class)
+    }
+}
+priv fn c_text(s: str) -> Option<std.ffi.CStr> needs { std.mem.Arena } { try { .Some(std.ffi.CStr.from_str(s)?) } catch { std.Malformed { .. } => .None } }
+
+priv fn mac_open(parent: vst.Parent, width: u32, height: u32) -> Option<Handles> needs { System } {
+    let .Cocoa { view: parent } = parent else { return .None }
+    let .Some(class) = mac_class() else { return .None }
+    let queue = queue_new()
+    if queue == 0 { return .None }
+    let area = Area { x: 0.0, y: 0.0, width: width.to_f64(), height: height.to_f64() }
+    let view: Option<Obj> = if System.mac_make(class, 0) is .Some(raw) { System.view_init(raw, area) } else { .None }
+    let layer = System.new_layer(System.ca_layer())
+    let (.Some(view), .Some(layer)) = (view, layer) else { System.free(queue); return .None }
+    let _ = System.mac_set_field(view, c"queue", queue)
+    let h = Handles { window: view.raw, parent, queue, layer: layer.raw }
+    mac_measure(h, height)
+    // Given before it's asked for, the layer is ours alone, and the view never draws over it.
+    System.view_set_layer(view, layer)
+    System.view_wants_layer(view, true)
+    // Coming and going (1) and moving (2), while the host is in front (64), all over the view (512).
+    if System.mac_make(System.ns_tracking_area(), 0) is .Some(raw) {
+        if System.tracking_init(raw, area, 1 | 2 | 64 | 512, view, 0) is .Some(t) { System.view_track(view, t); System.mac_release(t) }
+    }
+    System.view_add(Obj { raw: parent }, view)
+    .Some(h)
+}
+priv fn mac_resize(h: Handles, width: u32, height: u32) needs { System } {
+    System.view_set_frame(Obj { raw: h.window }, Area { x: 0.0, y: 0.0, width: width.to_f64(), height: height.to_f64() })
+    mac_measure(h, height)
+}
+/// Tells the callbacks what they need to turn a place in points into pixels from the top.
+priv fn mac_measure(h: Handles, height: u32) needs { System } { set_number(h.queue + TALL, height.to_f64()) }
+
+/// How many pixels a point has on the screen the window is on.
+priv fn mac_scale(h: Handles) -> f64 needs { System } {
+    let window = System.view_window(Obj { raw: h.window })
+    let on: Option<Obj> = if window is .Some(_) { window } else { System.main_screen(System.ns_screen()) }
+    let scale: f64 = if on is .Some(s) { System.scale_of(s) } else { 1.0 }
+    if !(scale >= 1.0) { scale = 1.0 }
+    set_number(h.queue + SCALE, scale)
+    scale
+}
+
+priv fn mac_show(h: Handles, pixels: [u32], width: u64, height: u64) needs { System } {
+    // The layer reads its picture whenever the screen needs it, so it gets a copy of its own.
+    let data = System.cf_data(0, pixels, (width * height * 4).to_i64())
+    if data == 0 { return }
+    let provider = System.cg_provider(data)
+    let colors = System.cg_colors()
+    // Little-endian words (0x2000) whose first byte says nothing (6).
+    let image = System.cg_image(width, height, 8, 32, width * 4, colors, 0x2000 | 6, provider, 0, false, 0)
+    if image != 0 {
+        // A layer fades from one picture to the next unless it's told not to.
+        System.begin(System.ca_transaction())
+        System.no_animation(System.ca_transaction(), true)
+        System.layer_show(Obj { raw: h.layer }, image)
+        System.commit(System.ca_transaction())
+        System.cf_release(image)
+    }
+    System.cf_release(colors)
+    System.cf_release(provider)
+    System.cf_release(data)
+}
+priv fn mac_take_keys(h: Handles, on: bool) needs { System } {
+    set_word(h.queue + TYPING, if on { 1 } else { 0 })
+    if System.view_window(Obj { raw: h.window }) is .Some(window) { let _ = System.window_keys_to(window, if on { h.window } else { 0 }) }
+}
+priv fn mac_close(h: Handles) needs { System } {
+    mac_take_keys(h, false)
+    let view = Obj { raw: h.window }
+    // The system may hold on to the view for a moment, and an event may still reach it.
+    let _ = System.mac_set_field(view, c"queue", 0)
+    System.view_remove(view)
+    System.mac_release(view)
+    System.free(h.queue)
+}
+
+// The view's methods.
+
+priv fn mac_note(view: Obj, event: Obj, kind: u32, detail: u32) needs { System } {
+    let q: u64 = 0
+    let _ = System.mac_field(view, c"queue", mut q)
+    if q == 0 { return }
+    let at = System.view_point(view, System.event_place(event), 0)
+    let scale = number(q + SCALE)
+    queue_push(q, Note { kind, detail, x: (at.x * scale).to_f32(), y: ((number(q + TALL) - at.y) * scale).to_f32() })
+}
+/// So that the click that brings the host to the front also turns the knob.
+@target(os: "macos") @c_fn("surface_mac_yes") pub fn mac_yes(view: Obj, selector: u64, event: u64) -> bool { true }
+@target(os: "macos") @c_fn("surface_mac_takes_keys") pub fn mac_takes_keys(view: Obj, selector: u64) -> bool {
+    provide { std.Unsafe } { provide { System } {
+        let q: u64 = 0
+        let _ = System.mac_field(view, c"queue", mut q)
+        q != 0 && word(q + TYPING) != 0
+    } }
+}
+@target(os: "macos") @c_fn("surface_mac_down") pub fn mac_down(view: Obj, selector: u64, event: Obj) {
+    provide { std.Unsafe } { provide { System } { mac_note(view, event, PRESS, ((System.event_modifiers(event) >> 17) & 1).to_u32()) } }
+}
+@target(os: "macos") @c_fn("surface_mac_up") pub fn mac_up(view: Obj, selector: u64, event: Obj) { provide { std.Unsafe } { provide { System } { mac_note(view, event, RELEASE, 0) } } }
+@target(os: "macos") @c_fn("surface_mac_move") pub fn mac_move(view: Obj, selector: u64, event: Obj) { provide { std.Unsafe } { provide { System } { mac_note(view, event, MOVE, 0) } } }
+@target(os: "macos") @c_fn("surface_mac_leave") pub fn mac_leave(view: Obj, selector: u64, event: Obj) { provide { std.Unsafe } { provide { System } { mac_note(view, event, LEAVE, 0) } } }
+@target(os: "macos") @c_fn("surface_mac_wheel") pub fn mac_wheel(view: Obj, selector: u64, event: Obj) {
+    provide { std.Unsafe } { provide { System } {
+        // A touchpad counts in points, and a wheel in lines.
+        let turned = System.event_scroll(event) * (if System.event_scroll_is_fine(event) { 0.1 } else { 1.0 })
+        mac_note(view, event, WHEEL, std.i32.cast_unsigned((turned * 1000.0).to_i32()))
+    } }
+}
+/// Only while something is typed, as the view takes no keys at other times.
+@target(os: "macos") @c_fn("surface_mac_key") pub fn mac_key(view: Obj, selector: u64, event: Obj) {
+    provide { std.Unsafe } { provide { System } {
+        let .Some(text) = System.event_text(event) else { return }
+        let .Some(c) = System.text_of(text) else { return }
+        let text = c.to_str() catch { std.Malformed { .. } => return }
+        for letter in text.chars() { if is_typed(letter) || letter == 127 { mac_note(view, event, TEXT, letter) } }
+    } }
+}

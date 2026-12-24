@@ -11,17 +11,21 @@ pub extern service Code {
     /// What went wrong, as a C string: the check that failed and the line it is on.
     fn trap_text() -> u64 = "blood_last_trap_msg"
     fn text_len(p: u64) -> std.ffi.CSize = "strlen"
-    fn write(to: i32, p: u64, bytes: std.ffi.CSize) -> std.ffi.CSsize = "write"
-    fn say(to: i32, text: std.ffi.CStr, bytes: std.ffi.CSize) -> std.ffi.CSsize = "write"
+    @target(os: "linux", os: "macos") fn write(to: i32, p: u64, bytes: std.ffi.CSize) -> std.ffi.CSsize = "write"
+    @target(os: "windows") fn win_write(to: i32, p: u64, bytes: u32) -> i32 = "_write"
 }
 
 /// Says on stderr why the plugin just stopped, where a host started from a terminal shows it.
 pub fn say_trap() needs { Code } {
     let p = Code.trap_text()
     if p == 0 { return }
-    let _ = Code.say(2, c"\nA plugin hit a bug and is off until it is restarted: ", std.ffi.CSize.from_u64(54))
-    let _ = Code.write(2, p, Code.text_len(p))
-    let _ = Code.say(2, c"\n", std.ffi.CSize.from_u64(1))
+    let before = c"\nA plugin hit a bug and is off until it is restarted: "
+    say(before.as_ptr(), before.len())
+    say(p, Code.text_len(p).to_u64())
+    say(c"\n".as_ptr(), 1)
+}
+priv fn say(p: u64, bytes: u64) needs { Code } {
+    if std.os.target() is .Windows { let _ = Code.win_write(2, p, bytes.to_u32()) } else { let _ = Code.write(2, p, std.ffi.CSize.from_u64(bytes)) }
 }
 
 pub linear struct Main {

@@ -16,7 +16,7 @@
 ///
 /// @export("vst_plugin")
 /// pub fn plugin(call: vst.Call) -> u64 {
-///     if call.editor() is .Some(ask) { return provide { std.Unsafe } { provide { panel.X11 } { panel.answer<Face>(ask) } } }
+///     if call.editor() is .Some(ask) { return provide { std.Unsafe } { provide { surface.System } { panel.answer<Face>(ask) } } }
 ///     vst.answer(Drive_PROVEN, call)
 /// }
 /// ```
@@ -57,31 +57,38 @@ pub fn Ui.controls(mut ui: Ui, area: Rect) {
     }
 }
 
-/// Draws `P` once with these normalized parameter values, kept numbers, sounds and meters, at its
-/// own size times `scale`.
-pub fn picture<P: Panel>(specs: [vst.ParamSpec], normal: [f64], limits: vst.Kept, kept: [f32], sounds: [Slot], presets: [str], preset: u64, meters: [f32], transport: vst.Transport, scale: u64) -> Canvas {
+/// `P`'s window without a host, at its own size times `scale`: what `mise run look` draws with.
+pub struct Film<P> { face: P, ui: Ui }
+pub fn Film.new<P: Panel>(specs: [vst.ParamSpec], sounds: [Slot], presets: [str], preset: u64, scale: u64) -> Film<P> {
     let size = Panel.size<P>()
     let ui = Ui.new(specs, size, size.width.to_u64() * scale, size.height.to_u64() * scale)
-    for i in 0..specs.len() { ui.sync(i, normal[i]) }
-    for i in 0..meters.len() { ui.sync_meter(i, meters[i]) }
-    ui.sync_kept(limits, [x for x in kept])
     ui.sync_sounds(sounds.len())
     for i in 0..sounds.len() { ui.sync_sound(i, sounds[i].path, sounds[i].state, sounds[i].picture) }
     ui.sync_presets([p.clone() for p in presets], preset)
-    ui.sync_transport(transport)
-    let face = Panel.new<P>()
-    // The first drawing is where a panel says what theme it has.
-    frame(mut face, mut ui)
-    let _ = ui.end_frame()
-    frame(mut face, mut ui)
+    Film { face: Panel.new<P>(), ui }
+}
+/// Draws it with these normalized parameter values, kept numbers and meters.
+pub fn Film.frame<P: Panel>(mut f: Film<P>, normal: [f64], limits: vst.Kept, kept: [f32], meters: [f32], transport: vst.Transport) {
+    for i in 0..normal.len() { f.ui.sync(i, normal[i]) }
+    for i in 0..meters.len() { f.ui.sync_meter(i, meters[i]) }
+    f.ui.sync_kept(limits, [x for x in kept])
+    f.ui.sync_transport(transport)
+    frame(mut f.face, mut f.ui)
+    let _ = f.ui.end_frame()
+}
+/// The last frame.
+pub fn Film.picture<P: Panel>(move f: Film<P>) -> Canvas {
+    let Film { ui, .. } = move f
     let Ui { canvas, .. } = move ui
     canvas
 }
 
 pub fn frame<P: Panel>(mut face: P, mut ui: Ui) {
     ui.begin_frame()
+    ui.unclip()
     ui.canvas.clear(ui.theme.back)
     Panel.draw(mut face, mut ui)
+    ui.unclip()
     ui.draw_menu()
     ui.draw_browser()
 }

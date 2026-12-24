@@ -1,0 +1,148 @@
+/// Somewhere to draw. A [[Surface]] is a rectangle of pixels in the host's window, with what the
+/// mouse and the keyboard do there, and it is the same on every system:
+///
+/// ```blood
+/// match ask {
+///     .Size => vst.resizable_window(400, 300)
+///     .Open { parent, link, width, height } => {
+///         let .Some(s) = move surface.Surface.open(parent, width, height) else { return 0 }
+///         std.hot.box_new<Window>(Window { surface: move s, link })
+///     }
+///     .Tick { view } => { std.hot.with_box_mut<Window, ()>(view) { w => w.tick() }; 0 }
+///     .Resize { view, width, height } => { std.hot.with_box_mut<Window, ()>(view) { w => w.surface.resize(width, height) }; 0 }
+///     .Close { view } => { std.hot.with_box_mut<Window, ()>(view) { w => w.surface.close() }; std.hot.box_drop<Window>(view); 0 }
+/// }
+/// ```
+///
+/// In `tick`, take events with [[Surface.next]] until there are none, and then draw
+/// [[Surface.width]] by [[Surface.height]] pixels and [[Surface.show]] them. Read those two every
+/// time: on a Mac there are four pixels to a point on some screens, and a window can move to another.
+namespace surface
+
+/// Something the user did. Places are in pixels from the top left.
+@derive(Copy, Eq)
+pub enum Event {
+    Move { x: f32, y: f32 }
+    /// The left button. `shift` is whether that key was down.
+    Press { x: f32, y: f32, shift: bool }
+    Release { x: f32, y: f32 }
+    /// The mouse went somewhere else.
+    Leave
+    /// 1.0 is a notch away from you. A touchpad sends smaller steps.
+    Wheel { x: f32, y: f32, steps: f32 }
+    /// Only after [[Surface.take_keys]].
+    Key { key: Key }
+}
+@derive(Copy, Eq)
+pub enum Key { Text { letter: u32 }, Backspace, Enter, Escape }
+
+/// An open surface.
+pub struct Surface {
+    /// In pixels.
+    priv width: u64
+    priv height: u64
+    /// As the host counts, which on a Mac is in points.
+    priv points: (u32, u32)
+    /// What is on the screen now, to send only what differs.
+    priv shown: Vec<u32>
+    /// Whether the screen lost it.
+    priv exposed: bool
+    /// Whether the keyboard is ours for the moment.
+    priv keys: bool
+    priv at: Handles
+}
+/// What the system calls it.
+@derive(Copy)
+priv struct Handles {
+    window: u64
+    parent: u64
+    /// The [[Queue]] that the system's callbacks fill, on Windows and macOS.
+    queue: u64 = 0
+    /// The Mac's layer that has the picture.
+    layer: u64 = 0
+    x: Option<X> = .None
+}
+
+/// Puts a surface into the host's window, `width` by `height` as the host counts.
+pub fn Surface.open(parent: vst.Parent, width: u32, height: u32) -> Option<Surface> needs { System } {
+    let at = if std.os.target() is .Windows { win_open(parent, width, height) } else if std.os.target() is .MacOs { mac_open(parent, width, height) } else { x_open(parent, width, height) }
+    let .Some(at) = at else { return .None }
+    let s = Surface { width: width.to_u64(), height: height.to_u64(), points: (width, height), shown: [], exposed: true, keys: false, at }
+    s.follow_screen()
+    .Some(move s)
+}
+pub fn Surface.width(s: Surface) -> u64 { s.width }
+pub fn Surface.height(s: Surface) -> u64 { s.height }
+
+/// Follows the host's window. The sizes are those of [[vst.Ask.Resize]].
+pub fn Surface.resize(mut s: Surface, width: u32, height: u32) needs { System } {
+    s.points = (width, height)
+    if std.os.target() is .Windows { win_resize(s.at, width, height) } else if std.os.target() is .MacOs { mac_resize(s.at, width, height) } else { x_resize(s.at, width, height) }
+    s.width = width.to_u64()
+    s.height = height.to_u64()
+    s.follow_screen()
+    s.exposed = true
+}
+/// How many pixels a point has can change at any time on a Mac.
+priv fn Surface.follow_screen(mut s: Surface) needs { System } {
+    if std.os.target() is .MacOs {
+        let scale = mac_scale(s.at)
+        s.width = std.num.max((s.points.0.to_f64() * scale).round().to_u64(), 1)
+        s.height = std.num.max((s.points.1.to_f64() * scale).round().to_u64(), 1)
+    }
+}
+
+/// The next thing the user did, or `None` if that was all.
+pub fn Surface.next(mut s: Surface) -> Option<Event> needs { System } {
+    s.follow_screen()
+    loop {
+        let e = if std.os.target() is .Windows { queue_next(s.at.queue) } else if std.os.target() is .MacOs { queue_next(s.at.queue) } else { x_next(s.at) }
+        match e {
+            .Exposed => { s.exposed = true }
+            .Nothing => return .None
+            .User { event } => return .Some(event)
+        }
+    }
+}
+/// What a system reports: [[Event]], or something only the surface has to know.
+@derive(Copy, Eq)
+priv enum Report { Nothing, Exposed, User { event: Event } }
+
+/// Puts a picture on the screen: 0xRRGGBB, row after row from the top. It sends only what changed.
+pub fn Surface.show(mut s: Surface, pixels: [u32]) needs { System } requires pixels.len() == s.width * s.height {
+    let first: u64 = 0
+    let last = s.height
+    if !s.exposed && s.shown.len() == pixels.len() {
+        while first < last && same_row(pixels, s.shown.view_of(), s.width, first) { first += 1 }
+        while last > first && same_row(pixels, s.shown.view_of(), s.width, last - 1) { last -= 1 }
+        if first == last { return }
+    }
+    if std.os.target() is .Windows { win_show(s.at, pixels, s.width, first, last) } else if std.os.target() is .MacOs { mac_show(s.at, pixels, s.width, s.height) } else { x_show(s.at, pixels, s.width, first, last) }
+    s.exposed = false
+    if s.shown.len() == pixels.len() { for y in first..last { copy_row(mut s.shown, pixels, s.width, y) } } else { s.shown = [p for p in pixels] }
+}
+priv fn same_row(a: [u32], b: [u32], width: u64, y: u64) -> bool {
+    let (a, b) = (a[y * width..(y + 1) * width], b[y * width..(y + 1) * width])
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+priv fn copy_row(mut to: Vec<u32>, from: [u32], width: u64, y: u64) { for i in y * width..(y + 1) * width { to[i] = from[i] } }
+
+/// Takes the keyboard while something is typed, and gives it back. At any other time keys belong to
+/// the host, whose shortcuts have to work with the mouse over the plugin.
+pub fn Surface.take_keys(mut s: Surface, on: bool) needs { System } {
+    if on == s.keys { return }
+    s.keys = on
+    if std.os.target() is .Windows { win_take_keys(s.at, on) } else if std.os.target() is .MacOs { mac_take_keys(s.at, on) } else { x_take_keys(s.at, on) }
+}
+
+/// Takes it off the screen. Nothing else can be done with it afterwards.
+pub fn Surface.close(mut s: Surface) needs { System } {
+    if std.os.target() is .Windows { win_close(s.at) } else if std.os.target() is .MacOs { mac_close(s.at) } else { x_close(s.at) }
+}
+
+/// The low 16 bits as a signed number.
+priv fn half(x: u32) -> f32 {
+    let n = (x & 0xFFFF).to_f32()
+    if n >= 32768.0 { n - 65536.0 } else { n }
+}

@@ -1,0 +1,29 @@
+/// Pixels in the host's window, and what the mouse and the keyboard do there: on X11, Windows and
+/// macOS. `panel` draws on one, and so can a UI of your own.
+Package {
+    name: "surface"
+    src: "src"
+    caps: []
+    deps: [Dep { name: "vst", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "surface_*", "memcpy", "calloc", "free", "getenv", "opendir", "readdir", "closedir", "@indirect"
+            // X11. libxcb is loaded when a window opens, so building needs no X11 packages and a
+            // plugin still loads without them.
+            "dlopen", "dlsym"
+            // Windows.
+            "RegisterClassExW", "UnregisterClassW", "CreateWindowExW", "DestroyWindow", "DefWindowProcW", "SetWindowLongPtrW", "GetWindowLongPtrW"
+            "SetWindowPos", "GetDC", "ReleaseDC", "SetDIBitsToDevice", "ValidateRect", "SetCapture", "ReleaseCapture", "SetFocus", "TrackMouseEvent"
+            "ScreenToClient", "LoadCursorW", "GetModuleHandleExW", "FindFirstFileW", "FindNextFileW", "FindClose", "GetLogicalDrives", "GetEnvironmentVariableW"
+            // macOS.
+            "objc_*", "class_*", "object_*", "sel_registerName", "CFDataCreate", "CFRelease", "CGDataProviderCreateWithCFData", "CGImageCreate"
+            "CGColorSpaceCreateDeviceRGB", "NSView", "NSScreen", "NSTrackingArea", "CALayer", "CATransaction", "alloc", "initWithFrame:"
+            "addSubview:", "removeFromSuperview", "setFrame:", "setLayer:", "setWantsLayer:", "layer", "setContents:", "window", "mainScreen"
+            "backingScaleFactor", "makeFirstResponder:", "begin", "commit", "setDisableActions:", "initWithRect:options:owner:userInfo:"
+            "addTrackingArea:", "locationInWindow", "convertPoint:fromView:", "modifierFlags", "scrollingDeltaY", "hasPreciseScrollingDeltas"
+            "characters", "UTF8String", "keyCode"
+        ]
+        windows: Link { libs: ["user32", "gdi32"] }
+        macos: Link { frameworks: ["AppKit", "QuartzCore", "CoreGraphics", "CoreFoundation"] }
+    }
+}

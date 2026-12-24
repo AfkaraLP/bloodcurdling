@@ -64,8 +64,7 @@ extern service Slots {
 /// Scratch memory for what the host writes on the audio thread, and the tables, follow the cell.
 priv const SCRATCH_AT: u64 = CELL_SIZE
 /// Where the audio thread's floating-point settings are kept during a block.
-priv const FLOATS_AT: u64 = SCRATCH_AT + 64
-priv const TABLES_AT: u64 = FLOATS_AT + 32
+priv const TABLES_AT: u64 = SCRATCH_AT + 64
 priv const TABLES: u64 = 128
 
 /// Makes plugin number `plugin`, and returns its cell with one reference held.
@@ -326,7 +325,7 @@ priv fn start_engine(cell: u64) needs { std.Unsafe, Code, Threads } {
         m.latency = s.latency
         m.board.with { b => b.renew_kept() }
         if m.worker == 0 && m.board.with({ b => b.depot.count() }) > 0 {
-            let (thread, worker) = start_worker(plugin, move m.board.share(), cell + SCRATCH_AT + 56)
+            let (thread, worker) = start_worker(plugin, move m.board.share())
             m.thread = thread
             m.worker = worker
         }
@@ -382,19 +381,12 @@ priv fn report(cell: u64) needs { std.Unsafe, Code } {
 @c_fn("vst_c_context_needs") pub fn c_context_needs(f: Face) -> u32 { 4 | 8 | 64 | 128 | 1024 }
 
 @c_fn("vst_c_process") pub fn c_process(f: Face, d: ProcessData) -> i32 {
-    provide { std.Unsafe } { provide { Mem, Host, Code } {
+    provide { std.Unsafe } { provide { Mem, Host, Code, Floats } {
         if d.sample_size != 0 || d.frames < 0 { return BAD_ARGUMENT }
-        // Numbers too small to hear are up to a hundred times slower to work with, and a filter
-        // that rings out makes nothing else. Rounding them to zero is a setting of the thread
-        // (the last word of `fenv_t`), so the host gets its own back afterwards.
-        let floats = f.cell + FLOATS_AT
-        let _ = Mem.get_float_mode(floats)
-        let mode = peek<u32>(floats + 28)
-        poke<u32>(floats + 28, mode | 0x8040)
-        let _ = Mem.set_float_mode(floats)
+        // It's the host's thread, so the host gets its own setting back afterwards.
+        let floats = skip_tiny_numbers()
         let ok = std.hot.try_with_box_mut<Audio, bool>(peek<u64>(f.cell + AUDIO_AT)) { a => play(mut a, d, f.cell + SCRATCH_AT) }
-        poke<u32>(floats + 28, mode)
-        let _ = Mem.set_float_mode(floats)
+        restore_floats(floats)
         if (ok ?? false) == false { pass_through(f.cell, d) }
         OK
     } }

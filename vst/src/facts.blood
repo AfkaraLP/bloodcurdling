@@ -445,3 +445,36 @@ priv fn sounds_follow_parameters() -> bool {
 }
 /// A slot is made again when what it depends on has changed, and what was there can fade out.
 priv const SOUNDS_FOLLOW_PARAMETERS: Fact = Fact(sounds_follow_parameters())
+
+/// Two notes that share a clock. Remembers which keys found everything silent.
+@derive(Copy)
+priv struct Pair { on: [bool; 2], heard: u64 }
+impl vst.Voice for Pair {
+    fn lanes() -> u64 { 2 }
+    fn press(mut voice: Self, key: vst.Key) { voice.on[key.lane] = true; voice.heard = voice.heard * 4 + (if key.first { 2 } else { 0 }) + (if key.fresh { 1 } else { 0 }) }
+    fn release(mut voice: Self, lane: u64) { voice.on[lane] = false }
+    fn is_idle(voice: Self, lane: u64) -> bool { !voice.on[lane] }
+}
+priv fn first_of_a_group() -> bool {
+    let v = vst.Voices.new([Pair { on: [false; 2], heard: 0 } for _ in 0..1])
+    v.event(down(60))
+    v.event(down(64))
+    v.event(vst.Event.NoteOff { note: 60, velocity: 0.0, channel: 0, id: -1 })
+    v.event(down(67))
+    v.event(vst.Event.NoteOff { note: 64, velocity: 0.0, channel: 0, id: -1 })
+    v.event(vst.Event.NoteOff { note: 67, velocity: 0.0, channel: 0, id: -1 })
+    v.event(down(72))
+    // Fresh each time, and first only when the other was silent too.
+    v.all[0].heard == 0b11_01_01_11
+}
+priv const FIRST_OF_A_GROUP: Fact = Fact(first_of_a_group())
+
+@budget(max_steps: 100000000)
+priv fn ears_work() -> bool {
+    // 8 cents above 440 Hz.
+    let xs: Vec<f32> = [(0.5 * (std.f64.TAU * 442.04 * i.to_f64() / 8000.0).sin()).to_f32() for i in 0..1600]
+    let cents = vst.cents_off(xs.view_of(), 440.0, 8000.0)
+    (cents - 8.0).abs() <= 1.0 && (vst.strength(xs.view_of(), 442.04, 8000.0) - 0.5).abs() < 0.01 && vst.strength(xs.view_of(), 500.0, 8000.0) < 0.01
+}
+/// What tests listen with.
+priv const EARS_WORK: Fact = Fact(ears_work())

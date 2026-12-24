@@ -1,0 +1,86 @@
+/// Looking for files.
+namespace surface
+
+/// Something in a folder.
+pub struct Entry { pub name: str, pub is_folder: bool }
+
+/// Where people keep their files. Paths have `/` between their parts on every system.
+pub fn home() -> str needs { System } {
+    if std.os.target() is .Windows { win_home() } else { unix_home() }
+}
+/// What is in a folder, and nothing if it can't be read. On Windows, `/` has the drives in it.
+pub fn list_folder(path: str) -> Vec<Entry> needs { System } {
+    if path.contains("\0") { return [] }
+    if std.os.target() is .Windows { win_list(path) } else { unix_list(path) }
+}
+
+priv fn unix_home() -> str needs { System } {
+    if System.getenv(c"HOME") is .Some(h) { h.to_str() catch { std.Malformed { .. } => "/" } } else { "/" }
+}
+priv fn unix_list(path: str) -> Vec<Entry> needs { System } {
+    let name = std.bytes.of_str(path)
+    name.push(0)
+    let folder = System.opendir(name)
+    if folder == 0 { return [] }
+    let out: Vec<Entry> = []
+    // Where a `struct dirent` has its kind. The name comes right after, and the length is at 16.
+    let kind_at: u64 = if std.os.target() is .MacOs { 20 } else { 18 }
+    loop {
+        let e = System.readdir(folder)
+        if e == 0 || out.len() >= 5000 { break }
+        let words = [0u32; 70]
+        let _ = System.read(mut words, e, std.ffi.CSize.from_u64(20))
+        let size = std.num.min((words[4] & 0xFFFF).to_u64(), 280)
+        let _ = System.read(mut words, e, std.ffi.CSize.from_u64(size))
+        let kind = byte_of(words, kind_at)
+        let text: Vec<u8> = []
+        for i in kind_at + 1..size {
+            let c = byte_of(words, i)
+            if c == 0 { break }
+            text.push(c)
+        }
+        let name = std.text.from_utf8(text) catch { std.Malformed { .. } => continue }
+        // What a link or an unknown kind leads to is a guess: a folder, unless its name has an ending.
+        out.push(Entry { is_folder: kind == 4 || ((kind == 0 || kind == 10) && !name.contains(".")), name })
+    }
+    let _ = System.closedir(folder)
+    out
+}
+priv fn byte_of(words: [u32; 70], i: u64) -> u8 { ((words[i / 4] >> (8 * (i % 4)).to_u32()) & 255).to_u8() }
+
+priv fn win_home() -> str needs { System } {
+    let out: Vec<u16> = Vec.filled(1024, 0)
+    let n = System.win_getenv(wide("USERPROFILE"), mut out, 1024).to_u64()
+    if n == 0 || n >= 1024 { return "/" }
+    std.utf16.utf16_to_utf8_lossy(out.view_of()[..n]).replace("\\", "/")
+}
+priv fn win_list(path: str) -> Vec<Entry> needs { System } {
+    if path == "/" {
+        let there = System.win_drives()
+        return [Entry { name: drive(i), is_folder: true } for i in 0..26u32 if (there >> i) & 1 == 1]
+    }
+    // A `WIN32_FIND_DATAW`: what it is at 0, and its name at 44.
+    let found: Vec<u16> = Vec.filled(296, 0)
+    let search = System.win_find_first(wide(if path.ends_with("/") { "${path}*" } else { "$path/*" }), mut found)
+    if search == std.u64.MAX { return [] }
+    let out: Vec<Entry> = []
+    loop {
+        let end = for i in 22..282 { if found[i] == 0 { break i } } else { 282 }
+        out.push(Entry { name: std.utf16.utf16_to_utf8_lossy(found.view_of()[22..end]), is_folder: found[0] & 16 != 0 })
+        if out.len() >= 5000 || System.win_find_next(search, mut found) == 0 { break }
+    }
+    let _ = System.win_find_close(search)
+    out
+}
+/// `C:` for 2.
+priv fn drive(i: u32) -> str { "${std.text.from_utf8([(65 + i).to_u8()]) ?? ""}:" }
+
+test "folders are read as the system has them" {
+    provide { std.Unsafe } { provide { System } {
+        let root = list_folder("/")
+        assert root.len() > 0 && root.any { e => e.is_folder }
+        let there = home()
+        assert there != "/" && !there.contains("\\") && list_folder(there).len() > 0
+        assert list_folder("$there/no such folder") .len() == 0
+    } }
+}

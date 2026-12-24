@@ -3,22 +3,9 @@
 /// Every plugin's `main` is one line, and `scripts/dev.py` runs it:
 ///
 /// ```blood
-/// pub fn main() -> u8 { provide { studio.Floats } { provide { std.sys.Host } { studio.run<Drive, Params, Face>() } } }
+/// pub fn main() -> u8 { provide { vst.vst3.Floats } { provide { std.sys.Host } { studio.run<Drive, Params, Face>() } } }
 /// ```
 namespace studio
-
-/// The processor's floating-point settings, which the VST3 layer sets the same way.
-pub extern service Floats {
-    fn get(@ptr mut mode: [u32]) -> i32 = "fegetenv"
-    fn set(@ptr mode: [u32]) -> i32 = "fesetenv"
-}
-/// Numbers too small to hear are up to a hundred times slower to work with. Rounds them to zero.
-priv fn skip_tiny_numbers() needs { Floats } {
-    let mode = [0u32; 8]
-    let _ = Floats.get(mut mode)
-    mode[7] = mode[7] | 0x8040
-    let _ = Floats.set(mode)
-}
 
 priv struct Stop { why: str }
 priv fn stop(why: str) -> Stop { Stop { why: why.clone() } }
@@ -27,8 +14,8 @@ priv fn say(line: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.wri
 
 /// Does what the command line asks with the plugin `T`, whose panel is `F`. Plugins without a panel
 /// of their own use [[panel.Auto]].
-pub fn run<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Floats } {
-    skip_tiny_numbers()
+pub fn run<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, vst.vst3.Floats } {
+    let _ = vst.vst3.skip_tiny_numbers()
     let args = std.os.args()
     if args.len() == 0 { say("What should it do? why, params, speed, render or look"); return 2 }
     let rest = [args[i].clone() for i in 1..args.len()]
@@ -220,16 +207,10 @@ priv fn why<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() -> u8 needs { std.sys
 
 /// Plays up to case `index` again, and has the processor stop at the first thing in it that makes no
 /// number. `scripts/first_nan.c` says where.
-priv fn hunt<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mono: bool, index: u64) needs { Floats } {
+priv fn hunt<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mono: bool, index: u64) needs { vst.vst3.Floats } {
     let t = vst.Trial.new<T, P>(if mono { vst.thorough(192000.0, 1) } else { vst.thorough(48000.0, 2) })
     while t.case() <= index {
-        if t.case() == index {
-            let mode = [0u32; 8]
-            let _ = Floats.get(mut mode)
-            // Stops for what is invalid, a division by zero and an overflow. The low bits say what has happened so far.
-            mode[7] = mode[7] & ~(0x80u32 | 0x200 | 0x400 | 0x3F)
-            let _ = Floats.set(mode)
-        }
+        if t.case() == index { vst.vst3.stop_at_nonsense() }
         if !t.step({ _ => }) { return }
     }
 }
@@ -301,7 +282,7 @@ priv fn say_why(before: (Option<(vst.Event, u64)>, u64)) needs { std.sys.Stdio }
             _ => "something happened"
         }
         say("  $what ${if ago == 0 { "on this very frame" } else { "$ago frames before" }}, and the small block began $into frames before")
-        if event is .NoteOn { .. } { say("  The usual cause: something of the voice's that isn't put back when `key.fresh`, such as an oscillator, a filter or an envelope") }
+        if event is .NoteOn { .. } { say("  The usual cause: something of the voice's that isn't put back when `key.fresh`, such as an oscillator, a filter or an envelope, or when `key.first`, if a whole group shares it, such as noise, a clock or a `dsp.Smooth`") }
         return
     }
     say("  Nothing was played for a while, and the small block began $into frames before")
@@ -639,6 +620,11 @@ priv fn look<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>(args: 
     let d = deck_in<T, P>(vst.Setup { rate: (if instrument { side.rate } else { sound.rate }).to_f32(), max_frames: 512, channels: 2 }, asked.normal, asked.tempo, world.clone())
     let score = if plays { score_of(asked, true)? } else { [] }
     let next: u64 = 0
+    let every = std.num.max((d.setup.rate / 512.0 / 50.0).round().to_u64(), 1)
+    let names = [r.name.clone() for r in vst.ready_presets<T, P>()]
+    let sounds = [panel.Slot { path: world.paths[i].clone(), state: if world.files[i] is .Some(_) { .Ready } else { .None }, picture: vst.Plugin.picture<T>(i, d.stage.io.sound(i)) } for i in 0..world.files.len()]
+    // The window is open all along, so that what builds up in it does.
+    let film = panel.Film.new<F>(vst.Params.specs<P>(), sounds, names, asked.preset, 2)
     let blocks = ((if asked.seconds > 0.0 { asked.seconds } else { 1.0 }) * d.setup.rate.to_f64() / 512.0).to_u64() + 1
     for b in 0..blocks {
         next = d.feed(b * 512, 512, sound, side, asked, score, next)
@@ -648,9 +634,11 @@ priv fn look<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>(args: 
             if side.samples.is_empty() { let xs = d.stage.whole_side(ch, 512); for i in 0..512 { xs[i] = vst.noise(b * 512 + i + ch * 7 + 99) } }
         }
         d.play(512)
+        // Some fifty times a second, as in a host. And twice at the end: the first drawing is where a
+        // panel says what theme it has.
+        if b % every == 0 || b + 2 >= blocks { film.frame(d.normal, info.keeps, d.stage.kept(), d.stage.meters(), d.stage.transport()) }
     }
-    let sounds = [panel.Slot { path: world.paths[i].clone(), state: if world.files[i] is .Some(_) { .Ready } else { .None }, picture: vst.Plugin.picture<T>(i, d.stage.io.sound(i)) } for i in 0..world.files.len()]
-    let c = panel.picture<F>(vst.Params.specs<P>(), d.normal, info.keeps, d.stage.kept(), sounds, [r.name.clone() for r in vst.ready_presets<T, P>()], asked.preset, d.stage.meters(), d.stage.transport(), 2)
+    let c = film.picture()
     try { std.sys.Fs.write(out, std.bytes.Bytes.into_vec(c.png()))? } catch { std.sys.IoError { .. } => fail stop("can't write $out") }
     say("$out: ${c.width} x ${c.height}")
 }

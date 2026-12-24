@@ -6,12 +6,43 @@ namespace vst.vst3
 
 pub extern service Threads {
     @c_symbol("vst_w_main") fn entry() -> std.ffi.CFn<fn(u64) -> u64>
-    fn create(out: u64, how: u64, entry: u64, arg: u64) -> i32 = "pthread_create"
-    fn join(thread: u64, out: u64) -> i32 = "pthread_join"
-    fn rest(microseconds: u32) -> i32 = "usleep"
-    fn open(@ptr path: [u8], how: std.ffi.CStr) -> u64 = "fopen"
+    @target(os: "linux", os: "macos") fn create(mut out: u64, how: u64, entry: u64, arg: u64) -> i32 = "pthread_create"
+    @target(os: "linux", os: "macos") fn join(thread: u64, out: u64) -> i32 = "pthread_join"
+    @target(os: "linux", os: "macos") fn rest(microseconds: u32) -> i32 = "usleep"
+    @target(os: "linux", os: "macos") fn open(@ptr path: [u8], how: std.ffi.CStr) -> u64 = "fopen"
+    @target(os: "windows") fn win_create(how: u64, stack: u64, entry: u64, arg: u64, flags: u32, id: u64) -> u64 = "CreateThread"
+    @target(os: "windows") fn win_wait(thread: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    @target(os: "windows") fn win_close(thread: u64) -> i32 = "CloseHandle"
+    @target(os: "windows") fn win_rest(ms: u32) = "Sleep"
+    @target(os: "windows") fn win_open(@ptr path: [u16], @ptr how: [u16]) -> u64 = "_wfopen"
     fn read(@ptr mut to: [u8], size: std.ffi.CSize, count: std.ffi.CSize, file: u64) -> std.ffi.CSize = "fread"
     fn close(file: u64) -> i32 = "fclose"
+}
+
+/// Runs `entry` on a thread of its own. 0 if there is none to be had.
+priv fn create_thread(entry: u64, arg: u64) -> u64 needs { Threads } {
+    if std.os.target() is .Windows { return Threads.win_create(0, 0, entry, arg, 0, 0) }
+    let out: u64 = 0
+    if Threads.create(mut out, 0, entry, arg) == 0 { out } else { 0 }
+}
+priv fn join_thread(thread: u64) needs { Threads } {
+    if std.os.target() is .Windows { let _ = Threads.win_wait(thread, 0xFFFF_FFFF); let _ = Threads.win_close(thread) } else { let _ = Threads.join(thread, 0) }
+}
+priv fn rest(ms: u32) needs { Threads } {
+    if std.os.target() is .Windows { Threads.win_rest(ms) } else { let _ = Threads.rest(ms * 1000) }
+}
+/// Opens a file for reading. 0 if it can't.
+priv fn open_file(path: str) -> u64 needs { Threads } {
+    if path.contains("\0") { return 0 }
+    if std.os.target() is .Windows {
+        let name = std.utf16.utf8_to_utf16(path)
+        name.push(0)
+        Threads.win_open(name, ['r', 'b', 0])
+    } else {
+        let name = std.bytes.of_str(path)
+        name.push(0)
+        Threads.open(name, c"rb")
+    }
 }
 
 pub linear struct Worker { board: std.sync.Shared<vst.Board>, plugin: u32 }
@@ -22,10 +53,7 @@ priv const PIECE: u64 = 1 << 20
 
 /// The sound in a file, or `None` if there's no file or it isn't one.
 priv fn read_sound(path: str) -> Option<vst.Sound> needs { Threads } {
-    let name = std.bytes.of_str(path)
-    if name.contains(0) { return .None }
-    name.push(0)
-    let file = Threads.open(name, c"rb")
+    let file = open_file(path)
     if file == 0 { return .None }
     let bytes: Vec<u8> = []
     let piece: Vec<u8> = Vec.filled(PIECE, 0)
@@ -57,12 +85,12 @@ pub fn make_sound(plugin: u32, board: std.sync.Shared<vst.Board>, setup: vst.Set
 }
 
 /// Starts the thread, and returns what [[stop_worker]] needs: 0 if there is no thread.
-pub fn start_worker(plugin: u32, move board: std.sync.Shared<vst.Board>, scratch: u64) -> (u64, u64) needs { std.Unsafe, Threads } {
+pub fn start_worker(plugin: u32, move board: std.sync.Shared<vst.Board>) -> (u64, u64) needs { Threads } {
     match move std.hot.try_box_new_shared<Worker>(Worker { board: move board, plugin }) {
         .Err(w) => { free_worker(move w); (0, 0) }
         .Ok(h) => {
-            poke<u64>(scratch, 0)
-            if Threads.create(scratch, 0, Threads.entry().raw(), h) == 0 { return (peek<u64>(scratch), h) }
+            let thread = create_thread(Threads.entry().raw(), h)
+            if thread != 0 { return (thread, h) }
             if move std.hot.try_box_into_inner<Worker>(h) is .Some(w) { free_worker(move w) }
             (0, 0)
         }
@@ -72,7 +100,7 @@ pub fn start_worker(plugin: u32, move board: std.sync.Shared<vst.Board>, scratch
 pub fn stop_worker(thread: u64, h: u64) needs { Threads } {
     if h == 0 { return }
     let _ = std.hot.try_with_box<Worker, ()>(h) { w => w.board.with { b => b.depot.quit() } }
-    let _ = Threads.join(thread, 0)
+    join_thread(thread)
     if move std.hot.try_box_into_inner<Worker>(h) is .Some(w) { free_worker(move w) }
 }
 priv fn deliver(board: std.sync.Shared<vst.Board>, slot: u64, epoch: u64, move sound: vst.Sound) {
@@ -99,7 +127,7 @@ priv fn free_worker(move w: Worker) {
             let wanted = board.with { b => b.depot.take_wanted() }
             let epoch = board.with { b => b.depot.epoch() }
             if wanted == 0 {
-                let _ = Threads.rest(20_000)
+                rest(20)
                 for slot in 0..64 {
                     if fades[slot] == 0 || board.with({ b => b.depot.is_waiting(slot) }) { continue }
                     fades[slot] -= 1

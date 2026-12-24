@@ -4,11 +4,14 @@ namespace arp
 
 @export("vst_plugin")
 pub fn plugin(call: vst.Call) -> u64 {
-    if call.editor() is .Some(ask) { return provide { std.Unsafe } { provide { panel.X11 } { panel.answer<Face>(ask) } } }
+    if call.editor() is .Some(ask) { return provide { std.Unsafe } { provide { surface.System } { panel.answer<Face>(ask) } } }
     vst.answer(Arp_PROVEN, call)
 }
-pub fn main() -> u8 { provide { studio.Floats } { provide { std.sys.Host } { studio.run<Arp, Params, Face>() } } }
+pub fn main() -> u8 { provide { vst.vst3.Floats } { provide { std.sys.Host } { studio.run<Arp, Params, Face>() } } }
 
+// A host looks for the first of these, and Linux and macOS each have two of their own.
 @export("GetPluginFactory") pub fn vst3_factory() -> u64 { provide { vst.vst3.Entry } { vst.vst3.Entry.factory() } }
 @export("ModuleEntry") pub fn vst3_open(library: u64) -> bool { true }
 @export("ModuleExit") pub fn vst3_close() -> bool { true }
+@export("bundleEntry") pub fn vst3_open_mac(bundle: u64) -> bool { true }
+@export("bundleExit") pub fn vst3_close_mac() -> bool { true }

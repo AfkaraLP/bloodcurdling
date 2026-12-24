@@ -9,6 +9,7 @@ pub extern service Entry {
 priv struct Factory { classes: Vec<vst.Described>, refs: u32 }
 
 priv extern service Slots3 {
+    fn stay_loaded() = "vst_stay_loaded"
     @c_symbol("vst_f_query") fn query() -> std.ffi.CFn<fn(Face, u64, u64) -> i32>
     @c_symbol("vst_f_retain") fn retain() -> std.ffi.CFn<fn(Face) -> u32>
     @c_symbol("vst_f_release") fn release() -> std.ffi.CFn<fn(Face) -> u32>
@@ -49,6 +50,7 @@ priv fn all_classes() -> Vec<vst.Described> needs { Code } {
 
 @export("vst_factory") pub fn new_factory() -> u64 {
     provide { std.Unsafe } { provide { Mem, Code, Slots3 } {
+        Slots3.stay_loaded()
         let cell = Mem.calloc(bytes_of(1), bytes_of(24 + 8 * 10))
         if cell == 0 { return 0 }
         poke<u64>(cell, std.hot.box_new_shared<Factory>(Factory { classes: all_classes(), refs: 1 }))

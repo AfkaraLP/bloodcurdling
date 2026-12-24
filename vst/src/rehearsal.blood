@@ -151,3 +151,39 @@ pub fn loudness(xs: [f32]) -> f32 {
     for x in xs { sum += x.to_f64() * x.to_f64() }
     if xs.len() == 0 { 0.0 } else { (sum / xs.len().to_f64()).sqrt().to_f32() }
 }
+/// How much of the frequency `hz` there is in `xs`: 0.5 for a sine wave there that goes up to 0.5. To
+/// tell two frequencies apart it takes 4 divided by their distance in seconds, so 0.1 s for 40 Hz.
+pub fn strength(xs: [f32], hz: f32, rate: f32) -> f32 {
+    if xs.len() == 0 { return 0.0 }
+    // Two hands going round, one at `hz` and one that fades the ends of the sound.
+    let turn = std.f64.TAU * hz.to_f64() / rate.to_f64()
+    let fade = std.f64.TAU / xs.len().to_f64()
+    let (tc, ts, fc, fs) = (turn.cos(), turn.sin(), fade.cos(), fade.sin())
+    let (c, s, e, f): (f64, f64, f64, f64) = (1.0, 0.0, 1.0, 0.0)
+    let (re, im): (f64, f64) = (0.0, 0.0)
+    for x in xs {
+        let x = x.to_f64() * (0.5 - 0.5 * e)
+        re += x * c
+        im += x * s
+        let (c2, s2, e2, f2) = (c * tc - s * ts, s * tc + c * ts, e * fc - f * fs, f * fc + e * fs)
+        c = c2; s = s2; e = e2; f = f2
+    }
+    (4.0 * (re * re + im * im).sqrt() / xs.len().to_f64()).to_f32()
+}
+/// How many cents the sound in `xs` is above `hz`, or below it if negative. It listens up to 50 cents
+/// either way, half of a semitone.
+///
+/// ```blood
+/// r.press(69, 0.8)
+/// let out = r.play(24000) { _, _ => 0.0 }
+/// assert vst.cents_off(out[0], 440.0, 48000.0).abs() < 3.0
+/// ```
+pub fn cents_off(xs: [f32], hz: f32, rate: f32) -> f32 {
+    let (best, most): (f32, f32) = (0.0, 0.0)
+    for c in 0..101 {
+        let cents = c.to_f32() - 50.0
+        let now = strength(xs, (hz.to_f64() * (cents.to_f64() / 1200.0).exp2()).to_f32(), rate)
+        if now > most { most = now; best = cents }
+    }
+    best
+}

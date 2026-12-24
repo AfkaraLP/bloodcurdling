@@ -311,3 +311,20 @@ priv fn helpers_agree() -> bool {
 }
 /// Panning keeps its loudness, and the eight at a time match their twins.
 priv const HELPERS_AGREE: Fact = Fact(helpers_agree())
+
+priv fn every_so_often() -> bool {
+    let (a, b) = (Every.new(), Every.after(2))
+    let (first, second): (u64, u64) = (0, 0)
+    // One bit per frame.
+    for i in 0..12 { if a.due(4) { first |= 1 << i }; if b.due(4) { second |= 1 << i } }
+    a.restart()
+    let again = a.due(4) && !a.due(4)
+    let (n, w) = (Noise.new(3), dsp.wide.Noise.new(3))
+    let (x, y) = (n.next(), w.next().lane(5))
+    let moved = n.next() != x && w.next().lane(5) != y
+    n.restart()
+    w.restart()
+    first == 0b0001_0001_0001 && second == 0b0100_0100_0100 && again && moved && n.next() == x && w.next().lane(5) == y
+}
+/// [[Every]] is due on the first frame and then every so many, and noise can start over.
+priv const EVERY_SO_OFTEN: Fact = Fact(every_so_often())

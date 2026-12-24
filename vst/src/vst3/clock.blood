@@ -1,0 +1,58 @@
+/// What makes an open window tick 60 times a second.
+///
+/// On Linux it's the host's `IRunLoop`, as hosts there share no event loop with their plugins. Windows
+/// and macOS have one for the whole program, and it takes a timer from anybody.
+namespace vst.vst3
+
+pub extern service Clock {
+    @target(os: "windows") @c_symbol("vst_v_win_beat") fn win_beat() -> std.ffi.CFn<fn(u64, u32, u64, u32)>
+    @target(os: "windows") fn win_start(window: u64, id: u64, ms: u32, beat: u64) -> u64 = "SetTimer"
+    @target(os: "windows") fn win_stop(window: u64, id: u64) -> i32 = "KillTimer"
+
+    @target(os: "macos") @c_symbol("vst_v_mac_beat") fn mac_beat() -> std.ffi.CFn<fn(u64, u64)>
+    @target(os: "macos") fn mac_loop() -> u64 = "CFRunLoopGetMain"
+    @target(os: "macos") fn mac_new(how: u64, first: f64, every: f64, flags: u64, order: i64, beat: u64, context: MacContext) -> u64 = "CFRunLoopTimerCreate"
+    @target(os: "macos") fn mac_add(events: u64, timer: u64, modes: u64) = "CFRunLoopAddTimer"
+    @target(os: "macos") fn mac_stop(timer: u64) = "CFRunLoopTimerInvalidate"
+    @target(os: "macos") fn mac_release(object: u64) = "CFRelease"
+    @target(os: "macos") fn mac_symbol(library: i64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os: "macos") fn mac_pool() -> u64 = "objc_autoreleasePoolPush"
+    @target(os: "macos") fn mac_drain(pool: u64) = "objc_autoreleasePoolPop"
+}
+@repr(C) @derive(Copy)
+pub struct MacContext { version: i64, info: u64, retain: u64, release: u64, describe: u64 }
+
+/// Has the system call [[beat]] for the view in `cell`. Returns what [[stop_clock]] needs, or 0.
+priv fn start_clock(cell: u64, parent: u64) -> u64 needs { std.Unsafe, Clock } {
+    if std.os.target() is .Windows {
+        // A window's timers are told apart by a number, and the cell's address is nobody else's.
+        return Clock.win_start(parent, cell, 16, Clock.win_beat().raw())
+    }
+    if std.os.target() is .MacOs {
+        // These modes keep it going while a menu is open or a window is dragged. The system compares
+        // them by address, so it has to be its own.
+        let modes = Clock.mac_symbol(-2, c"kCFRunLoopCommonModes")
+        if modes == 0 { return 0 }
+        let timer = Clock.mac_new(0, 0.0, 1.0 / 60.0, 0, 0, Clock.mac_beat().raw(), MacContext { version: 0, info: cell, retain: 0, release: 0, describe: 0 })
+        if timer != 0 { Clock.mac_add(Clock.mac_loop(), timer, peek<u64>(modes)) }
+        return timer
+    }
+    0
+}
+priv fn stop_clock(cell: u64, parent: u64, clock: u64) needs { Clock } {
+    if clock == 0 { return }
+    if std.os.target() is .Windows { let _ = Clock.win_stop(parent, cell) }
+    if std.os.target() is .MacOs { Clock.mac_stop(clock); Clock.mac_release(clock) }
+}
+
+@target(os: "windows") @c_fn("vst_v_win_beat") pub fn win_beat(window: u64, message: u32, id: u64, time: u32) {
+    provide { std.Unsafe } { provide { Mem, Host, Code } { beat(id) } }
+}
+@target(os: "macos") @c_fn("vst_v_mac_beat") pub fn mac_beat(timer: u64, cell: u64) {
+    provide { std.Unsafe } { provide { Mem, Host, Code, Clock } {
+        // What Cocoa makes along the way goes with this beat, and not when the user next moves the mouse.
+        let pool = Clock.mac_pool()
+        beat(cell)
+        Clock.mac_drain(pool)
+    } }
+}

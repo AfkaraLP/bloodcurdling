@@ -2,5 +2,18 @@ Package {
     name: "vst"
     src: "src"
     caps: []
-    ffi: Ffi { symbols: ["vst_*", "malloc", "calloc", "free", "memcpy", "memset", "memmove", "blood_last_trap_*", "strlen", "write", "fegetenv", "fesetenv", "pthread_create", "pthread_join", "usleep", "fopen", "fread", "fclose", "@indirect"], linux: Link { libs: ["m"] } }
+    ffi: Ffi {
+        symbols: [
+            "vst_*", "malloc", "calloc", "free", "memcpy", "memset", "memmove", "blood_last_trap_*", "strlen", "fread", "fclose", "@indirect"
+            // Linux and macOS.
+            "write", "fegetenv", "fesetenv", "pthread_create", "pthread_join", "usleep", "fopen"
+            // Windows.
+            "_write", "_controlfp_s", "_clearfp", "CreateThread", "WaitForSingleObject", "CloseHandle", "Sleep", "_wfopen", "SetTimer", "KillTimer"
+            // macOS.
+            "CFRunLoopGetMain", "CFRunLoopTimerCreate", "CFRunLoopAddTimer", "CFRunLoopTimerInvalidate", "CFRelease", "dlsym", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop"
+        ]
+        linux: Link { libs: ["m"], c_sources: ["src/vst3/stay_loaded.c"] }
+        windows: Link { libs: ["user32"], c_sources: ["src/vst3/stay_loaded.c", "src/vst3/only_in_plugins.c"] }
+        macos: Link { frameworks: ["CoreFoundation", "Foundation"], c_sources: ["src/vst3/stay_loaded.c", "src/vst3/only_in_plugins.c"] }
+    }
 }

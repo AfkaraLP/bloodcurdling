@@ -1,0 +1,141 @@
+/// The window: a [[Panel]] on a `surface.Surface`, connected to the plugin.
+namespace panel
+
+/// An open window with a panel in it.
+pub struct Window<P> {
+    priv surface: surface.Surface
+    priv link: vst.Link
+    priv face: P
+    priv ui: Ui
+    priv dirty: bool
+    /// Which of the kept numbers' versions is shown.
+    priv version: u64
+    /// Which of the sounds' versions is shown.
+    priv heard: u64
+}
+
+/// Answers an editor's [[vst.Ask]] with the panel `P`.
+pub fn answer<P: Panel + std.Storable>(ask: vst.Ask) -> u64 needs { surface.System } {
+    match ask {
+        .Size => {
+            let s = Panel.size<P>()
+            vst.resizable_window(s.width, s.height)
+        }
+        .Open { parent, link, width, height } => open<P>(parent, link, width, height)
+        .Tick { view } => { on<P>(view, .Tick); 0 }
+        .Resize { view, width, height } => { on<P>(view, .Resize { width, height }); 0 }
+        .Close { view } => { on<P>(view, .Close); 0 }
+    }
+}
+
+@derive(Copy) priv enum Step { Tick, Resize { width: u32, height: u32 }, Close }
+
+priv fn on<P: Panel + std.Storable>(view: u64, step: Step) needs { surface.System } {
+    let boxed = std.hot.box_take<Box<Window<P>>>(view)
+    let slot = boxed.view_of_mut()
+    match step {
+        .Tick => slot[0].tick()
+        .Resize { width, height } => { slot[0].surface.resize(width, height); slot[0].tick() }
+        .Close => slot[0].surface.close()
+    }
+    std.hot.box_put<Box<Window<P>>>(view, move boxed)
+    if step is .Close { std.hot.box_drop<Box<Window<P>>>(view) }
+}
+
+priv fn open<P: Panel + std.Storable>(parent: vst.Parent, link: vst.Link, width: u32, height: u32) -> u64 needs { surface.System } {
+    let .Some(s) = move surface.Surface.open(parent, width, height) else { return 0 }
+    let specs = [link.spec_at(i) for i in 0..link.count()]
+    let ui = Ui.new(specs, Panel.size<P>(), s.width(), s.height())
+    let w = Window<P> { surface: move s, link, face: Panel.new<P>(), ui, version: std.u64.MAX, heard: std.u64.MAX, dirty: true }
+    w.ui.sync_presets(link.presets(), link.preset())
+    w.tick()
+    std.hot.box_new<Box<Window<P>>>(Box.new(move w))
+}
+
+/// Handles what the user did, and draws if anything changed.
+pub fn Window.tick<P: Panel>(mut w: Window<P>) needs { surface.System } {
+    w.ui.beat()
+    w.sync()
+    // A press and its release can arrive together. Drawing between them lets a click be seen.
+    loop {
+        let more = w.read_events()
+        if w.surface.width() != w.ui.canvas.width || w.surface.height() != w.ui.canvas.height { w.ui.resize(w.surface.width(), w.surface.height()); w.dirty = true }
+        if w.dirty || w.ui.is_moving() {
+            w.dirty = false
+            frame(mut w.face, mut w.ui)
+            for e in w.ui.end_frame() {
+                match e {
+                    .Begin { index } => w.link.begin_at(index)
+                    .Set { index, normal } => w.link.set_normal_at(index, normal)
+                    .End { index } => w.link.end_at(index)
+                    .Press { note, velocity } => w.link.press(note, velocity)
+                    .Release { note } => w.link.release(note)
+                    .Keep { index, value } => w.link.keep(index, value)
+                }
+                // Something else on the panel may show the same value.
+                w.dirty = true
+            }
+            if w.ui.take_preset() is .Some(k) { w.link.load_preset(k); w.sync(); w.dirty = true }
+            w.surface.take_keys(w.ui.is_typing())
+            for (slot, path) in w.ui.take_chosen() { w.link.choose(slot, path); w.dirty = true }
+            if w.ui.wants_folder() is .Some(folder) {
+                let at: str = if folder == "" { surface.home() } else { folder.clone() }
+                w.ui.sync_folder(at, surface.list_folder(at))
+                w.dirty = true
+            }
+        }
+        if !more { break }
+    }
+    w.surface.show(w.ui.canvas.pixels.view_of())
+}
+
+/// Picks up what moved in the plugin.
+priv fn Window.sync<P: Panel>(mut w: Window<P>) {
+    for i in 0..w.ui.normal.len() {
+        let x = w.link.normal_at(i)
+        if x != w.ui.normal[i] { w.ui.normal[i] = x; w.dirty = true }
+    }
+    for i in 0..w.ui.meters.len() {
+        let x = w.link.meter_at(i)
+        if x != w.ui.meters[i] { w.ui.meters[i] = x; w.dirty = true }
+    }
+    let version = w.link.kept_version()
+    if version != w.version {
+        w.version = version
+        let limits = w.link.keeps()
+        w.ui.sync_kept(limits, [w.link.kept(i) for i in 0..limits.count])
+        w.dirty = true
+    }
+    if w.link.preset() != w.ui.preset { w.ui.sync_presets(w.link.presets(), w.link.preset()); w.dirty = true }
+    let heard = w.link.sounds_version()
+    if heard != w.heard {
+        w.heard = heard
+        let count = w.link.sounds()
+        w.ui.sync_sounds(count)
+        for slot in 0..count { w.ui.sync_sound(slot, w.link.path(slot), w.link.file_state(slot), w.link.picture(slot)) }
+        w.dirty = true
+    }
+    let rate = w.link.rate()
+    if rate != w.ui.rate() { w.ui.sync_rate(rate); w.dirty = true }
+    let t = w.link.transport()
+    if t.tempo != w.ui.transport.tempo || t.playing != w.ui.transport.playing || t.beat != w.ui.transport.beat {
+        w.ui.sync_transport(t)
+        w.dirty = true
+    }
+}
+
+/// Reads events until there are none, or a button went up or down. Returns whether there may be more.
+priv fn Window.read_events<P: Panel>(mut w: Window<P>) -> bool needs { surface.System } {
+    while w.surface.next() is .Some(e) {
+        w.dirty = true
+        match e {
+            .Move { x, y } => w.ui.mouse_at(x, y)
+            .Press { x, y, shift } => { w.ui.mouse_at(x, y); w.ui.press(shift); return true }
+            .Release { x, y } => { w.ui.mouse_at(x, y); w.ui.release(); return true }
+            .Leave => if !w.ui.mouse.down { w.ui.mouse_at(-1.0, -1.0) }
+            .Wheel { x, y, steps } => { w.ui.mouse_at(x, y); w.ui.wheel(steps) }
+            .Key { key } => w.ui.key(key)
+        }
+    }
+    false
+}

@@ -6,11 +6,8 @@
 ///
 /// shows what is in the first slot, and a click on it opens a list of WAV files. The host saves the
 /// file's path with the song. This is pure like the rest: the list says which folder it wants to
-/// see with [[Ui.wants_folder]], and `x11.blood` looks.
+/// see with [[Ui.wants_folder]], and `window.blood` looks.
 namespace panel
-
-/// Something in a folder.
-pub struct Entry { pub name: str, pub is_folder: bool }
 
 /// What a [[Ui]] knows of one of the plugin's sounds. `picture` is [[vst.Plugin.picture]].
 pub struct Slot { pub path: str, pub state: vst.FileState, pub picture: Vec<f32> }
@@ -20,7 +17,7 @@ priv struct Browser {
     slot: u64
     folder: str
     /// `None` until the window has looked.
-    entries: Option<Vec<Entry>>
+    entries: Option<Vec<surface.Entry>>
     /// How many rows are above the first one shown.
     top: u64
 }
@@ -149,8 +146,8 @@ pub fn Ui.wants_folder(ui: Ui) -> Option<str> {
 }
 /// Hands over what is in `folder`. Folders go first, each kind by name; what is neither a folder nor
 /// a WAV file is left out, and so is what is hidden.
-pub fn Ui.sync_folder(mut ui: Ui, folder: str, entries: Vec<Entry>) {
-    let kept = [Entry { name: e.name.clone(), is_folder: e.is_folder } for e in entries if !e.name.starts_with(".") && (e.is_folder || ends_with_wav(e.name))]
+pub fn Ui.sync_folder(mut ui: Ui, folder: str, entries: Vec<surface.Entry>) {
+    let kept = [surface.Entry { name: e.name.clone(), is_folder: e.is_folder } for e in entries if !e.name.starts_with(".") && (e.is_folder || ends_with_wav(e.name))]
     kept.sort_by { a, b => if a.is_folder != b.is_folder { if a.is_folder { .Less } else { .Greater } } else { std.text.cmp(a.name, b.name) } }
     let .Some(b) = std.mem.take(mut ui.browser) else { return }
     ui.browser = .Some(Browser { slot: b.slot, folder: folder.clone(), entries: .Some(kept), top: 0 })
@@ -163,13 +160,17 @@ priv fn last_part(path: str) -> str {
     let parts = path.split("/")
     if parts.len() == 0 { "" } else { parts[parts.len() - 1].clone() }
 }
-/// `/a` for `/a/b`, `/` for `/a`, and `""` for what is in no folder.
+/// `/a` for `/a/b`, `/` for `/a`, and `""` for what is in no folder. On Windows `/` is where the
+/// drives are, so it's also what `C:/` is in.
 priv fn folder_of(path: str) -> str {
+    if is_drive(path) { return "/" }
     let name = last_part(path)
     let n = path.len() - name.len()
-    if n <= 1 { path[..n].clone() } else { path[..n - 1].clone() }
+    if n <= 1 || is_drive(path[..n]) { path[..n].clone() } else { path[..n - 1].clone() }
 }
-priv fn joined(folder: str, name: str) -> str { if folder.ends_with("/") { "$folder$name" } else { "$folder/$name" } }
+/// `C:/`.
+priv fn is_drive(path: [u8]) -> bool { path.len() == 3 && path[1] == ':' && path[2] == '/' }
+priv fn joined(folder: str, name: str) -> str { if folder == "/" && name.len() == 2 && name.ends_with(":") { "$name/" } else if folder.ends_with("/") { "$folder$name" } else { "$folder/$name" } }
 /// The end of `text` that fits in `width`, as the end of a path says the most.
 priv fn shortened(text: str, width: f32, size: f32) -> str {
     if text_width(text, size) <= width { return text.clone() }
@@ -180,4 +181,12 @@ priv fn shortened(text: str, width: f32, size: f32) -> str {
         if from >= text.len() || text_width(text[from..], size) + size <= width { break }
     }
     if from >= text.len() { "" } else { "..${text[from..]}" }
+}
+
+test "folders on Windows lead up to the drives and back" {
+    assert folder_of("C:/Users/me/a.wav") == "C:/Users/me"
+    assert folder_of("C:/Users") == "C:/"
+    assert folder_of("C:/") == "/"
+    assert joined("/", "C:") == "C:/" && joined("C:/", "Users") == "C:/Users"
+    assert folder_of("/a/b") == "/a" && folder_of("/a") == "/" && joined("/", "a") == "/a"
 }

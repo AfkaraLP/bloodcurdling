@@ -106,8 +106,10 @@ pub fn Lfo.next(mut o: Lfo, shape: Sway, hz: f32, rate: f32) -> f32 {
 
 /// White noise. The same seed always makes the same noise, so a song renders the same twice.
 @derive(Copy)
-pub struct Noise { priv state: u64 }
-pub fn Noise.new(seed: u64) -> Noise { Noise { state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1 } }
+pub struct Noise { priv state: u64, priv start: u64 }
+pub fn Noise.new(seed: u64) -> Noise { let start = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1; Noise { state: start, start } }
+/// Makes the same noise from the beginning, for a note that has to sound the same every time.
+pub fn Noise.restart(mut n: Noise) { n.state = n.start }
 /// Between -1 and 1.
 @inline
 pub fn Noise.next(mut n: Noise) -> f32 {

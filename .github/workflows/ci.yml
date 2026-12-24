@@ -1,0 +1,66 @@
+# What `mise run validate` and `mise run test` do, on every system: the framework, the examples, and a
+# synth and an effect as `mise run new` makes them.
+name: ci
+on:
+  push: { branches: [main], paths-ignore: ["**.md", "docs/**", "LICENSE"] }
+  pull_request: { paths-ignore: ["**.md", "docs/**", "LICENSE"] }
+permissions: { contents: read }
+concurrency: { group: "ci-${{ github.ref }}", cancel-in-progress: true }
+
+jobs:
+  plugins:
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-24.04, macos-15, windows-2025] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v5
+      - name: Blood, on Linux and macOS
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -O https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
+          sh install.sh --version 0.0.22
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Blood, on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -MaximumRetryCount 5 -RetryIntervalSec 3 https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.ps1 -OutFile install.ps1
+          ./install.ps1 -Version 0.0.22
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - uses: jdx/mise-action@v3
+        if: runner.os != 'Windows'
+      - name: mise, on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -MaximumRetryCount 5 -RetryIntervalSec 3 https://github.com/jdx/mise/releases/download/v2026.12.15/mise-v2026.12.15-windows-x64.zip -OutFile $env:RUNNER_TEMP\mise.zip
+          Expand-Archive $env:RUNNER_TEMP\mise.zip $env:RUNNER_TEMP
+          "$env:RUNNER_TEMP\mise\bin" >> $env:GITHUB_PATH
+          & "$env:RUNNER_TEMP\mise\bin\mise.exe" trust
+          & "$env:RUNNER_TEMP\mise\bin\mise.exe" install
+      - name: A screen, on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy xvfb libx11-6 libxcomposite1 libxcb1
+          Xvfb :99 -screen 0 1280x1024x24 +extension Composite &
+          echo DISPLAY=:99 >> "$GITHUB_ENV"
+      # Saved right away, so that a run that fails later doesn't build it again.
+      - id: validator
+        uses: actions/cache/restore@v4
+        with: { path: .cache/validator/bin, key: "validator-${{ matrix.os }}-${{ hashFiles('scripts/vst3sdk.version') }}" }
+      - id: ready
+        run: mise run validator
+      - uses: actions/cache/save@v4
+        if: steps.validator.outputs.cache-hit != 'true'
+        with: { path: .cache/validator/bin, key: "validator-${{ matrix.os }}-${{ hashFiles('scripts/vst3sdk.version') }}" }
+      - run: mise run new my_synth instrument && mise run new my_effect
+      - run: mise run validate
+        if: "!cancelled() && steps.ready.outcome == 'success'"
+      - run: mise run test
+        if: "!cancelled() && steps.ready.outcome == 'success'"
+      - uses: actions/upload-artifact@v4
+        if: "!cancelled()"
+        with: { name: "windows-of-the-plugins-${{ matrix.os }}", path: "build/*.png", retention-days: 7 }

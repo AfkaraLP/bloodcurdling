@@ -24,9 +24,22 @@
 /// The `panel` package is a ready-made one.
 namespace vst
 
-/// The host's window, which the editor's goes inside.
+/// The host's window, which the editor's goes inside. There is only ever the one of the system the
+/// plugin runs on, and `surface.Surface` takes any of them.
 @derive(Copy)
-pub enum Parent { X11 { window: u32 } }
+pub enum Parent {
+    /// Linux.
+    X11 { window: u32 }
+    /// Windows: an `HWND`. Sizes are in pixels.
+    Win32 { window: u64 }
+    /// macOS: an `NSView *`. Sizes are in points.
+    Cocoa { view: u64 }
+}
+/// The window a host on this system gave.
+pub fn Parent.of(handle: u64) -> Parent {
+    if std.os.target() is .Windows { .Win32 { window: handle } } else if std.os.target() is .MacOs { .Cocoa { view: handle } } else { .X11 { window: (handle & 0xFFFF_FFFF).to_u32() } }
+}
+pub fn Parent.raw(p: Parent) -> u64 { match p { .X11 { window } => window.to_u64(), .Win32 { window } => window, .Cocoa { view } => view } }
 
 /// What an editor is asked to do. Always on the host's main thread.
 @derive(Copy)
@@ -61,7 +74,7 @@ pub fn Call.editor(call: Call) -> Option<Ask> {
     let (width, height, _) = window_size(call.c)
     match call.op {
         16 => .Some(.Size)
-        17 => .Some(.Open { parent: .X11 { window: call.a.to_u32() }, link: Link { desk: call.b }, width, height })
+        17 => .Some(.Open { parent: Parent.of(call.a), link: Link { desk: call.b }, width, height })
         18 => .Some(.Tick { view: call.a })
         19 => .Some(.Resize { view: call.a, width, height })
         20 => .Some(.Close { view: call.a })
@@ -74,10 +87,7 @@ pub fn Call.edit(plugin: u32, ask: Ask) -> Call {
     let blank = Call { plugin, op: OP_SIZE, a: 0, b: 0, c: 0, rate: 0.0, flags: 0 }
     match ask {
         .Size => blank
-        .Open { parent, link, width, height } => {
-            let .X11 { window: w } = parent
-            Call { op: OP_OPEN, a: w.to_u64(), b: link.desk, c: window(width, height), ..blank }
-        }
+        .Open { parent, link, width, height } => Call { op: OP_OPEN, a: parent.raw(), b: link.desk, c: window(width, height), ..blank }
         .Tick { view } => Call { op: OP_TICK, a: view, ..blank }
         .Resize { view, width, height } => Call { op: OP_RESIZE, a: view, c: window(width, height), ..blank }
         .Close { view } => Call { op: OP_CLOSE, a: view, ..blank }

@@ -2,8 +2,6 @@ Package {
     name: "panel"
     src: "src"
     caps: []
-    deps: [Dep { name: "vst", allow_ffi: true }]
-    // For the one file that opens a window. Everything else here is pure. libxcb is loaded when a
-    // window opens, so building needs no X11 packages and a plugin still loads without them.
-    ffi: Ffi { symbols: ["dlopen", "dlsym", "memcpy", "free", "getenv", "opendir", "readdir", "closedir", "@indirect"] }
+    // Everything here is pure except `window.blood`, which opens a `surface`.
+    deps: [Dep { name: "vst", allow_ffi: true }, Dep { name: "surface", allow_ffi: true }]
 }

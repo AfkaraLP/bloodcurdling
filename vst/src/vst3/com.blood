@@ -11,7 +11,9 @@
 /// ...
 /// ```
 ///
-/// Nothing here comes from Steinberg's SDK. The layouts are those of the VST 3.8 ABI on 64-bit Linux.
+/// Nothing here comes from Steinberg's SDK. The layouts are those of the VST 3.8 ABI on 64-bit
+/// systems. Windows differs in two things, as VST3 is COM there: some answers have other numbers, and
+/// ids another order of bytes. Both are settled in this file.
 namespace vst.vst3
 
 /// What a `this` pointer points at.
@@ -20,16 +22,14 @@ pub struct Face { table: u64, cell: u64 }
 
 pub const OK: i32 = 0
 pub const FALSE: i32 = 1
-pub const BAD_ARGUMENT: i32 = 2
-pub const NOT_IMPLEMENTED: i32 = 3
-pub const FAILED: i32 = 4
-pub const NO_INTERFACE: i32 = -1
+pub const BAD_ARGUMENT: i32 = if std.os.target() is .Windows { -0x7FF8_FFA9 } else { 2 }
+pub const NOT_IMPLEMENTED: i32 = if std.os.target() is .Windows { -0x7FFF_BFFF } else { 3 }
+pub const FAILED: i32 = if std.os.target() is .Windows { -0x7FFF_BFFB } else { 4 }
+pub const NO_INTERFACE: i32 = if std.os.target() is .Windows { -0x7FFF_BFFE } else { -1 }
 
 pub extern service Mem {
     fn calloc(n: std.ffi.CSize, size: std.ffi.CSize) -> u64 = "calloc"
     fn free(p: u64) = "free"
-    fn get_float_mode(p: u64) -> i32 = "fegetenv"
-    fn set_float_mode(p: u64) -> i32 = "fesetenv"
     fn memset(to: u64, byte: i32, bytes: std.ffi.CSize) -> u64 = "memset"
     fn memmove(to: u64, from: u64, bytes: std.ffi.CSize) -> u64 = "memmove"
     /// Copies samples out of the host's memory, and back into it.
@@ -74,8 +74,25 @@ priv fn word(hi: u32, lo: u32) -> u64 {
     for i in 0..8 { out = (out << 8) | ((n >> (8 * i)) & 255) }
     out
 }
-pub fn read_iid(at: u64) -> Iid needs { std.Unsafe } { Iid { a: peek(at), b: peek(at + 8) } }
-pub fn write_iid(at: u64, x: Iid) needs { std.Unsafe } { poke(at, x.a); poke(at + 8, x.b) }
+pub fn read_iid(at: u64) -> Iid needs { std.Unsafe } { Iid { a: com_order(peek(at)), b: peek(at + 8) } }
+pub fn write_iid(at: u64, x: Iid) needs { std.Unsafe } { poke(at, com_order(x.a)); poke(at + 8, x.b) }
+/// The first half of an id as this system stores it. Doing it twice changes nothing.
+priv fn com_order(a: u64) -> u64 { if std.os.target() is .Windows { swap_guid(a) } else { a } }
+/// COM keeps an id's first four bytes, and the two pairs after them, little end first.
+priv fn swap_guid(a: u64) -> u64 {
+    let n: u64 = 0
+    let from: [u32; 8] = [3, 2, 1, 0, 5, 4, 7, 6]
+    for i in 0..8 { n = n | (((a >> (8 * from[i])) & 255) << (8 * i.to_u32())) }
+    n
+}
+
+test "Windows ids are COM's" {
+    // The bytes of `IUnknown`'s neighbour in Steinberg's notation, 01234567-89ab-cdef.
+    let a = iid(0x01234567, 0x89ABCDEF, 0, 0).a
+    assert [((a >> (8 * i)) & 255).to_u8() for i in 0..8u32] == [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF]
+    assert [((swap_guid(a) >> (8 * i)) & 255).to_u8() for i in 0..8u32] == [0x67, 0x45, 0x23, 0x01, 0xAB, 0x89, 0xEF, 0xCD]
+    assert swap_guid(swap_guid(a)) == a
+}
 
 pub const UNKNOWN: Iid = iid(0x00000000, 0x00000000, 0xC0000000, 0x00000046)
 pub const PLUGIN_BASE: Iid = iid(0x22888DDB, 0x156E45AE, 0x8358B348, 0x08190625)
@@ -93,6 +110,7 @@ pub const FACTORY_2: Iid = iid(0x0007B650, 0xF24B4C0B, 0xA464EDB9, 0xF00B2ABB)
 pub const FACTORY_3: Iid = iid(0x4555A2AB, 0xC1234E57, 0x9B122910, 0x36878931)
 pub const VIEW: Iid = iid(0x5BC32507, 0xD06049EA, 0xA6151B52, 0x2B755B29)
 pub const RUN_LOOP: Iid = iid(0x18C35366, 0x97764F1A, 0x9C5B8385, 0x7A871389)
+pub const CONTENT_SCALE: Iid = iid(0x65ED9690, 0x8AC44525, 0x8AADEF7A, 0x72EA703F)
 pub const TIMER: Iid = iid(0x10BDD94F, 0x41424774, 0x821FAD8F, 0xECA72CA9)
 
 /// Writes `text` as a C string into `room` bytes, cutting it at a character if it's too long.

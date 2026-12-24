@@ -17,6 +17,9 @@ pub struct Key {
     /// Whether the lane was silent. Restart its oscillators and filters then: they kept running for
     /// however long the host's block was, so without that no two takes sound quite the same.
     pub fresh: bool
+    /// Whether every lane was silent. What the lanes of a group share, such as noise, a clock or a
+    /// [[dsp.Smooth]], stood still or ran on in the meantime, so restart that here.
+    pub first: bool
 }
 
 /// What sounds: one note, or a group of eight that are worked out together.
@@ -111,7 +114,7 @@ pub fn Voices.event<V: Voice>(mut v: Voices<V>, event: Event) {
     match event {
         .NoteOn { note, velocity, channel, id } => {
             if v.notes.len() == 0 { return }
-            let key = Key { note, velocity, channel, id, lane: 0, legato: false, fresh: true }
+            let key = Key { note, velocity, channel, id, lane: 0, legato: false, fresh: true, first: true }
             v.forget(note, channel, id)
             if v.down.len() < 128 { v.down.push(key) }
             v.start(key)
@@ -154,10 +157,11 @@ priv fn Voices.start<V: Voice>(mut v: Voices<V>, key: Key) {
     let n = Voice.lanes<V>()
     let i = v.pick(key)
     let fresh = v.idle(i)
+    let first = is_silent(v.all[i / n])
     let legato = v.most == 1 && v.notes[i].hold == .Key && !fresh
     v.clock += 1
     v.notes[i] = Playing { note: key.note, channel: key.channel, id: key.id, hold: .Key, since: v.clock }
-    Voice.press(mut v.all[i / n], Key { lane: i % n, legato, fresh, ..key })
+    Voice.press(mut v.all[i / n], Key { lane: i % n, legato, fresh, first, ..key })
 }
 priv fn Voices.let_go<V: Voice>(mut v: Voices<V>, i: u64) {
     if v.pedal && v.notes[i].hold == .Key { v.notes[i].hold = .Pedal; return }

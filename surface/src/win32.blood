@@ -1,0 +1,105 @@
+/// The surface on Windows: a child window, and pixels sent to it with GDI.
+namespace surface
+
+priv fn wide(text: str) -> Vec<u16> {
+    let out = std.utf16.utf8_to_utf16(text)
+    out.push(0)
+    out
+}
+/// The window class needs a name no other plugin in the host has, so it has this library's address in it.
+priv fn win_class_name() -> Vec<u16> needs { System } { wide("BloodSurface${System.win_proc().raw()}") }
+
+priv fn win_open(parent: vst.Parent, width: u32, height: u32) -> Option<Handles> needs { System } {
+    let .Win32 { window: parent } = parent else { return .None }
+    let queue = queue_new()
+    if queue == 0 { return .None }
+    let module: u64 = 0
+    // By an address in it (4), without holding on to it (2).
+    let _ = System.win_module(4 | 2, System.win_proc().raw(), mut module)
+    let name = win_class_name()
+    // The arrow. If another window of ours is open the class is there already, which is as good.
+    let kept = System.calloc(std.ffi.CSize.from_u64(name.len() + 2), std.ffi.CSize.from_u64(2))
+    if kept != 0 {
+        for i in 0..name.len() / 2 + 1 {
+            let next: u16 = if 2 * i + 1 < name.len() { name[2 * i + 1] } else { 0 }
+            let first: u16 = if 2 * i < name.len() { name[2 * i] } else { 0 }
+            let _ = System.write(kept + 4 * i, [first.to_u32() | (next.to_u32() << 16)], std.ffi.CSize.from_u64(4))
+        }
+        let _ = System.win_register(WinClass { size: 80, style: 0, proc: System.win_proc().raw(), extra: 0, window_extra: 0, module, icon: 0, cursor: System.win_cursor(0, 32512), brush: 0, menu: 0, name: kept, small_icon: 0 })
+        System.free(kept)
+    }
+    // A visible child that doesn't draw over its own children.
+    let window = System.win_create(0, name, 0, 0x4000_0000 | 0x1000_0000 | 0x0200_0000 | 0x0400_0000, 0, 0, width.to_i32(), height.to_i32(), parent, 0, module, 0)
+    if window == 0 { System.free(queue); return .None }
+    let _ = System.win_set_word(window, USER, queue)
+    .Some(Handles { window, parent, queue })
+}
+/// Where a window keeps a word for its program.
+priv const USER: i32 = -21
+
+priv fn win_resize(h: Handles, width: u32, height: u32) needs { System } {
+    // Keeps its place among the others (4) and doesn't take the focus (16).
+    let _ = System.win_place(h.window, 0, 0, 0, width.to_i32(), height.to_i32(), 4 | 16)
+}
+priv fn win_show(h: Handles, pixels: [u32], width: u64, first: u64, last: u64) needs { System } {
+    let dc = System.win_get_dc(h.window)
+    if dc == 0 { return }
+    let (w, n) = (width.to_u32(), (last - first).to_u32())
+    // A height below zero is rows from the top.
+    let info = BitmapInfo { size: 40, width: w.to_i32(), height: -n.to_i32(), planes: 1, bits: 32, packing: 0, bytes: 0, x_density: 0, y_density: 0, used: 0, important: 0, colors: 0 }
+    let _ = System.win_blit(dc, 0, first.to_i32(), w, n, 0, 0, 0, n, pixels[first * width..last * width], info, 0)
+    let _ = System.win_release_dc(h.window, dc)
+}
+priv fn win_take_keys(h: Handles, on: bool) needs { System } {
+    set_word(h.queue + TYPING, if on { 1 } else { 0 })
+    let _ = System.win_focus(if on { h.window } else { h.parent })
+}
+priv fn win_close(h: Handles) needs { System } {
+    let _ = System.win_set_word(h.window, USER, 0)
+    let _ = System.win_destroy(h.window)
+    System.free(h.queue)
+    // Fails while another window of ours is open, as it should.
+    let module: u64 = 0
+    let _ = System.win_module(4 | 2, System.win_proc().raw(), mut module)
+    let _ = System.win_unregister(win_class_name(), module)
+}
+
+@target(os: "windows")
+@c_fn("surface_win_proc") pub fn win_proc(window: u64, message: u32, w: u64, l: i64) -> i64 {
+    provide { std.Unsafe } { provide { System } {
+        let q = System.win_word(window, USER)
+        if q == 0 { return System.win_default(window, message, w, l) }
+        let bits = std.i64.cast_unsigned(l)
+        let (x, y) = (half((bits & 0xFFFF).to_u32()), half(((bits >> 16) & 0xFFFF).to_u32()))
+        match message {
+            // Painting. What was there comes back with the next beat.
+            0x000F => { let _ = System.win_validate(window, 0); queue_push(q, Note { kind: EXPOSED, detail: 0, x: 0.0, y: 0.0 }); 0 }
+            0x0014 => 1
+            0x0200 => {
+                let _ = System.win_track(mut TrackMouse { size: 24, flags: 2, window, hover: 0, pad: 0 })
+                queue_push(q, Note { kind: MOVE, detail: 0, x, y })
+                0
+            }
+            // The button. Until it's up again, the mouse is ours wherever it goes.
+            0x0201 => { let _ = System.win_capture(window); queue_push(q, Note { kind: PRESS, detail: (w & 4).to_u32(), x, y }); 0 }
+            // Letting go sends 0x0215, and so does losing the mouse to another window.
+            0x0202 => { queue_push(q, Note { kind: MOVE, detail: 0, x, y }); let _ = System.win_let_go(); 0 }
+            0x0215 => { queue_push(q, Note { kind: RELEASE, detail: 0, x: win_last_x(q), y: win_last_y(q) }); 0 }
+            0x02A3 => { queue_push(q, Note { kind: LEAVE, detail: 0, x: 0.0, y: 0.0 }); 0 }
+            0x020A => {
+                let at = WinPoint { x: x.to_i32(), y: y.to_i32() }
+                let _ = System.win_to_client(window, mut at)
+                let turned = half(((w >> 16) & 0xFFFF).to_u32()) / 120.0
+                queue_push(q, Note { kind: WHEEL, detail: std.i32.cast_unsigned((turned * 1000.0).to_i32()), x: at.x.to_f32(), y: at.y.to_f32() })
+                0
+            }
+            // A letter. The host sees every key that isn't for us.
+            0x0102 => if word(q + TYPING) != 0 { if is_typed(w.to_u32()) { queue_push(q, Note { kind: TEXT, detail: w.to_u32(), x: 0.0, y: 0.0 }) }; 0 } else { System.win_default(window, message, w, l) }
+            0x0087 => if word(q + TYPING) != 0 { 4 } else { 0 }
+            _ => System.win_default(window, message, w, l)
+        }
+    } }
+}
+/// Where the mouse was when it was let go: the last note in the queue is that move.
+priv fn win_last_x(q: u64) -> f32 needs { System } { note(q + FIRST + 16 * ((word(q + TAIL) + MOST - 1) % MOST)).x }
+priv fn win_last_y(q: u64) -> f32 needs { System } { note(q + FIRST + 16 * ((word(q + TAIL) + MOST - 1) % MOST)).y }

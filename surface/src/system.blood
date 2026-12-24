@@ -1,0 +1,138 @@
+/// The systems' own functions. The only file that says which.
+namespace surface
+
+/// What [[Surface]] calls. Provide it where the plugin answers its editor's calls.
+pub extern service System {
+    fn read(@ptr mut to: [u32], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
+    fn write(to: u64, @ptr from: [u32], bytes: std.ffi.CSize) -> u64 = "memcpy"
+    fn calloc(count: std.ffi.CSize, size: std.ffi.CSize) -> u64 = "calloc"
+    fn free(p: u64) = "free"
+
+    // Linux and macOS.
+    @target(os: "linux", os: "macos") fn getenv(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "getenv"
+    @target(os: "linux", os: "macos") fn opendir(@ptr path: [u8]) -> u64 = "opendir"
+    @target(os: "linux", os: "macos") fn readdir(folder: u64) -> u64 = "readdir"
+    @target(os: "linux", os: "macos") fn closedir(folder: u64) -> i32 = "closedir"
+
+    // The X server, through libxcb. Every function is called by the address [[load_xcb]] found for it.
+    @target(os: "linux") fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "linux") fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect fn connect(f: u64, name: u64, mut screen: i32) -> u64
+    @indirect fn connection_has_error(f: u64, c: u64) -> i32
+    @indirect fn disconnect(f: u64, c: u64)
+    @indirect fn get_setup(f: u64, c: u64) -> u64
+    @indirect fn setup_roots_iterator(f: u64, setup: u64) -> Screens
+    @indirect fn generate_id(f: u64, c: u64) -> u32
+    @indirect fn create_window(f: u64, c: u64, depth: u8, id: u32, parent: u32, x: i16, y: i16, width: u16, height: u16, border: u16, class: u16, visual: u32, mask: u32, @ptr values: [u32]) -> u32
+    @indirect fn map_window(f: u64, c: u64, id: u32) -> u32
+    @indirect fn destroy_window(f: u64, c: u64, id: u32) -> u32
+    @indirect fn configure_window(f: u64, c: u64, id: u32, mask: u16, @ptr values: [u32]) -> u32
+    @indirect fn create_gc(f: u64, c: u64, gc: u32, drawable: u32, mask: u32, values: u64) -> u32
+    @indirect fn put_image(f: u64, c: u64, format: u8, drawable: u32, gc: u32, width: u16, height: u16, x: i16, y: i16, pad: u8, depth: u8, bytes: u32, @ptr data: [u32]) -> u32
+    @indirect fn poll_for_event(f: u64, c: u64) -> u64
+    @indirect fn flush(f: u64, c: u64) -> i32
+    @indirect fn change_attributes(f: u64, c: u64, id: u32, mask: u32, @ptr values: [u32]) -> u32
+    @indirect fn set_focus(f: u64, c: u64, back: u8, id: u32, time: u32) -> u32
+    @indirect fn ask_keys(f: u64, c: u64, first: u8, count: u8) -> u32
+    @indirect fn get_keys(f: u64, c: u64, cookie: u32, error: u64) -> u64
+
+    // Windows.
+    @target(os: "windows") @c_symbol("surface_win_proc") fn win_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    @target(os: "windows") fn win_register(class: WinClass) -> u16 = "RegisterClassExW"
+    @target(os: "windows") fn win_unregister(@ptr name: [u16], module: u64) -> i32 = "UnregisterClassW"
+    @target(os: "windows") fn win_create(more: u32, @ptr class: [u16], title: u64, style: u32, x: i32, y: i32, width: i32, height: i32, parent: u64, menu: u64, module: u64, extra: u64) -> u64 = "CreateWindowExW"
+    @target(os: "windows") fn win_destroy(window: u64) -> i32 = "DestroyWindow"
+    @target(os: "windows") fn win_default(window: u64, message: u32, w: u64, l: i64) -> i64 = "DefWindowProcW"
+    @target(os: "windows") fn win_set_word(window: u64, index: i32, x: u64) -> u64 = "SetWindowLongPtrW"
+    @target(os: "windows") fn win_word(window: u64, index: i32) -> u64 = "GetWindowLongPtrW"
+    @target(os: "windows") fn win_place(window: u64, after: u64, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32 = "SetWindowPos"
+    @target(os: "windows") fn win_get_dc(window: u64) -> u64 = "GetDC"
+    @target(os: "windows") fn win_release_dc(window: u64, dc: u64) -> i32 = "ReleaseDC"
+    @target(os: "windows") fn win_blit(dc: u64, x: i32, y: i32, width: u32, height: u32, from_x: i32, from_y: i32, first: u32, lines: u32, @ptr pixels: [u32], info: BitmapInfo, colors: u32) -> i32 = "SetDIBitsToDevice"
+    @target(os: "windows") fn win_validate(window: u64, area: u64) -> i32 = "ValidateRect"
+    @target(os: "windows") fn win_capture(window: u64) -> u64 = "SetCapture"
+    @target(os: "windows") fn win_let_go() -> i32 = "ReleaseCapture"
+    @target(os: "windows") fn win_focus(window: u64) -> u64 = "SetFocus"
+    @target(os: "windows") fn win_track(mut what: TrackMouse) -> i32 = "TrackMouseEvent"
+    @target(os: "windows") fn win_to_client(window: u64, mut point: WinPoint) -> i32 = "ScreenToClient"
+    @target(os: "windows") fn win_cursor(module: u64, id: u64) -> u64 = "LoadCursorW"
+    @target(os: "windows") fn win_module(flags: u32, address: u64, mut out: u64) -> i32 = "GetModuleHandleExW"
+    @target(os: "windows") fn win_find_first(@ptr pattern: [u16], @ptr mut found: [u16]) -> u64 = "FindFirstFileW"
+    @target(os: "windows") fn win_find_next(search: u64, @ptr mut found: [u16]) -> i32 = "FindNextFileW"
+    @target(os: "windows") fn win_find_close(search: u64) -> i32 = "FindClose"
+    @target(os: "windows") fn win_drives() -> u32 = "GetLogicalDrives"
+    @target(os: "windows") fn win_getenv(@ptr name: [u16], @ptr mut out: [u16], room: u32) -> u32 = "GetEnvironmentVariableW"
+
+    // macOS: the class of our view, made while running, as Blood has no way to declare one.
+    @target(os: "macos") @c_symbol("surface_mac_yes") fn mac_yes() -> std.ffi.CFn<fn(Obj, u64, u64) -> bool>
+    @target(os: "macos") @c_symbol("surface_mac_takes_keys") fn mac_takes_keys() -> std.ffi.CFn<fn(Obj, u64) -> bool>
+    @target(os: "macos") @c_symbol("surface_mac_down") fn mac_down() -> std.ffi.CFn<fn(Obj, u64, Obj)>
+    @target(os: "macos") @c_symbol("surface_mac_up") fn mac_up() -> std.ffi.CFn<fn(Obj, u64, Obj)>
+    @target(os: "macos") @c_symbol("surface_mac_move") fn mac_move() -> std.ffi.CFn<fn(Obj, u64, Obj)>
+    @target(os: "macos") @c_symbol("surface_mac_leave") fn mac_leave() -> std.ffi.CFn<fn(Obj, u64, Obj)>
+    @target(os: "macos") @c_symbol("surface_mac_wheel") fn mac_wheel() -> std.ffi.CFn<fn(Obj, u64, Obj)>
+    @target(os: "macos") @c_symbol("surface_mac_key") fn mac_key() -> std.ffi.CFn<fn(Obj, u64, Obj)>
+    @target(os: "macos") fn mac_find_class(name: std.ffi.CStr) -> Option<Obj> = "objc_getClass"
+    @target(os: "macos") fn mac_new_class(parent: Obj, name: std.ffi.CStr, extra: u64) -> Option<Obj> = "objc_allocateClassPair"
+    @target(os: "macos") fn mac_add_field(class: Obj, name: std.ffi.CStr, bytes: u64, align: u8, kind: std.ffi.CStr) -> bool = "class_addIvar"
+    @target(os: "macos") fn mac_add_method(class: Obj, selector: u64, code: u64, kind: std.ffi.CStr) -> bool = "class_addMethod"
+    @target(os: "macos") fn mac_register(class: Obj) = "objc_registerClassPair"
+    @target(os: "macos") fn mac_selector(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    @target(os: "macos") fn mac_make(class: Obj, extra: u64) -> Option<Obj> = "class_createInstance"
+    @target(os: "macos") fn mac_set_field(object: Obj, name: std.ffi.CStr, x: u64) -> u64 = "object_setInstanceVariable"
+    @target(os: "macos") fn mac_field(object: Obj, name: std.ffi.CStr, mut out: u64) -> u64 = "object_getInstanceVariable"
+    @target(os: "macos") fn mac_release(object: Obj) = "objc_release"
+
+    @target(os: "macos") @objc_class("NSView") fn ns_view() -> Obj
+    @target(os: "macos") @objc_class("NSScreen") fn ns_screen() -> Obj
+    @target(os: "macos") @objc_class("NSTrackingArea") fn ns_tracking_area() -> Obj
+    @target(os: "macos") @objc_class("CALayer") fn ca_layer() -> Obj
+    @target(os: "macos") @objc_class("CATransaction") fn ca_transaction() -> Obj
+    @target(os: "macos") @objc("initWithFrame:") fn view_init(view: Obj, move frame: Area) -> Option<Obj>
+    @target(os: "macos") @objc("addSubview:") fn view_add(parent: Obj, child: Obj)
+    @target(os: "macos") @objc("removeFromSuperview") fn view_remove(view: Obj)
+    @target(os: "macos") @objc("setFrame:") fn view_set_frame(view: Obj, move frame: Area)
+    @target(os: "macos") @objc("setLayer:") fn view_set_layer(view: Obj, layer: Obj)
+    @target(os: "macos") @objc("setWantsLayer:") fn view_wants_layer(view: Obj, yes: bool)
+    @target(os: "macos") @objc("window") fn view_window(view: Obj) -> Option<Obj>
+    @target(os: "macos") @objc("addTrackingArea:") fn view_track(view: Obj, area: Obj)
+    @target(os: "macos") @objc("convertPoint:fromView:") fn view_point(view: Obj, move at: Place, from: u64) -> Place
+    @target(os: "macos") @objc("initWithRect:options:owner:userInfo:") fn tracking_init(area: Obj, move place: Area, options: u64, owner: Obj, more: u64) -> Option<Obj>
+    @target(os: "macos") @objc("mainScreen") fn main_screen(class: Obj) -> Option<Obj>
+    @target(os: "macos") @objc("backingScaleFactor") fn scale_of(window_or_screen: Obj) -> f64
+    @target(os: "macos") @objc("makeFirstResponder:") fn window_keys_to(window: Obj, view: u64) -> bool
+    @target(os: "macos") @objc("layer") fn new_layer(class: Obj) -> Option<Obj>
+    @target(os: "macos") @objc("setContents:") fn layer_show(layer: Obj, image: u64)
+    @target(os: "macos") @objc("begin") fn begin(class: Obj)
+    @target(os: "macos") @objc("commit") fn commit(class: Obj)
+    @target(os: "macos") @objc("setDisableActions:") fn no_animation(class: Obj, yes: bool)
+    @target(os: "macos") @objc("locationInWindow") fn event_place(event: Obj) -> Place
+    @target(os: "macos") @objc("modifierFlags") fn event_modifiers(event: Obj) -> u64
+    @target(os: "macos") @objc("scrollingDeltaY") fn event_scroll(event: Obj) -> f64
+    @target(os: "macos") @objc("hasPreciseScrollingDeltas") fn event_scroll_is_fine(event: Obj) -> bool
+    @target(os: "macos") @objc("characters") fn event_text(event: Obj) -> Option<Obj>
+    @target(os: "macos") @objc("keyCode") fn event_key(event: Obj) -> u16
+    @target(os: "macos") @objc("UTF8String") fn text_of(text: Obj) -> Option<std.ffi.CStr>
+
+    @target(os: "macos") fn cf_data(how: u64, @ptr bytes: [u32], count: i64) -> u64 = "CFDataCreate"
+    @target(os: "macos") fn cf_release(object: u64) = "CFRelease"
+    @target(os: "macos") fn cg_provider(data: u64) -> u64 = "CGDataProviderCreateWithCFData"
+    @target(os: "macos") fn cg_colors() -> u64 = "CGColorSpaceCreateDeviceRGB"
+    @target(os: "macos") fn cg_image(width: u64, height: u64, bits: u64, pixel_bits: u64, row_bytes: u64, colors: u64, layout: u32, provider: u64, decode: u64, smooth: bool, intent: i32) -> u64 = "CGImageCreate"
+}
+
+/// An Objective-C object, class included.
+@repr(transparent) @derive(Copy) pub struct Obj { priv raw: u64 }
+@repr(C) @derive(Copy) pub struct Place { x: f64, y: f64 }
+@repr(C) @derive(Copy) pub struct Area { x: f64, y: f64, width: f64, height: f64 }
+
+@repr(C) @derive(Copy) pub struct Screens { screen: u64, rest: i32, index: i32 }
+
+/// `WNDCLASSEXW`.
+@repr(C) @derive(Copy)
+pub struct WinClass { size: u32, style: u32, proc: u64, extra: i32, window_extra: i32, module: u64, icon: u64, cursor: u64, brush: u64, menu: u64, name: u64, small_icon: u64 }
+/// `BITMAPINFO`, with no colors after it.
+@repr(C) @derive(Copy)
+pub struct BitmapInfo { size: u32, width: i32, height: i32, planes: u16, bits: u16, packing: u32, bytes: u32, x_density: i32, y_density: i32, used: u32, important: u32, colors: u32 }
+@repr(C) @derive(Copy) pub struct TrackMouse { size: u32, flags: u32, window: u64, hover: u32, pad: u32 }
+@repr(C) @derive(Copy) pub struct WinPoint { x: i32, y: i32 }

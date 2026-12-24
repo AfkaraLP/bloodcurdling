@@ -5,7 +5,7 @@
 /// where it is *now*, and turns it if the mouse is doing that.
 ///
 /// All of this is pure. A [[Ui]] is given the mouse and the parameters' values, and leaves a picture
-/// and a list of edits behind. `x11.blood` connects it to a window.
+/// and a list of edits behind. `window.blood` connects it to a window.
 namespace panel
 
 /// How big a panel is, in points. The window opens at this size, and stretching it scales the drawing.
@@ -57,9 +57,6 @@ priv struct Mouse {
     press_frame: u64 = 0
 }
 
-/// A key, for typing a value.
-@derive(Copy, Eq)
-pub enum Key { Text { letter: u32 }, Backspace, Enter, Escape }
 priv struct Typing { index: u64, text: str }
 
 @derive(Copy)
@@ -143,7 +140,7 @@ pub fn Ui.release(mut ui: Ui) {
 }
 /// Whether a value is being typed, so that keys should come here instead of to the host.
 pub fn Ui.is_typing(ui: Ui) -> bool { ui.typing is .Some(_) }
-pub fn Ui.key(mut ui: Ui, key: Key) {
+pub fn Ui.key(mut ui: Ui, key: surface.Key) {
     let .Some(t) = std.mem.take(mut ui.typing) else { return }
     match key {
         .Escape => return
@@ -390,6 +387,15 @@ pub fn Ui.text(mut ui: Ui, r: Rect, size: f32, align: Align, color: Color, text:
 }
 /// A rounded background for a group of controls.
 pub fn Ui.card(mut ui: Ui, r: Rect) { ui.canvas.fill(r, 8.0, ui.theme.card) }
+/// Nothing is drawn outside of `r` from here on, for a drawing that may be larger than its place:
+///
+/// ```blood
+/// ui.clip(card)
+/// ...
+/// ui.unclip()
+/// ```
+pub fn Ui.clip(mut ui: Ui, r: Rect) { ui.canvas.clip(r) }
+pub fn Ui.unclip(mut ui: Ui) { ui.canvas.unclip() }
 
 /// A parameter's value, which a click turns into a field to type another one in.
 priv fn Ui.value_text(mut ui: Ui, r: Rect, size: f32, align: Align, color: Color, index: u64) {

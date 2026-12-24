@@ -88,6 +88,8 @@ pub struct Canvas {
     /// Where the point (0, 0) is, in pixels.
     priv left: f32
     priv top: f32
+    /// The pixels that can be drawn on.
+    priv open: Span
 }
 
 /// A canvas of `width` by `height` pixels that shows a drawing of `size` points, as large as fits.
@@ -97,8 +99,20 @@ pub fn Canvas.new(width: u64, height: u64, size: Size) -> Canvas {
         pixels: Vec.filled(width * height, 0), width, height, scale
         left: (width.to_f32() - size.width.to_f32() * scale) / 2.0
         top: (height.to_f32() - size.height.to_f32() * scale) / 2.0
+        open: Span { x0: 0, x1: width, y0: 0, y1: height }
     }
 }
+/// From here on nothing is drawn outside of `r`, until [[Canvas.unclip]].
+pub fn Canvas.clip(mut c: Canvas, r: Rect) {
+    let k = c.scale
+    let (x, y) = (c.left + r.x * k, c.top + r.y * k)
+    c.open = Span {
+        x0: within(x.round(), 0, c.width), x1: within((x + r.width * k).round(), 0, c.width)
+        y0: within(y.round(), 0, c.height), y1: within((y + r.height * k).round(), 0, c.height)
+    }
+}
+/// The whole canvas can be drawn on again.
+pub fn Canvas.unclip(mut c: Canvas) { c.open = Span { x0: 0, x1: c.width, y0: 0, y1: c.height } }
 /// The point under a pixel.
 pub fn Canvas.point_at(c: Canvas, x: f32, y: f32) -> Point { Point { x: (x - c.left) / c.scale, y: (y - c.top) / c.scale } }
 
@@ -138,13 +152,14 @@ priv fn Canvas.lay_part(mut c: Canvas, i: u64, ink: Ink, a: u32) {
     c.pixels[i] = r | g | b
 }
 
-/// The pixels a shape can touch: its box, one pixel wider, cut to the canvas.
+/// The pixels a shape can touch: its box, one pixel wider, cut to what can be drawn on.
 @derive(Copy)
 priv struct Span { x0: u64, x1: u64, y0: u64, y1: u64 }
 priv fn Canvas.span(c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32) -> Span {
-    Span { x0: clip(x0 - 1.0, c.width), x1: clip(x1 + 2.0, c.width), y0: clip(y0 - 1.0, c.height), y1: clip(y1 + 2.0, c.height) }
+    let o = c.open
+    Span { x0: within(x0 - 1.0, o.x0, o.x1), x1: within(x1 + 2.0, o.x0, o.x1), y0: within(y0 - 1.0, o.y0, o.y1), y1: within(y1 + 2.0, o.y0, o.y1) }
 }
-priv fn clip(v: f32, limit: u64) -> u64 { if v.is_finite() { v.clamp(0.0, limit.to_f32()).to_u64() } else { 0 } }
+priv fn within(v: f32, low: u64, high: u64) -> u64 { if v.is_finite() && high > low { v.clamp(low.to_f32(), high.to_f32()).to_u64() } else { low } }
 
 /// Inks every pixel of `s` by `inside`: how many pixels its middle is inside the shape's edge.
 @inline
@@ -176,8 +191,8 @@ pub fn Canvas.fill(mut c: Canvas, r: Rect, radius: f32, color: Color) {
         let py = y.to_f32() + 0.5
         let deep = hh - (py - cy).abs()
         let side = if deep < round + 1.0 { round } else { 0.0 }
-        let x0 = clip((cx - hw + side).ceil() + 1.0, c.width)
-        let x1 = if deep < 1.0 { x0 } else { std.num.max(clip((cx + hw - side).floor() - 1.0, c.width), x0) }
+        let x0 = within((cx - hw + side).ceil() + 1.0, s.x0, s.x1)
+        let x1 = if deep < 1.0 { x0 } else { std.num.max(within((cx + hw - side).floor() - 1.0, s.x0, s.x1), x0) }
         if side == 0.0 && deep >= 1.0 {
             // Clear of the corners only the sides have edges, a pixel or two each, and they are the
             // same in every such row.
@@ -185,7 +200,7 @@ pub fn Canvas.fill(mut c: Canvas, r: Rect, radius: f32, color: Color) {
                 known = true
                 for k in 0..8 {
                     let x = if k < 4 { x0 + k } else { x1 + k }
-                    if x < 4 || (k >= 4 && x - 4 >= s.x1) || (k < 4 && x - 4 >= x0) { continue }
+                    if x < 4 + s.x0 || (k >= 4 && x - 4 >= s.x1) || (k < 4 && x - 4 >= x0) { continue }
                     parts[k] = ((hw - (x.to_f32() - 3.5 - cx).abs() + 0.5).clamp(0.0, 1.0) * ink.alpha).to_u32()
                 }
             }
@@ -376,7 +391,7 @@ priv fn field_at(g: Glyph, x: f32, y: f32) -> f32 {
 
 /// A copy of the canvas.
 pub fn Canvas.clone_pixels(c: Canvas) -> Canvas {
-    Canvas { pixels: c.pixels.clone(), width: c.width, height: c.height, scale: c.scale, left: c.left, top: c.top }
+    Canvas { pixels: c.pixels.clone(), width: c.width, height: c.height, scale: c.scale, left: c.left, top: c.top, open: c.open }
 }
 
 /// The canvas as a PNG file.

@@ -80,12 +80,15 @@ pub fn note_hz(note: simd<f32, 8>) -> simd<f32, 8> { exp2((note - 69.0) * 0.083_
 
 /// See [[dsp.Noise]]. Each of the eight has its own.
 @derive(Copy)
-pub struct Noise { priv state: simd<u32, 8> }
+pub struct Noise { priv state: simd<u32, 8>, priv start: simd<u32, 8> }
 pub fn Noise.new(seed: u64) -> Noise {
     let a = [0u32; 8]
     for i in 0..8 { a[i] = (((seed.wrapping_add(i).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) & 0xFFFF_FFFF).to_u32() | 1 }
-    Noise { state: std.simd.u32x8.from_array(a) }
+    let start = std.simd.u32x8.from_array(a)
+    Noise { state: start, start }
 }
+/// All eight from the beginning: at `key.first`, as they share it.
+pub fn Noise.restart(mut n: Noise) { n.state = n.start }
 /// Between -1 and 1.
 @inline
 pub fn Noise.next(mut n: Noise) -> simd<f32, 8> {

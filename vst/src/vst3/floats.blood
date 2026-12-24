@@ -1,0 +1,54 @@
+/// How the processor treats odd numbers. It's a setting of the thread, and each system has its own way
+/// to change it.
+namespace vst.vst3
+
+pub extern service Floats {
+    @target(os: "linux", os: "macos") fn get(@ptr mut mode: [u32]) -> i32 = "fegetenv"
+    @target(os: "linux", os: "macos") fn set(@ptr mode: [u32]) -> i32 = "fesetenv"
+    @target(os: "windows") fn control(@ptr mut now: [u32], to: u32, which: u32) -> i32 = "_controlfp_s"
+    @target(os: "windows") fn forget() -> u32 = "_clearfp"
+}
+/// The setting, as the system keeps it: a `fenv_t`, or the one word Windows has.
+@derive(Copy)
+pub struct FloatMode { priv words: [u32; 8] }
+
+/// Which word has it: MXCSR on an Intel or AMD processor, and FPCR on Apple's.
+priv const WORD: u64 = if std.os.target() is .MacOs { 2 } else { 7 }
+
+/// Numbers too small to hear are up to a hundred times slower to work with, and a filter that rings
+/// out makes nothing else. This rounds them to zero. Returns how it was, for [[restore_floats]].
+pub fn skip_tiny_numbers() -> FloatMode needs { Floats } {
+    let before = [0u32; 8]
+    if std.os.target() is .Windows {
+        let after = [0u32; 8]
+        let _ = Floats.control(mut before, 0, 0)
+        let _ = Floats.control(mut after, 0x0100_0000, 0x0300_0000)
+    } else {
+        let _ = Floats.get(mut before)
+        let after = before
+        after[WORD] = before[WORD] | (if std.os.target() is .MacOs { 0x0100_0000 } else { 0x8040 })
+        let _ = Floats.set(after)
+    }
+    FloatMode { words: before }
+}
+pub fn restore_floats(mode: FloatMode) needs { Floats } {
+    if std.os.target() is .Windows {
+        let after = [0u32; 8]
+        let _ = Floats.control(mut after, mode.words[0], 0x0300_0000)
+    } else { let _ = Floats.set(mode.words) }
+}
+/// Has the processor stop the program at a division by zero and the like, instead of going on with
+/// something that isn't a number.
+pub fn stop_at_nonsense() needs { Floats } {
+    let mode = [0u32; 8]
+    if std.os.target() is .Windows {
+        let _ = Floats.forget()
+        // Invalid (16), division by zero (8), overflow (4).
+        let _ = Floats.control(mut mode, 0, 16 | 8 | 4)
+    } else {
+        let _ = Floats.get(mut mode)
+        // On Apple's the bits switch it on, and on the others they switch it off.
+        mode[WORD] = if std.os.target() is .MacOs { mode[WORD] | 0x700 } else { mode[WORD] & ~(0x80u32 | 0x200 | 0x400 | 0x3F) }
+        let _ = Floats.set(mode)
+    }
+}

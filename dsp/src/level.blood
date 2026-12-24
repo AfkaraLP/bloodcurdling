@@ -48,6 +48,28 @@ pub fn Smooth.next(mut s: Smooth, target: f32) -> f32 {
 }
 @inline pub fn Smooth.value(s: Smooth) -> f32 { s.now }
 
+/// Says when it's time again, for work that needn't be done for every sample: a filter that is worked out
+/// anew, a picture for the window, a slow curve. A block can be of any size, so count frames and not blocks.
+///
+/// ```blood
+/// for i in 0..io.frames() {
+///     if plugin.slow.due(16) { plugin.tone = ... }        // on the first frame, and every 16th from there
+/// ```
+@derive(Copy)
+pub struct Every { priv left: u64 }
+pub fn Every.new() -> Every { Every { left: 0 } }
+/// Due for the first time after this many frames, so that two pieces of work can take turns.
+pub fn Every.after(frames: u64) -> Every { Every { left: frames } }
+/// Call it once a frame. How many frames apart may change along the way.
+@inline
+pub fn Every.due(mut e: Every, frames: u64) -> bool {
+    if e.left > 0 { e.left -= 1; return false }
+    e.left = std.num.max(frames, 1) - 1
+    true
+}
+/// Due again on the next frame.
+pub fn Every.restart(mut e: Every) { e.left = 0 }
+
 /// How much of the distance is left after one frame, if a third of it is left after `seconds`.
 pub fn keep_for(rate: f32, seconds: f32) -> f32 { if seconds * rate <= 0.0 { 0.0 } else { (-1.0 / (seconds * rate)).exp() } }
 
