@@ -1,24 +1,25 @@
-"""Everything the tasks in mise.toml do with a plugin. `mise tasks` lists them.
+"""Everything the tasks in tasks.toml do with a plugin. `mise tasks` lists them.
 
 Every plugin is compiled in a copy with only the framework and itself, so a broken neighbour can't
 get in the way: .cache/proof has the real thing, and .cache/draft one where the framework skips the
 proofs. The tools that run a plugin natively (why, params, speed, render, listen, look) use that.
 They can show what is wrong with a plugin the compiler refuses, and a change takes a few seconds.
 """
-import bisect, contextlib, os, re, shutil, subprocess, sys, tempfile, threading, time
+import bisect, contextlib, os, re, shutil, subprocess, sys, tempfile, threading, time, tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parent.parent                         # The framework.
+WORK = Path(os.environ.get("MISE_PROJECT_ROOT") or ROOT).resolve()   # The plugins: here, or in a repository that has this one as a submodule.
 HERE = Path(os.environ.get("MISE_ORIGINAL_CWD") or os.getcwd())
 
 def die(text): sys.exit(f"\033[31m{text}\033[0m" if sys.stderr.isatty() else text)
 HOMES = ("plugins", "examples")
 PACKAGES = ("vst", "surface", "panel", "dsp", "studio")
-def plugins(): return sorted(p.parent.name for h in HOMES for p in ROOT.glob(f"{h}/*/package.blood"))
-def home(name): return next((f"{h}/{name}" for h in HOMES if (ROOT / h / name).is_dir()), f"plugins/{name}")
+def plugins(): return sorted(p.parent.name for h in HOMES for p in WORK.glob(f"{h}/*/package.blood"))
+def home(name): return next((f"{h}/{name}" for h in HOMES if (WORK / h / name).is_dir()), f"plugins/{name}")
 def title(name): return "".join(w.capitalize() for w in re.split(r"[_-]", name))
-def bundle(name): return ROOT / "build" / f"{title(name)}.vst3"
+def bundle(name): return WORK / "build" / f"{title(name)}.vst3"
 
 LINUX, MAC, WINDOWS = (sys.platform.startswith(s) for s in ("linux", "darwin", "win"))
 # Where the program is in a bundle, and where hosts look for bundles of one user.
@@ -100,7 +101,7 @@ def too_much(name, memory, code, found):
     else: out += "\nLeave playing it to the native run, which `mise run check`, `build` and `install` always do:\n    @derive(vst.Prove)\n    @vst.Prove(huge: true)\nIt"
     return out + (" leaves all the playing to the native run." if not heavy else " still proves the types and effects.")
 
-def code_of(name): return "\n".join(re.sub(r"//.*", "", f.read_text()) for f in (ROOT / home(name) / "src").glob("*.blood") if "_tests" not in f.name)
+def code_of(name): return "\n".join(re.sub(r"//.*", "", f.read_text()) for f in (WORK / home(name) / "src").glob("*.blood") if "_tests" not in f.name)
 def says(name, what): return re.search(rf"@vst\.Prove\([^)]*\b{what}:\s*true", code_of(name)) is not None
 
 def missing(text):
@@ -184,12 +185,12 @@ def once(text):
 def test(names):
     """A plugin's own tests, in the copy without proofs so that they start sooner."""
     def one(name):
-        if not any(re.search(r'^test "', f.read_text(), re.M) for f in (ROOT / home(name) / "src").glob("*.blood")): return True, f"{name}: has no tests"
+        if not any(re.search(r'^test "', f.read_text(), re.M) for f in (WORK / home(name) / "src").glob("*.blood")): return True, f"{name}: has no tests"
         at = draft(name)
         with locked(at): r = blood("test", home(name), cwd=at)   # A bare name could also mean a function, such as `gain`.
         text = once((r.stdout + r.stderr).strip())
         # The framework's own test in the same program isn't theirs.
-        own = sum(len(re.findall(r'^test "', f.read_text(), re.M)) for f in (ROOT / home(name) / "src").glob("*.blood"))
+        own = sum(len(re.findall(r'^test "', f.read_text(), re.M)) for f in (WORK / home(name) / "src").glob("*.blood"))
         if r.returncode == 0 and int(re.search(r'passed=(\d+)', text)[1]) < own: return False, f"{name}: not every test ran\n{text}"
         return r.returncode == 0, f"{name}: {own} test{'s' * (own != 1)} pass{'es' * (own == 1)}" if r.returncode == 0 else f"{name}:\n{text}"
     if not names or names == ["framework"]: framework()
@@ -212,7 +213,7 @@ def build(names):
         if not ok: return ok, text
         put(fresh, out)
         finish(bundle(name))
-        return True, f"{bundle(name).relative_to(ROOT).as_posix()}  {out.stat().st_size // 1024} KB\n{text}".rstrip()
+        return True, f"{bundle(name).relative_to(WORK).as_posix()}  {out.stat().st_size // 1024} KB\n{text}".rstrip()
     each(names, one)
 
 def validate(names):
@@ -297,16 +298,16 @@ def copy_tree(src, dst, play):
         if f.is_file() and f not in keep: f.unlink()
 
 def draft(name, kind="draft"):
-    at = ROOT / ".cache" / kind / name
+    at = WORK / ".cache" / kind / name
     at.mkdir(parents=True, exist_ok=True)
     manifest = (ROOT / "workspace.blood").read_text()
     copy = {m: ROOT / m for m in re.findall(r'"([\w-]+)"', manifest.split("members")[1].split("]")[0])}
     want = [name]
     while want:
         n = want.pop()
-        if home(n) in copy or not (ROOT / home(n)).is_dir(): continue
-        copy[home(n)] = ROOT / home(n)
-        want += re.findall(r'Dep \{ name: "([\w.-]+)"', (ROOT / home(n) / "package.blood").read_text())
+        if home(n) in copy or not (WORK / home(n)).is_dir(): continue
+        copy[home(n)] = WORK / home(n)
+        want += re.findall(r'Dep \{ name: "([\w.-]+)"', (WORK / home(n) / "package.blood").read_text())
     for m, src in copy.items(): copy_tree(src, at / m, kind == "proof")
     if not (at / "workspace.blood").exists() or (at / "workspace.blood").read_text() != manifest: (at / "workspace.blood").write_text(manifest)
     return at
@@ -418,13 +419,13 @@ def names(binary):
 def begins_at(name):
     """Where a function of a plugin's own begins, going by its name in the program."""
     if not (m := re.match(r"blood\$(\w+?)_\1\.(.+?)(?:_[0-9a-f]{16,})?(?:\$|$)", name)): return None
-    folder = next((ROOT / k / m[1] for k in ("plugins", "examples") if (ROOT / k / m[1]).is_dir()), None)
+    folder = next((WORK / k / m[1] for k in HOMES if (WORK / k / m[1]).is_dir()), None)
     if not folder: return None
     part = re.fullmatch(r"(?:\w+?_)?([A-Z]\w*?)(?:_\w+)?_for_(\w+)", m[2])
     looks = rf"\s*impl\b.*\b{part[1]}\b.*\bfor {part[2]}\b" if part else rf".*\bfn {re.escape(m[2])}\b"
     for f in sorted((folder / "src").glob("*.blood")):
         for k, l in enumerate(f.read_text().splitlines(), 1):
-            if re.match(looks, l): return f"{f.relative_to(ROOT).as_posix()}:{k}"
+            if re.match(looks, l): return f"{f.relative_to(WORK).as_posix()}:{k}"
     return None
 
 def symbols(binary, addresses):
@@ -515,7 +516,7 @@ def profile(samples, binary, below):
 
 def source(where):
     f, line = where.rsplit(":", 1)
-    return (ROOT / f).read_text().splitlines()[int(line) - 1].strip()
+    return next(p / f for p in (WORK, ROOT) if (p / f).exists()).read_text().splitlines()[int(line) - 1].strip()
 def rule(where):
     m = re.search(r"requires (.*?) \{", source(where))
     return m[1] if m else where
@@ -602,11 +603,38 @@ def new(args):
     name, kind = args[0], (args[1:] or ["effect"])[0]
     if not re.fullmatch(r"[a-z][a-z0-9_]*", name): die("a plugin's name is lower case: letters, digits and _, such as tape_echo")
     if name in (*PACKAGES, "std", "framework"): die(f"{name} is taken by the framework")
-    to = ROOT / "plugins" / name
+    to = WORK / "plugins" / name
     if name in plugins() or to.exists(): die(f"{home(name)} already exists")
     for f in (ROOT / "scripts/template" / kind).rglob("*.blood"): fill(f, to, name)
     for f in (ROOT / "scripts/template/common").rglob("*.blood"): fill(f, to, name)
     print(f"plugins/{name}/src/{name}.blood is where to start. Then:\n  mise run check {name}\n  mise run {'listen ' + name if kind == 'instrument' else 'listen ' + name + ' song.wav'}\n  mise run install {name}")
+
+def start():
+    """Sets up a repository that has this one as a submodule. What is there already stays as it is."""
+    r = subprocess.run(["git", "-C", ROOT, "rev-parse", "--show-superproject-working-tree"], capture_output=True, text=True)
+    if not r.stdout.strip(): die("`start` sets up a repository of your own, and this one isn't a submodule of any. In yours:\n  git submodule add https://github.com/AfkaraLP/bloodcurdling\n  mise trust bloodcurdling && mise -C bloodcurdling run start")
+    to = Path(r.stdout.strip()).resolve()
+    at = ROOT.relative_to(to).as_posix()
+    needs = (ROOT / "mise.toml").read_text().split("[tools]")[1].split("[vars]")[0].rstrip()
+    members = ", ".join(f'"{at}/{p}"' for p in PACKAGES)
+    files = {
+        "mise.toml": f'# The commands are the framework\'s own: `mise tasks` lists them.\n[tools]{needs}\n\n[vars]\nframework = "{at}"\n\n[task_config]\nincludes = ["{at}/tasks.toml"]\n',
+        "workspace.blood": f'Workspace {{ members: [{members}, "plugins/*"], toolchain: "{toolchain(ROOT)}" }}\n',
+        ".gitignore": ".blood/\n.cache/\nbuild/\n",
+    }
+    for name, text in files.items():
+        if not (to / name).exists(): (to / name).write_text(text, newline="\n"); print(f"{name}: written")
+        elif (to / name).read_text() != text: print(f"{name}: yours stays as it is. It needs this:\n\n{text}")
+    print("Now: mise trust && mise run new my_plugin")
+
+def toolchain(at): return m[1] if (at / "workspace.blood").exists() and (m := re.search(r'toolchain: "([^"]+)"', (at / "workspace.blood").read_text())) else None
+
+def compare():
+    """Says so when the framework was updated and wants other tools than the repository around it has."""
+    if WORK == ROOT: return
+    has, wants = (tomllib.loads((at / "mise.toml").read_text()).get("tools", {}) for at in (WORK, ROOT))
+    if other := [t for t in wants if has.get(t) != wants[t]]: print(f"Worth a look: the framework has another {' and '.join(other)} in its mise.toml than you have in yours. Copy its [tools]", file=sys.stderr)
+    if toolchain(WORK) != toolchain(ROOT): print(f"Worth a look: the framework is made for Blood {toolchain(ROOT)}, and your workspace.blood says {toolchain(WORK)}", file=sys.stderr)
 
 def fill(f, to, name):
     out = to / f.relative_to(f.parents[1] if f.parent.name == "src" else f.parent)
@@ -616,6 +644,8 @@ def fill(f, to, name):
 
 def main():
     command, args = sys.argv[1], sys.argv[2:]
+    if command == "start": return start()
+    compare()
     if command == "new": new(args)
     elif command == "api": api(args)
     elif command == "validator": validator()

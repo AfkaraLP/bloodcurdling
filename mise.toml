@@ -1,4 +1,4 @@
-# Tools and commands for building, checking and trying the plugins. `mise tasks` lists them.
+# What the commands in tasks.toml need. `mise tasks` lists them.
 [tools]
 clang = { version = "23.1.7", os = ["linux", "windows"] }        # Blood links with it
 "conda:lld" = { version = "23.1.7", os = ["linux", "windows"] }  # and with this. A Mac has its own
@@ -9,62 +9,8 @@ python = "3.14.11"     # scripts/
 [env]
 PYTHONUTF8 = "1"
 
-[tasks.new]
-description = "Start a plugin: mise run new tape_echo [effect|instrument]"
-run = "python scripts/dev.py new"
+[vars]
+framework = "."
 
-[tasks.api]
-description = "List what the framework has, or show one part of it: mise run api Note"
-run = "python scripts/dev.py api"
-
-[tasks.check]
-description = "Typecheck and prove everything, or the plugins you name"
-run = "python scripts/dev.py check"
-
-[tasks.test]
-description = "Run a plugin's own `test` blocks, the framework's with `framework`, or everything"
-run = "python scripts/dev.py test"
-
-[tasks.build]
-description = "Build every plugin into build/, or the ones you name"
-run = "python scripts/dev.py build"
-
-[tasks.validate]
-description = "Build, then run Steinberg's validator and open the editor off screen"
-run = "python scripts/dev.py validate"
-
-[tasks.install]
-description = "Build, then copy to where hosts look for plugins"
-run = "python scripts/dev.py install"
-
-[tasks.why]
-description = "Show where a proof fails, and with which settings"
-run = "python scripts/dev.py why"
-
-[tasks.params]
-description = "List a plugin's parameters"
-run = "python scripts/dev.py params"
-
-[tasks.speed]
-description = "Measure how much of a core a plugin takes: mise run speed echo"
-run = "python scripts/dev.py speed"
-
-[tasks.profile]
-description = "Show which lines of a plugin take the time: mise run profile echo, or: mise run profile echo window"
-run = "python scripts/dev.py profile"
-
-[tasks.render]
-description = "Run a sound file through a plugin: mise run render echo in.wav out.wav \"Feedback=80 %\""
-run = "python scripts/dev.py render"
-
-[tasks.listen]
-description = "The same, played right away. Instruments take notes=60,64,67"
-run = "python scripts/dev.py listen"
-
-[tasks.look]
-description = "Draw a plugin's window to a picture: mise run look echo out.png"
-run = "python scripts/dev.py look"
-
-[tasks.validator]
-description = "Fetch the VST3 SDK and build Steinberg's own plugin validator (once)"
-run = "python scripts/dev.py validator"
+[task_config]
+includes = ["tasks.toml"]
