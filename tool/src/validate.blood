@@ -1,0 +1,77 @@
+/// Plugins as a host sees them: Steinberg's validator, and our own host in `scripts/host.py`.
+namespace tool
+
+priv fn Desk.validator_at(d: Desk) -> str { "${d.root}/.cache/validator/bin/Release/validator${exe()}" }
+/// Windows opens libraries by their path, and wants its own slashes there.
+priv fn native_path(path: str) -> str { if windows() { path.replace("/", "\\") } else { path.clone() } }
+
+/// Both of them, side by side.
+pub fn Desk.validate(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } {
+    d.build(names)?
+    let steinberg = d.validator_at()
+    if !exists(steinberg) { fail Stop { text: "Steinberg's validator isn't built yet: `mise run validator` (once, a few minutes)" } }
+    let jobs: Vec<Vec<str>> = []
+    for n in names {
+        let bundle = d.bundle(n)
+        jobs.push([native_path(steinberg), native_path(bundle)])
+        let host: Vec<str> = ["python", "${d.root}/scripts/host.py", bundle, "--window", swap(r"\.vst3$", bundle, ".png")]
+        if d.says(n, "block_size_matters")? { host.push("--block-size-matters") }
+        jobs.push(move host)
+    }
+    let failed = Mutex.new(false)
+    let ran = std.tasks.for_n_bounded(jobs.len(), 3) { i => try_run(jobs[i]) }
+    for i in 0..ran.len() { if !shown(names[i / 2], ran[i]) { failed.with { f => f = true } } }
+    if Mutex.into_inner(move failed) { fail Stop { text: "not everything passed" } }
+}
+priv fn try_run(job: Vec<str>) -> Ran needs { World } {
+    let c = std.sys.command(job[0])
+    for a in job[1..] { std.sys.arg(mut c, a) }
+    std.sys.timeout(mut c, 300_000_000_000)
+    try { let o = std.sys.Process.run_status(c)?; Ran { code: std_code(o), stdout: o.stdout.replace("\r\n", "\n"), stderr: o.stderr } } catch { e => Ran { code: 1, stdout: "", stderr: "can't run ${job[0]}: $e" } }
+}
+/// Shows how one of them went, and whether it went well.
+priv fn shown(name: str, r: Ran) -> bool needs { std.sys.Stdio } {
+    let text = "${r.stdout}${r.stderr}"
+    let ok = r.code == 0
+    if find("Result: (.*)", text) is .Some(m) {
+        say("$name: Steinberg's validator: ${m.groups[1].trim()}")
+        if !ok {
+            for l in text.lines() { if has(r"(?i)\[Failed\]|\berror\b", l) && !l.starts_with("Result") { say(l) } }
+            if m.groups[1].contains("0 tests failed") { say("$name: but the validator then stopped with ${if r.code < 0 { "signal ${-r.code}" } else { "${r.code}" }}, so something went wrong as it let go of the plugin") }
+        }
+    } else { say(text.trim_end()) }
+    if text.contains("A plugin hit a bug") {
+        say("$name: it stopped with a trap while the host was playing:")
+        for l in text.lines() { if l.contains("trap") || l.contains("hit a bug") { say(l) } }
+        return false
+    }
+    ok
+}
+
+/// Builds Steinberg's validator. The SDK is only used for this: the framework itself contains none of it.
+pub fn Desk.validator(d: Desk) needs { World } fails { Stop } {
+    let done = d.validator_at()
+    if exists(done) { return }
+    let sdk = "${d.root}/.cache/vst3sdk"
+    if !exists("$sdk/.git") {
+        d.must("git", ["init", "-q", sdk.clone()])?
+        d.must("git", ["-C", sdk.clone(), "remote", "add", "origin", "https://github.com/steinbergmedia/vst3sdk.git"])?
+    }
+    d.must("git", ["-C", sdk.clone(), "fetch", "-q", "--depth", "1", "origin", read("${d.root}/scripts/vst3sdk.version")?.trim()])?
+    d.must("git", ["-C", sdk.clone(), "checkout", "-q", "FETCH_HEAD"])?
+    d.must("git", ["-C", sdk.clone(), "submodule", "update", "-q", "--init", "--depth", "1", "base", "cmake", "pluginterfaces", "public.sdk"])?
+    // The other host samples want gtkmm and JACK, or a window toolkit. The validator only reads a
+    // header of theirs, so they stay but aren't built.
+    d.must("git", ["-C", "$sdk/public.sdk", "checkout", "-q", "--", "samples/vst-hosting"])?
+    for sample in ["audiohost", "editorhost", "inspectorapp"] { let _ = try std.sys.Fs.remove("$sdk/public.sdk/samples/vst-hosting/$sample/CMakeLists.txt") }
+    let at = "${d.root}/.cache/validator"
+    let args: Vec<str> = []
+    if !windows() {
+        // Everywhere it's the system's own compiler: the one in mise.toml is Blood's linker.
+        for a in ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=/usr/bin/${if mac() { "clang" } else { "gcc" }}", "-DCMAKE_CXX_COMPILER=/usr/bin/${if mac() { "clang++" } else { "g++" }}"] { args.push(a.clone()) }
+    }
+    for a in ["-S", sdk, "-B", at.clone(), "-DSMTG_ENABLE_VSTGUI_SUPPORT=OFF", "-DSMTG_ENABLE_VST3_PLUGIN_EXAMPLES=OFF", "-DSMTG_ENABLE_VST3_HOSTING_EXAMPLES=ON", "-DSMTG_CREATE_PLUGIN_LINK=OFF"] { args.push(a.clone()) }
+    d.must("cmake", args)?
+    d.must("cmake", ["--build", at, "--config", "Release", "--target", "validator", "--parallel", "3"])?
+    if !exists(done) { fail Stop { text: "it was built, but isn't at $done" } }
+}

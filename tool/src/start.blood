@@ -1,0 +1,75 @@
+/// Starting a plugin, or a repository of plugins.
+namespace tool
+
+pub fn Desk.new_plugin(d: Desk, args: [str]) needs { World, std.sys.Random } fails { Stop } {
+    let kind = if args.len() > 1 { args[1].clone() } else { "effect" }
+    if args.len() == 0 || args.len() > 2 || (kind != "effect" && kind != "instrument") { fail Stop { text: "usage: mise run new NAME [effect|instrument]" } }
+    let name = args[0].clone()
+    if !has(r"^[a-z][a-z0-9_]*$", name) { fail Stop { text: "a plugin's name is lower case: letters, digits and _, such as tape_echo" } }
+    if one_of(PACKAGES, name) || name == "std" || name == "framework" || name == "tool" { fail Stop { text: "$name is taken by the framework" } }
+    let to = "${d.work}/plugins/$name"
+    if d.plugins().contains(name) || exists(to) { fail Stop { text: "${d.home(name)} already exists" } }
+    // What hosts and songs know it by.
+    let id = try { std.Uuid.v4()? } catch { e => fail Stop { text: "no randomness to make an id with: $e" } }
+    let words = std.text.join([capital(w) for w in name.split("_")], " ")
+    for part in [kind.clone(), "common"] {
+        let from = "${d.root}/scripts/template/$part"
+        for f in files_below(from) {
+            if !f.ends_with(".blood") { continue }
+            let text = read("$from/$f")?.replace("my_plugin", name).replace("MyPlugin", title(name)).replace("My Plugin", words).replace("NEW_ID", id.text())
+            write("$to/${if leaf(f) == "plugin.blood" { "src/$name.blood" } else { f }}", text)?
+        }
+    }
+    say("plugins/$name/src/$name.blood is where to start. Then:\n  mise run check $name\n  mise run listen $name${if kind == "instrument" { "" } else { " song.wav" }}\n  mise run install $name")
+}
+
+/// Sets up a repository that has this one as a submodule. What is there already stays as it is.
+pub fn Desk.start(d: Desk) needs { World } fails { Stop } {
+    let to = d.quietly("git", ["-C", d.root.clone(), "rev-parse", "--show-superproject-working-tree"], "")?.stdout.trim()
+    if to.is_empty() { fail Stop { text: "`start` sets up a repository of your own, and this one isn't a submodule of any. In yours:\n  git submodule add https://github.com/AfkaraLP/bloodcurdling\n  mise trust bloodcurdling && mise -C bloodcurdling run start" } }
+    to = resolved(to)
+    let at = std.text.strip_prefix(d.root, "$to/") ?? d.root.clone()
+    let members = std.text.join(["\"$at/$p\"" for p in PACKAGES], ", ")
+    for (name, text) in [
+        ("mise.toml", "# The commands are the framework's own: `mise tasks` lists them.\n[tools]\n${std.text.join(section(read("${d.root}/mise.toml")?, "tools"), "\n")}\n\n[env]\n_.path = [\"{{config_root}}/$at/.cache/bin\"]\n\n[vars]\nframework = \"$at\"\n\n[task_config]\nincludes = [\"$at/tasks.toml\"]\n")
+        ("workspace.blood", "Workspace { members: [$members, \"plugins/*\"], toolchain: \"${toolchain(d.root)}\" }\n")
+        (".gitignore", ".blood/\n.cache/\nbuild/\n")
+    ] {
+        if !exists("$to/$name") { write("$to/$name", text)?; say("$name: written") }
+        else if read("$to/$name")? != text { say("$name: yours stays as it is. It needs this:\n\n$text") }
+    }
+    say("Now: mise trust && mise run new my_plugin")
+}
+/// The lines under `[name]` in a TOML file.
+priv fn section(text: str, name: str) -> Vec<str> {
+    let (out, inside): (Vec<str>, bool) = ([], false)
+    for l in text.lines() {
+        if l.starts_with("[") { inside = l.trim() == "[$name]"; continue }
+        if inside && !l.trim().is_empty() { out.push(l.trim_end()) }
+    }
+    out
+}
+priv fn toolchain(at: str) -> str needs { std.sys.Fs } {
+    if find(r#"toolchain: "([^"]+)""#, read("$at/workspace.blood") ?? "") is .Some(m) { m.groups[1].clone() } else { "none" }
+}
+/// A tool and its version, whatever is written behind it.
+priv fn pins(at: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for l in section(read("$at/mise.toml") ?? "", "tools") {
+        if find(r#"^\s*"?([^"=\s]+)"?\s*=\s*(.*?)\s*(?:#[^"]*)?$"#, l) is .Some(m) { out.push((m.groups[1].clone(), m.groups[2].replace(" ", ""))) }
+    }
+    out
+}
+/// Says so when the framework was updated and wants other tools than the repository around it has.
+pub fn Desk.compare(d: Desk) needs { std.sys.Fs, std.sys.Stdio } {
+    if d.work == d.root { return }
+    let has = pins(d.work)
+    let other = [t.0.clone() for t in pins(d.root) if !has.contains(t)]
+    if !other.is_empty() { complain("Worth a look: the framework has another ${std.text.join(other, " and ")} in its mise.toml than you have in yours. Copy its [tools]") }
+    let (wants, own) = (toolchain(d.root), toolchain(d.work))
+    if own != wants { complain("Worth a look: the framework is made for Blood $wants, and your workspace.blood says $own") }
+}
+
+test "a section of a TOML file" {
+    assert section("a = 1\n[tools]\nx = \"1\"  # one\n\ny = { version = \"2\" }\n[env]\nz = 3\n", "tools") == ["x = \"1\"  # one", "y = { version = \"2\" }"]
+}

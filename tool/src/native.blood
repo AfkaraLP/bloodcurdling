@@ -1,0 +1,141 @@
+/// Runs a plugin's own tools, and says in words what the long run found.
+namespace tool
+
+/// The tool runs in the copy, so files need their whole path.
+priv fn Desk.with_paths(d: Desk, args: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for a in args {
+        let .Some(m) = find(r"^([^=]*)=(.*)$", a) else { out.push(whole(d.here, a)); continue }
+        let (key, file) = (m.groups[1].clone(), whole(d.here, m.groups[2]))
+        let is_file = has(r"^(midi|sent|side|load\d*)$", key) || (key == "keep" && exists(file) && !is_folder(file))
+        out.push(if is_file { "$key=$file" } else { a.clone() })
+    }
+    out
+}
+/// Compiles the plugin's tools. What is wrong with it is the text.
+priv fn Desk.fresh_tool(d: Desk, at: str, name: str) -> str needs { World } fails { Stop } {
+    let (out, r) = d.compile_tool(at, name, false)?
+    if r.is_fine() { return out }
+    let text = "${r.stderr}${r.stdout}".trim()
+    if missing(text) is .Some(cause) { text = cause }
+    fail Stop { text: "$text${hints(text)}" }
+}
+
+/// Runs one of the plugin's tools, such as `params` or `render`.
+pub fn Desk.tool(d: Desk, name: str, command: str, args: [str]) needs { World } fails { Stop } {
+    let at = d.copy_of(name, .Draft)?
+    let all: Vec<str> = [command.clone()]
+    for a in d.with_paths(args) { all.push(a.clone()) }
+    let mine = lock(at)?
+    defer std.sys.Fs.close_quiet(move mine)
+    let r = d.go(d.plainly(d.fresh_tool(at, name)?, all), at, .Out)?
+    if !r.is_fine() { fail Stop { text: r.stderr.trim() } }
+}
+/// Where a plugin's time goes, or its window's.
+pub fn Desk.profile_of(d: Desk, name: str, args: [str]) needs { World } fails { Stop } {
+    let at = d.copy_of(name, .Draft)?
+    let window = args.any({ a => a == "window" })
+    let all: Vec<str> = [if window { "draw" } else { "speed" }]
+    for a in d.with_paths([a.clone() for a in args if a != "window"]) { all.push(a.clone()) }
+    let mine = lock(at)?
+    defer std.sys.Fs.close_quiet(move mine)
+    let program = d.fresh_tool(at, name)?
+    let start = d.watched(.Samples, at, program, all)?
+    let samples = "$at/.blood/samples"
+    let r = d.go(start, at, .Out)?
+    if !r.is_fine() { fail Stop { text: r.stderr.trim() } }
+    // Once is a few hundred samples, which is too few to compare lines by.
+    let seen = read(samples)?
+    let until = std.sys.Clock.now() + 8_000_000_000
+    while seen.lines().len() < 3000 && std.sys.Clock.now() < until {
+        let _ = d.go(start, at, .Nothing)?
+        seen.push(read(samples)?)
+    }
+    d.profile(seen, program, if window { "panel.frame" } else { "Engine.run" })?
+}
+
+/// How the long run went: whether something is wrong, and what.
+pub struct Verdict { pub wrong: bool, pub text: str }
+pub fn Desk.why(d: Desk, name: str) -> Verdict needs { World } fails { Stop } {
+    let at = d.copy_of(name, .Draft)?
+    let mine = lock(at)?
+    defer std.sys.Fs.close_quiet(move mine)
+    let program = try { d.fresh_tool(at, name)? } catch { Stop { text, .. } => return Verdict { wrong: true, text } }
+    let r = d.go(d.plainly(program, ["why"]), at, .Nothing)?
+    if r.stderr.contains("blood trap:") {
+        // Optimizing merges the places a program can stop at. So once more without.
+        let (slow, built) = d.compile_tool(at, name, true)?
+        program = slow
+        if built.is_fine() { r = d.go(if linux() { d.plainly(program, ["why"]) } else { d.watched(.Nan, at, program, ["why"])? }, at, .Nothing)? }
+    }
+    if find(r"(?m)^SOUND_IS_FINITE: frame (\d+).*\n  in (stereo|mono)", r.stdout) is .Some(m) {
+        // Optimizing moves lines into each other.
+        let (slow, built) = d.compile_tool(at, name, true)?
+        let exact = if built.is_fine() { slow } else { program.clone() }
+        let h = d.go(d.watched(.Nan, at, exact, ["why", if m.groups[2] == "mono" { "1" } else { "0" }, "${number(m.groups[1]) / 4800}"])?, at, .Nothing)?
+        if d.plugin_line(h.stderr, exact)? is .Some(line) {
+            r.stdout = r.stdout.replace(m.groups[0], "${m.groups[0].lines()[0]}\n  the first thing in there that makes no number is ${at_word()} $line:  ${d.source(line)?}\n  in ${m.groups[2]}")
+        }
+    }
+    d.verdict(r, program)?
+}
+
+/// What went wrong: the last settings tried, and where it stopped.
+priv fn Desk.verdict(d: Desk, r: Ran, program: str) -> Verdict needs { World } fails { Stop } {
+    let lines = r.stdout.lines()
+    if find(r"(?m)^blood trap: (\w+)(.*)$", r.stderr) is .Some(trap) { return Verdict { wrong: true, text: d.trapped(r, lines, trap.groups[1], trap.groups[2], program)? } }
+    if r.code > 1 || r.code < 0 {
+        let said = swap(r"(?m)^slide .*\n", r.stderr, "").trim()
+        return Verdict { wrong: true, text: if !said.is_empty() { said } else if r.code < 0 { "it was stopped by signal ${-r.code}" } else { "it ended with ${r.code}" } }
+    }
+    Verdict { wrong: r.code != 0, text: std.text.join([l.clone() for l in lines if !l.starts_with("  from frame") && !l.ends_with("kHz:")], "\n") }
+}
+priv fn Desk.trapped(d: Desk, r: Ran, lines: Vec<str>, kind: str, rest: str, program: str) -> str needs { World } fails { Stop } {
+    let (place, detail) = if find(r"^(?: in \S+)?(?: at (\S+:\d+))?(?: \(expr \d+\))?(?:: (.*))?$", rest) is .Some(m) { (m.groups[1].clone(), m.groups[2].clone()) } else { ("", rest.trim()) }
+    let copies = r.stderr.contains("buf_copy_val")
+    let cases = [l.trim() for l in lines if l.starts_with("  from frame")]
+    let last = if cases.is_empty() { "" } else { cases[cases.len() - 1].clone() }
+    let setup = ""
+    for l in lines { if l.ends_with(":") && !l.starts_with(" ") { setup = l[..l.len() - 1] } }
+    let told = match kind {
+        "heap_budget_exceeded" => if copies { "it copies a buffer while playing, which allocates memory" } else { "it allocates memory while playing" }
+        "requires_violation" => if place.is_empty() { "it breaks a rule of a function it calls" } else { "it breaks a rule of the function it calls, `${d.rule(place)?}`" }
+        "buffer_copy_budget_exceeded" => "it copies a buffer while playing"
+        _ => kind.replace("_", " ")
+    }
+    let out = "${if setup.starts_with("mono") { "PLAYS_IN_MONO" } else { "PLAYS_IN_STEREO" }}: $told"
+    if !detail.is_empty() { out.push(": $detail") }
+    let line = d.plugin_line(r.stderr, program)? ?? ""
+    if !line.is_empty() || !place.is_empty() {
+        let shown = if line.is_empty() { place.clone() } else { line.clone() }
+        let code = d.source(shown)?
+        out.push("\n  ${if !line.is_empty() && line != place { at_word() } else { "at" }} $shown${if code.is_empty() { "" } else { ":  $code" }}")
+    }
+    if copies { out.push("\n     This copies a whole buffer. A `let` that is changed afterwards is a copy: change the original in place, or pass it to a function as `mut`") }
+    out.push("\n  in $setup, $last")
+    // Something that started under the settings before can be what fails.
+    if cases.len() > 1 && !last.contains("from frame 0:") {
+        let (before, now) = (settings(cases[cases.len() - 2]), settings(last))
+        if before != now { out.push("\n     and until then, $before") }
+    }
+    out
+}
+/// What follows `from frame 480: `.
+priv fn settings(l: str) -> str { let at = l.find(": ") ?? return l.clone(); l[at + 2..].clone() }
+
+pub fn Desk.listen(d: Desk, name: str, args: [str]) needs { World } fails { Stop } {
+    let out = "${d.work}/.cache/listen-${std.sys.Process.pid()}.wav"
+    defer remove_quietly(out)
+    let all = [a.clone() for a in args if !a.contains("=")]
+    all.push(out.clone())
+    for a in args { if a.contains("=") { all.push(a.clone()) } }
+    d.tool(name, "render", all)?
+    d.play(out)?
+}
+priv fn remove_quietly(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+priv fn Desk.play(d: Desk, file: str) needs { World } fails { Stop } {
+    if windows() { return d.must("powershell", ["-NoProfile", "-Command", "(New-Object Media.SoundPlayer '${file.replace("'", "''")}').PlaySync()"])? }
+    let players: Vec<str> = if mac() { ["afplay"] } else { ["pw-play", "paplay", "aplay"] }
+    for p in players { if d.which(p) is .Some(_) { return d.must(p, [file.clone()])? } }
+    fail Stop { text: "there's nothing here to play it with: install PipeWire's `pw-play`. `mise run render` makes a file instead" }
+}

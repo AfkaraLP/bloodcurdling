@@ -1,0 +1,109 @@
+/// Runs the compiler, on a copy with only the framework and one plugin, so a broken neighbour can't get in the way:
+/// .cache/proof has the real thing, and .cache/draft one where the framework skips the proofs. The tools that run a plugin
+/// natively (why, params, speed, render, listen, look) use that. They can show what is wrong with a plugin the compiler
+/// refuses, and a change takes a few seconds.
+namespace tool
+
+@derive(Copy, Eq)
+pub enum Copied { Proof, Draft }
+
+/// A forgotten derive breaks everything that relies on it, so only the cause is worth reading.
+pub fn missing(text: str) -> Option<str> {
+    for (pattern, hint) in [
+        (r"unbound_name: (\w+)_PROVEN", "`{}` needs `@derive(vst.Prove)` above it: that's what has the compiler prove it.")
+        (r"no impl of `vst\.Params` for `([\w.]+)`", "`{}` needs `@derive(Copy, vst.Params)` above it.")
+        (r"no impl of `vst\.Choice` for `([\w.]+)`", "`{}` needs `@derive(Copy, vst.Choice)` above it, as every enum does that is a parameter or a list of meters.")
+        (r"no impl of `vst\.Plugin<[^`]*>` for `([\w.]+)`", "`{}` needs an `impl vst.Plugin<Params> for` it.")
+    ] {
+        if find(pattern, text) is .Some(m) {
+            let parts = m.groups[1].split(".")
+            return .Some(hint.replace("{}", parts[parts.len() - 1]))
+        }
+    }
+    .None
+}
+/// What a message means for the plugin, when the compiler can't know.
+pub fn hints(text: str) -> str {
+    let out = ""
+    if text.contains("vst_Plugin") && has(r"std\.sys\.\w+|std\.os\.\w+|callee_needs", text) {
+        out.push("\n\nHint: whatever the compiler advises, a plugin's functions can't take `needs`. `new`, `event` and `process` can't print, open files or read the clock, because the host is waiting for sound. To look at a value, send it to a meter and use `mise run look`, or `assert` it in a test. For files, see `sounds` in the GUIDE.md.")
+    }
+    if find(r"`mut` parameter `(\w+)` is left moved-out", text) is .Some(m) {
+        let it = m.groups[1].clone()
+        out.push("\n\nHint: a `let` took a buffer out of `$it` and something then changed it, as in `let past = $it.past; past[i] = x`. Change it where it is, `$it.past[i] = x`, or hand it to a function as `mut $it.past`.")
+    }
+    out
+}
+
+pub fn Desk.blood(d: Desk, args: Vec<str>, cwd: str) -> Ran needs { World } fails { Stop } {
+    let more: Vec<(str, str)> = []
+    if linux() && d.var("CCC_OVERRIDE_OPTIONS").is_empty() && d.which("clang") is .Some(clang) {
+        // The clang in mise.toml brings its own C library to link with, but forgets where that is once it's
+        // told what system to build for, as Blood does. Then only systems with a /lib64/libm.so.6 would do.
+        let own = "${above(above(resolved(clang)))}/x86_64-conda-linux-gnu/sysroot"
+        if is_folder(own) { more.push(("CCC_OVERRIDE_OPTIONS", "# +--sysroot=$own")) }
+    }
+    d.compilers.with_permit(1) { => d.run("blood", args, cwd, .Nothing, more)? }
+}
+
+/// The framework's `how_built.blood` for a copy. `Proven` keeps what is built in the one with proofs until the long run is done.
+priv fn how_built(kind: Copied) -> str {
+    let yes = kind == .Proof
+    "/// Written by the tool that `mise run` runs.\nnamespace vst\n\npub const PLAY: bool = $yes\npub const LONG_RUN: bool = $yes\n"
+}
+/// Copies what changed, and removes what's gone, so the compiler only redoes what it has to.
+priv fn copy_tree(from: str, to: str, told: str) needs { std.sys.Fs } fails { Stop } {
+    let keep: Set<str> = []
+    for f in files_below(from) {
+        let bytes = if f == "src/how_built.blood" && from.ends_with("/vst") { std.bytes.of_str(told) } else { read_bytes("$from/$f")? }
+        if !exists("$to/$f") || read_bytes("$to/$f")? != bytes { write_bytes("$to/$f", bytes)? }
+        let _ = keep.insert(f.clone())
+    }
+    for f in files_below(to) { if !keep.contains(f) { remove("$to/$f")? } }
+}
+/// The folder of a plugin's copy, brought up to date.
+pub fn Desk.copy_of(d: Desk, name: str, kind: Copied) -> str needs { std.sys.Fs } fails { Stop } {
+    let at = "${d.work}/.cache/${if kind == .Proof { "proof" } else { "draft" }}/$name"
+    make_folder(at)?
+    let manifest = read("${d.root}/workspace.blood")?
+    let copied: Vec<(str, str)> = []
+    if find(r"members:\s*\[([^\]]*)\]", manifest) is .Some(m) {
+        for p in find_all(r#""([\w-]+)""#, m.groups[1]) { copied.push((p.groups[1].clone(), "${d.root}/${p.groups[1]}")) }
+    }
+    let want: Vec<str> = [name.clone()]
+    while (try want.pop()).ok() is .Some(n) {
+        let home = d.home(n)
+        if copied.any({ c => c.0 == home }) || !is_folder("${d.work}/$home") { continue }
+        copied.push((home.clone(), "${d.work}/$home"))
+        for m in find_all(r#"Dep \{ name: "([\w.-]+)""#, read("${d.work}/$home/package.blood")?) { want.push(m.groups[1].clone()) }
+    }
+    for (home, from) in copied { copy_tree(from, "$at/$home", how_built(kind))? }
+    if !exists("$at/workspace.blood") || read("$at/workspace.blood")? != manifest { write("$at/workspace.blood", manifest)? }
+    at
+}
+/// Waits until nobody else works in a copy, also in another of these programs. Closing the file lets the next one in.
+pub fn lock(at: str) -> std.os.Fd needs { std.sys.Fs } fails { Stop } {
+    try {
+        let file = std.sys.Fs.open("$at/.lock", .ReadWriteCreate)?
+        errdefer std.sys.Fs.close_quiet(move file)
+        std.sys.Fs.lock(file, .Exclusive)?
+        file
+    } catch { std.sys.IoError { kind, .. } => fail Stop { text: "can't lock $at: ${kind.message()}" } }
+}
+
+/// Compiles the program that runs a plugin outside of a host, and returns where it is. `slow` leaves every line where it was.
+pub fn Desk.compile_tool(d: Desk, at: str, name: str, slow: bool) -> (str, Ran) needs { World } fails { Stop } {
+    let out = "$at/.blood/${if slow { "slow" } else { "tool" }}${exe()}"
+    let args: Vec<str> = ["build", "--symbols"]
+    if slow { args.push("--dev") }
+    for a in ["$name.main", "-o", out.clone()] { args.push(a.clone()) }
+    let r = d.blood(args, at)?
+    (out, r)
+}
+
+test "a forgotten derive is named" {
+    assert missing("x unbound_name: Gain_PROVEN y") == .Some("`Gain` needs `@derive(vst.Prove)` above it: that's what has the compiler prove it.")
+    assert (missing("no impl of `vst.Params` for `gain.Params`") is .Some(t) && t.starts_with("`Params` needs"))
+    assert missing("something else") is .None
+    assert hints("`mut` parameter `s` is left moved-out").contains("`s.past[i] = x`") && hints("fine") == ""
+}

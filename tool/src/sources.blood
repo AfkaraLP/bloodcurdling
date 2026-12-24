@@ -1,0 +1,36 @@
+/// What can be read off a plugin's source without compiling it.
+namespace tool
+
+/// The plugin's own files, whole.
+pub fn Desk.sources(d: Desk, name: str) -> Vec<(str, str)> needs { std.sys.Fs } fails { Stop } {
+    let at = "${d.work}/${d.home(name)}/src"
+    let out: Vec<(str, str)> = []
+    for f in files(at) { if f.ends_with(".blood") { out.push(("$at/$f", read("$at/$f")?)) } }
+    out
+}
+/// All of it but tests of its own file, without comments.
+pub fn Desk.code_of(d: Desk, name: str) -> str needs { std.sys.Fs } fails { Stop } {
+    let out: Vec<str> = []
+    for (path, text) in d.sources(name)? { if !leaf(path).contains("_tests") { out.push(swap("//[^\n]*", text, "")) } }
+    std.text.join(out, "\n")
+}
+/// Whether it asks for this in `@vst.Prove(..)`.
+pub fn Desk.says(d: Desk, name: str, what: str) -> bool needs { std.sys.Fs } fails { Stop } {
+    has(r"@vst\.Prove\([^)]*\bWHAT:\s*true".replace("WHAT", what), d.code_of(name)?)
+}
+pub fn Desk.id_of(d: Desk, name: str) -> str needs { std.sys.Fs } fails { Stop } {
+    if find(r#"\bvst\.Info\s*\{[^}]*?\bid:\s*"([^"]+)""#, d.code_of(name)?) is .Some(m) { m.groups[1].clone() } else { "" }
+}
+/// The line at `file:12`, in the plugins or in the framework. Nothing for what is in Blood's own library.
+pub fn Desk.source(d: Desk, place: str) -> str needs { std.sys.Fs } fails { Stop } {
+    let .Some(m) = find(r"^(.*):(\d+)$", place) else { return "" }
+    let (file, line) = (m.groups[1].clone(), number(m.groups[2]))
+    let path = if exists("${d.work}/$file") { "${d.work}/$file" } else { "${d.root}/$file" }
+    if !exists(path) { return "" }
+    let lines = read(path)?.lines()
+    if line == 0 || line > lines.len() { "" } else { lines[line - 1].trim() }
+}
+/// What a function asks of its caller, or where that is.
+pub fn Desk.rule(d: Desk, place: str) -> str needs { std.sys.Fs } fails { Stop } {
+    if find(r"requires (.*?) \{", d.source(place)?) is .Some(m) { m.groups[1].clone() } else { place.clone() }
+}

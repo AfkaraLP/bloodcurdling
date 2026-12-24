@@ -1,0 +1,181 @@
+/// What has to be true before a plugin is built: the proofs, the long run, the tests and the validator.
+namespace tool
+
+priv const FACTS: str = "PLAYS_IN_STEREO|PLAYS_IN_MONO|SOUND_IS_FINITE|SOUND_STAYS_SANE|BLOCK_SIZE_IS_INAUDIBLE|KNOBS_ROUND_TRIP|PRESETS_CAN_BE_READ"
+
+/// What the compiler said about a plugin. It can only name a proof that failed. The native run found out why.
+priv fn Desk.explain(d: Desk, name: str, text: str, native: Verdict) -> str needs { std.sys.Fs } fails { Stop } {
+    if missing(text) is .Some(cause) { return "$name is refused: $cause" }
+    let fact = "_(?:$FACTS)\\)"
+    if !has(fact, text) { return "${text.trim()}${hints(text)}" }
+    let out = std.text.join([b.clone() for b in cut(r"\n(?=\[|error:)", text.trim()) if !has(fact, b) && !b.starts_with("error:")], "\n")
+    if has(r"VM (?:byte|step) cap spent|step_budget_exceeded|materialization limit", text) {
+        return "$out\n${d.too_much(name, has("byte cap|materialization", text), native)?}"
+    }
+    if native.wrong { return "$out\n$name is refused: one of its proofs fails.\n${native.text}" }
+    // The native run is happy, so the compiler's own words are all there is.
+    "$name is refused, though it plays without trouble natively. The compiler says:\n${text.trim()}"
+}
+/// The compiler gave up on playing it, which says nothing about whether it works. The native run does.
+priv fn Desk.too_much(d: Desk, name: str, memory: bool, native: Verdict) -> str needs { std.sys.Fs } fails { Stop } {
+    let heavy = d.says(name, "heavy")?
+    let what = if memory { "playing it takes more memory than the compiler has. It gets 64 MB for everything the plugin makes and copies while it plays, added up: what `new` fills, once for every time it starts the plugin, and what `process` hands around by value" }
+        else { "playing it, `new` included, takes more steps than the compiler has patience for${if heavy { ", even with `heavy: true`" } else { "" }}" }
+    if native.wrong { return "$name is refused, for two reasons. When played natively:\n${native.text}\nAnd in the compiler, $what. Fix the first one before the second." }
+    let out = "$name is refused, though nothing went wrong when it was played natively: $what."
+    if heavy { "$out\nLeave playing it to the native run, which `mise run check`, `build` and `install` always do:\n    @derive(vst.Prove)\n    @vst.Prove(huge: true)\nIt still proves the types and effects." }
+    else { "$out\nHave the compiler play a third of it:\n    @derive(vst.Prove)\n    @vst.Prove(heavy: true)\nIf that isn't enough, `huge: true` instead leaves all the playing to the native run." }
+}
+
+@derive(Copy, Eq)
+pub enum Job { Check, Test, Build }
+/// What came of one plugin.
+pub struct Report { pub ok: bool, pub text: str }
+
+/// Does the job for each plugin, two at a time, and shows what came of them in order.
+priv fn Desk.each(d: Desk, names: Vec<str>, job: Job) needs { World, std.tasks.Tasks } fails { Stop } {
+    let shown = Mutex.new(Queue { waiting: [Option<Report>.None for _ in names], next: 0, bad: false })
+    let _ = std.tasks.for_n_bounded(names.len(), 2) { i => d.turn(names, i, job, shown) }
+    if Mutex.into_inner(move shown).bad { fail Stop { text: "" } }
+}
+priv fn Desk.turn(d: Desk, names: Vec<str>, i: u64, job: Job, shown: Mutex<Queue>) needs { World, std.tasks.Tasks } {
+    let r = try { d.work_on(names[i], job)? } catch { Stop { text, .. } => Report { ok: false, text } }
+    shown.with { s => s.take(i, r) }
+}
+/// Holds back what is finished before the ones ahead of it.
+priv struct Queue { waiting: Vec<Option<Report>>, next: u64, bad: bool }
+priv fn Queue.take(mut s: Queue, i: u64, r: Report) needs { std.sys.Stdio } {
+    s.waiting[i] = .Some(r.clone())
+    while s.next < s.waiting.len() && s.waiting[s.next] is .Some(done) {
+        if done.ok { say(done.text) } else { complain(done.text); s.bad = true }
+        s.next += 1
+    }
+}
+priv fn Desk.work_on(d: Desk, name: str, job: Job) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
+    match job { .Check => d.check_one(name)?, .Test => d.test_one(name)?, .Build => d.build_one(name)? }
+}
+
+/// The compiler's proofs, and the long native run at the same time.
+priv fn Desk.proven(d: Desk, name: str, args: Vec<str>) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
+    let (native, said) = all { d.why(name)?, d.compiled(name, args)? }
+    if !said.is_empty() { return Report { ok: false, text: d.explain(name, said, native)? } }
+    if native.wrong { return Report { ok: false, text: "$name is refused: it compiles, but goes wrong when played for longer.\n${native.text}" } }
+    let lines = [l.clone() for l in native.text.lines() if l != "Every fact holds."]
+    for l in d.forgotten(name)? { lines.push(l.clone()) }
+    Report { ok: true, text: std.text.join(lines, "\n") }
+}
+/// Runs the compiler on one plugin. What it refuses is the result.
+priv fn Desk.compiled(d: Desk, name: str, args: Vec<str>) -> str needs { World } fails { Stop } {
+    let at = d.copy_of(name, .Proof)?
+    let mine = lock(at)?
+    defer std.sys.Fs.close_quiet(move mine)
+    let r = d.blood(args, at)?
+    if r.is_fine() { "" } else if r.stderr.is_empty() && r.stdout.is_empty() { "the compiler stopped with ${r.code}" } else { "${r.stderr}${r.stdout}" }
+}
+/// Things that compile and stay silent.
+priv fn Desk.forgotten(d: Desk, name: str) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
+    let code = d.code_of(name)?
+    let out: Vec<str> = []
+    for (used, wanted, say, what) in [
+        (r"\bio\.side\(", r"sidechain:\s*true", "sidechain: true", "`io.side` is always silent")
+        (r"\bio\.(?:send|play)\(", r"sends_notes:\s*true", "sends_notes: true", "the notes it sends with `io.play` or `io.send` reach nobody")
+        (r"\bis \.NoteOn\b|\.NoteOn\s*\{[^{}]*\}\s*(?:if [^=]*)?=>|\bvst\.Voices\b", r"takes_notes:\s*true|role:\s*\.Instrument", "takes_notes: true", "it listens for notes and gets none")
+        (r"\.NoteBend\b|\bfn bend\(mut \w+: Self", r"bends_notes:\s*true", "bends_notes: true", "hosts won't offer to bend its notes one by one")
+        (r"\.Controller\b", r"controllers:\s*true", "controllers: true", "`.Controller` never arrives")
+        (r"\bio\.(?:sound|prepare)\(|\bfn prepare\(|\bui\.file\(", r"sounds:\s*\w+", "sounds: 1", "there is no slot for a sound")
+    ] { if has(used, code) && !has(wanted, code) { out.push("Worth a look: $what unless `info` says `$say`") } }
+    let own = d.id_of(name)?
+    if !own.is_empty() {
+        let same: Vec<str> = []
+        for n in d.plugins() { if n != name && d.id_of(n)? == own { same.push(n.clone()) } }
+        if !same.is_empty() { out.push("Worth a look: ${std.text.join(same, ", ")} has the same `id`, so hosts take them for one plugin. If this one is a copy, give it another") }
+    }
+    out
+}
+
+pub fn Desk.check(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } { d.each(names, .Check)? }
+priv fn Desk.check_one(d: Desk, name: str) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
+    let r = d.proven(name, ["check", d.home(name)])?
+    if !r.ok { return r }
+    let who = if d.says(name, "huge")? { "the long native run found nothing wrong. The compiler proved its types and effects, and didn't play it (`huge: true`)" } else { "neither the compiler nor the long native run found anything wrong" }
+    Report { ok: true, text: "$name: $who.\n${r.text}".trim_end() }
+}
+
+/// The compiler repeats what's wrong for every test that needs it.
+priv fn once(text: str) -> str {
+    let (seen, out): (Set<str>, Vec<str>) = ([], [])
+    for part in cut(r"\n(?=refused |\[check\]|\[load\]|\[access\])", text) {
+        if find(r"at (\S+\.blood:\d+:\d+)", part) is .Some(at) {
+            let what = swap(r"^refused .*?: (?=incomplete reach|\[)|incomplete reach: ", part.lines()[0], "")
+            if !seen.insert("${at.groups[1]} ${starting(what, 60)}") { continue }
+        }
+        out.push(part.clone())
+    }
+    std.text.join(out, "\n")
+}
+priv fn passed(text: str) -> u64 { if find(r"passed=(\d+)", text) is .Some(m) { number(m.groups[1]) } else { 0 } }
+
+/// Plugins' own tests, in the copy without proofs so that they start sooner.
+pub fn Desk.test(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } { d.each(names, .Test)? }
+priv fn Desk.test_one(d: Desk, name: str) -> Report needs { World } fails { Stop } {
+    let own: u64 = 0
+    for (_, text) in d.sources(name)? { own += find_all(r#"(?m)^test ""#, text).len() }
+    if own == 0 { return Report { ok: true, text: "$name: has no tests" } }
+    let at = d.copy_of(name, .Draft)?
+    // Its folder, as a bare name could also mean a function, such as `gain`.
+    let mine = lock(at)?
+    defer std.sys.Fs.close_quiet(move mine)
+    let r = d.blood(["test", d.home(name)], at)?
+    let text = once("${r.stdout}${r.stderr}".trim())
+    if !r.is_fine() { return Report { ok: false, text: "$name:\n$text" } }
+    // The framework's own test in the same program isn't theirs.
+    if passed(text) < own { return Report { ok: false, text: "$name: not every test ran\n$text" } }
+    Report { ok: true, text: if own == 1 { "$name: 1 test passes" } else { "$name: $own tests pass" } }
+}
+/// The framework's own tests and facts, in a copy without any plugins, and this program's.
+pub fn Desk.test_framework(d: Desk) needs { World } fails { Stop } {
+    let at = d.copy_of("framework", .Proof)?
+    let args: Vec<str> = ["test"]
+    for p in PACKAGES { args.push(p.clone()) }
+    let mine = lock(at)?
+    defer std.sys.Fs.close_quiet(move mine)
+    let r = d.blood(args, at)?
+    let text = once("${r.stdout}${r.stderr}".trim())
+    if !r.is_fine() { fail Stop { text: "the framework:\n$text" } }
+    say("the framework: ${passed(text)} tests pass")
+    let own = d.blood(["test"], "${d.root}/tool")?
+    if !own.is_fine() { fail Stop { text: "the tool behind the commands:\n${once("${own.stdout}${own.stderr}".trim())}" } }
+    say("the tool behind the commands: ${passed(own.stdout)} tests pass")
+}
+
+pub fn Desk.build(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } { d.each(names, .Build)? }
+priv fn Desk.build_one(d: Desk, name: str) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
+    let bundle = d.bundle(name)
+    let out = "$bundle/${inside(name)}"
+    let fresh = "${swap(r"\.(so|vst3)$", out, "")}.new"
+    make_folder(above(out))?
+    let r = d.proven(name, ["build", name.clone(), "--emit", "cdylib", "-o", fresh.clone()])?
+    if !r.ok { return r }
+    put(fresh, out)?
+    d.finish(bundle)?
+    let size = if (try std.sys.Fs.stat(out)) is .Ok(s) { s.len / 1024 } else { 0 }
+    Report { ok: true, text: "build/${leaf(bundle)}  $size KB\n${r.text}".trim_end() }
+}
+pub fn Desk.install(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } {
+    d.build(names)?
+    for name in names {
+        let to = "${d.vst_folder()}/${leaf(d.bundle(name))}"
+        let out = "$to/${inside(name)}"
+        let fresh = "${swap(r"\.(so|vst3)$", out, "")}.new"
+        make_folder(above(out))?
+        try { let _ = std.sys.Fs.copy_file("${d.bundle(name)}/${inside(name)}", fresh)? } catch { e => fail Stop { text: "can't copy $name to $to: $e" } }
+        put(fresh, out)?
+        d.finish(to)?
+        say(to)
+    }
+}
+
+test "what the compiler repeats is said once" {
+    assert once("refused a: [x] wrong at src/a.blood:1:2\nrefused b: [x] wrong at src/a.blood:1:2\nrefused c: [x] wrong at src/a.blood:9:9").lines().len() == 2
+    assert passed("ok passed=12 failed=0") == 12 && passed("nothing") == 0
+}

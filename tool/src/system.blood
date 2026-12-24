@@ -1,0 +1,92 @@
+/// Files, programs and printing, with failures in words.
+namespace tool
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+pub fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(s) = try std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? path.clone()) else { return false }
+    s.kind is .Dir
+}
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Stop { text: "can't read $path: ${kind.message()}" }
+        std.Malformed { .. } => fail Stop { text: "$path isn't text" }
+    }.replace("\r\n", "\n")
+}
+pub fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.read(path)? } catch { e => fail Stop { text: "can't read $path: $e" } }
+}
+/// Writes a file, and the folders it is in.
+pub fn write(path: str, text: str) needs { std.sys.Fs } fails { Stop } { write_bytes(path, text)? }
+pub fn write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Stop } {
+    try {
+        std.sys.Fs.make_dir_all(above(path))?
+        // Not `Fs.write`, which makes files that only their owner may read.
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch { e => fail Stop { text: "can't write $path: $e" } }
+}
+pub fn remove(path: str) needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.remove(path)? } catch { e => fail Stop { text: "can't remove $path: $e" } }
+}
+pub fn make_folder(path: str) needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { e => fail Stop { text: "can't make $path: $e" } }
+}
+
+priv fn entries(path: str, dirs: bool) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(path) ?? [] { if is_folder("$path/${e.name}") == dirs { out.push(e.name.clone()) } }
+    out
+}
+/// The names of the files in a folder, sorted.
+pub fn files(path: str) -> Vec<str> needs { std.sys.Fs } { entries(path, false) }
+pub fn folders(path: str) -> Vec<str> needs { std.sys.Fs } { entries(path, true) }
+/// Every file below a folder, from there. Never what the compiler keeps in `.blood`.
+pub fn files_below(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = files(path)
+    for d in folders(path) { if d != ".blood" { for f in files_below("$path/$d") { out.push("$d/$f") } } }
+    out
+}
+
+/// How a program ended.
+pub fn std_code(o: std.sys.Output) -> i64 {
+    match o.status { .Code(code) => code.to_i64(), .Signal(number) => -number.to_i64(), .Unknown => -1 }
+}
+pub struct Ran { pub code: i64, pub stdout: str, pub stderr: str }
+pub fn Ran.is_fine(r: Ran) -> bool { r.code == 0 }
+
+@derive(Copy)
+pub enum Shown { Nothing, Out, Everything }
+/// Runs a program in the folder `cwd`, with `more` in its environment. What isn't shown is in the result.
+pub fn Desk.run(d: Desk, program: str, args: Vec<str>, cwd: str, show: Shown, more: [(str, str)]) -> Ran needs { std.sys.Process } fails { Stop } {
+    let env: Option<Vec<str>> = .None
+    if more.len() > 0 {
+        let all: Vec<str> = []
+        for (key, value) in d.vars { if !more.any({ m => m.0 == key }) { all.push("$key=$value") } }
+        for (key, value) in more { all.push("$key=$value") }
+        env = .Some(all)
+    }
+    let c = std.sys.Command {
+        program: program.clone(), args: args.clone(), cwd: cwd.clone(), env, timeout_ns: 0
+        stdout: if show is .Nothing { .Capture } else { .Inherit }, stderr: if show is .Everything { .Inherit } else { .Capture }
+    }
+    let o = try { std.sys.Process.run_status(c)? } catch { std.sys.IoError { kind, .. } => fail Stop { text: "can't run $program: ${kind.message()}" } }
+    Ran { code: std_code(o), stdout: o.stdout.replace("\r\n", "\n"), stderr: o.stderr.replace("\r\n", "\n") }
+}
+pub fn Desk.quietly(d: Desk, program: str, args: Vec<str>, cwd: str) -> Ran needs { std.sys.Process } fails { Stop } { d.run(program, args, cwd, .Nothing, [])? }
+/// Runs a program that has to work, with everything it says.
+pub fn Desk.must(d: Desk, program: str, args: Vec<str>) needs { std.sys.Process } fails { Stop } {
+    let r = d.run(program, args, "", .Everything, [])?
+    if !r.is_fine() { fail Stop { text: "`$program ${std.text.join(args, " ")}` failed" } }
+}
+/// Where a program is, if it can be run by name.
+pub fn Desk.which(d: Desk, program: str) -> Option<str> needs { std.sys.Fs } {
+    for folder in d.var("PATH").split(if windows() { ";" } else { ":" }) {
+        let at = "${slashes(folder)}/$program${exe()}"
+        if !folder.is_empty() && exists(at) { return .Some(at) }
+    }
+    .None
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$text\n") }
+pub fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }

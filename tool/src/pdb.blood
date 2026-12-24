@@ -1,0 +1,63 @@
+/// The functions of a Windows program, out of the `.pdb` that the linker writes beside it.
+namespace tool
+
+priv fn little(b: [u8], at: u64, bytes: u64) -> u64 {
+    let x: u64 = 0
+    for k in 0..bytes { x |= b[at + k].to_u64() << (8 * k) }
+    x
+}
+priv fn blocks(length: u64, size: u64) -> u64 { (length + size - 1) / size }
+/// `length` bytes, cut into blocks of `size`. At `at` in `list` it says which.
+priv fn gather(pdb: [u8], size: u64, list: [u8], at: u64, length: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(length)
+    for k in 0..blocks(length, size) {
+        let from = size * little(list, at + 4 * k, 4)
+        for i in from..from + std.num.min(size, length - size * k) { out.push(pdb[i]) }
+    }
+    out
+}
+
+/// Every function and where it starts, sorted by that.
+pub fn functions(exe: Vec<u8>, pdb: Vec<u8>) -> Vec<(u64, str)> {
+    let pe = little(exe, 60, 4)
+    let (table, base) = (pe + 24 + little(exe, pe + 20, 2), little(exe, pe + 48, 8))
+    let sections = [base + little(exe, table + 40 * k + 12, 4) for k in 0..little(exe, pe + 6, 2)]
+    // The file is a set of streams, cut into blocks. A directory says which blocks make up each.
+    let size = little(pdb, 32, 4)
+    let directory = gather(pdb, size, pdb[size * little(pdb, 52, 4)..], 0, little(pdb, 44, 4))
+    let streams: Vec<(u64, u64)> = []
+    let at = 4 + 4 * little(directory, 0, 4)
+    for k in 0..little(directory, 0, 4) {
+        let length = little(directory, 4 + 4 * k, 4)
+        if length == 0xFFFF_FFFF { length = 0 }
+        streams.push((at, length))
+        at += 4 * blocks(length, size)
+    }
+    let about = gather(pdb, size, directory, streams[3].0, streams[3].1)
+    let symbols = streams[little(about, 20, 2)]
+    let records = gather(pdb, size, directory, symbols.0, symbols.1)
+    let out: Vec<(u64, str)> = []
+    loop (at: u64 = 0) {
+        if at + 4 > records.len() { break }
+        let length = little(records, at, 2)
+        // A public symbol that is a function.
+        if little(records, at + 2, 2) == 0x110E && little(records, at + 4, 4) & 2 != 0 {
+            let section = little(records, at + 12, 2)
+            if section > 0 && section <= sections.len() {
+                let end = at + 14
+                while end < records.len() && records[end] != 0 { end += 1 }
+                out.push((sections[section - 1] + little(records, at + 8, 4), std.text.from_utf8_lossy(records[at + 14..end])))
+            }
+        }
+        continue(at + length + 2)
+    }
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+test "blocks are put together" {
+    let pdb: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let list: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    assert gather(pdb, 4, list, 0, 6) == [5, 6, 7, 8, 1, 2]
+    assert little(pdb, 1, 2) == 0x0302
+}

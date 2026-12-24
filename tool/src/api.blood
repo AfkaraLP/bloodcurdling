@@ -1,0 +1,88 @@
+/// What there is to use: `mise run api`.
+namespace tool
+
+/// The host layer's side of things, which no plugin touches.
+priv const INNER_FILES: [str; 10] = ["how_built", "answer", "board", "depot", "engine", "session", "internal", "facts", "prove", "derive_params"]
+priv const INNER: [str; 13] = ["Board", "Depot", "Stage", "Engine", "Trial", "Call", "Desk", "Described", "Started", "Proven", "Ready", "Slot", "Entry"]
+priv const INNER_NAMES: [str; 14] = ["PRESET_ID", "stamp", "ready_presets", "wrong_preset", "Preset.values", "prepared", "first_sounds", "derive_choice", "ROUND", "Link.of", "Link.close", "Link.take_edits", "Link.take_unsaved", "Block.new"]
+
+/// Something public: where it is, its name, its whole text and its documentation.
+priv struct Item { package: str, file: str, name: str, text: Vec<str>, doc: Vec<str> }
+
+/// Every public item of a package that a plugin can use.
+priv fn Desk.public(d: Desk, package: str, mut out: Vec<Item>) needs { std.sys.Fs } fails { Stop } {
+    for f in files("${d.root}/$package/src") {
+        let .Ok(stem) = try std.text.strip_suffix(f, ".blood") else { continue }
+        if one_of(INNER_FILES, stem) || (package == "surface" && stem != "surface") { continue }
+        let lines = read("${d.root}/$package/src/$f")?.lines()
+        let doc: Vec<str> = []
+        let space = ""
+        for l in lines { if space.is_empty() && l.starts_with("namespace ") { space = l.split(" ")[1].clone() } }
+        for i in 0..lines.len() {
+            let line = lines[i]
+            if line.starts_with("///") { doc.push(if line.len() > 4 { line[4..].clone() } else { "" }); continue }
+            // Attributes on a line of their own stand between an item and its documentation.
+            if line.starts_with("    ") || (line.starts_with("@") && !line.contains(" pub ")) { continue }
+            let l = if line.starts_with("@") { swap(r"^@\w+(?:\([^)]*\))? (?=pub )", line, "") } else { line.clone() }
+            if l.starts_with("pub ") && find(r"^pub (?:linear )?(fn|struct|enum|trait|const|type) ([\w.]+)", l) is .Some(m) {
+                let (kind, name) = (m.groups[1].clone(), m.groups[2].clone())
+                let text: Vec<str> = [if kind == "fn" { swap(r" (?:\{.*|= @.*)$", l, "") } else { l.clone() }]
+                if kind != "fn" && kind != "const" && std.text.count(l, "{") > std.text.count(l, "}") {
+                    for n in lines[i + 1..] {
+                        if !n.trim().starts_with("priv ") { text.push(n.clone()) }
+                        if n.starts_with("}") { break }
+                    }
+                }
+                let hidden = one_of(INNER, name.split(".")[0]) || one_of(INNER_NAMES, name) || name == "Block.hangs" || has(r"^Ui\.(sync|take|wants|draw_|begin_frame|beat|resize)", name)
+                    || doc.any({ x => x.starts_with("For a format") || x.starts_with("For [[Engine]]") })
+                if !hidden { out.push(Item { package: package.clone(), file: stem.clone(), name: if !name.contains(".") || space != package { "$space.$name" } else { "$package.$name" }, text, doc: doc.clone() }) }
+            }
+            doc.clear()
+        }
+    }
+}
+
+/// `api` lists everything by name. `api Note` shows whatever has that in its name, with its fields and documentation.
+pub fn Desk.api(d: Desk, args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let items: Vec<Item> = []
+    for p in ["vst", "dsp", "panel", "surface"] { d.public(p, mut items)? }
+    if args.len() == 0 {
+        let last = ""
+        for x in items {
+            let file = "${x.package}/src/${x.file}.blood"
+            if file != last { say("\n$file"); last = file }
+            let first = cut(r"(?<=[.:])\s", "${std.text.join(x.doc, " ").trim()} ")[0].clone()
+            say("  ${wide(x.name, 32)} ${starting(swap(":+$", first, ""), 110)}")
+        }
+        say("\n`mise run api Note` shows the fields, signature and documentation of everything with Note in its name.")
+        return
+    }
+    let word = lower(args[0])
+    let found = [i for i in 0..items.len() if lower(items[i].name).contains(word)]
+    // The very thing first, and then what else has it in its name.
+    for very in [true, false] {
+        for i in found {
+            let x = items[i]
+            if (last_part(lower(x.name)) == last_part(word)) != very { continue }
+            say("${std.text.join(["/// $l\n" for l in x.doc], "")}// ${x.name}\n${std.text.join(x.text, "\n")}\n")
+        }
+    }
+    // Fields, variants and a trait's functions.
+    let inside: u64 = 0
+    for i in 0..items.len() {
+        let x = items[i]
+        if found.contains(i) { continue }
+        let doc = ""
+        for l in x.text[1..] {
+            let t = l.trim()
+            if t.starts_with("///") { doc.push("    $t\n"); continue }
+            if find(r"^(?:pub |fn |@vst\.Choice\([^)]*\) )*(\w+)", t) is .Some(m) && lower(m.groups[1]).contains(word) {
+                say("// in ${x.name}\n$doc    ${swap(r" \{.*\}$", t, "")}\n")
+                inside += 1
+            }
+            doc = ""
+        }
+    }
+    if found.is_empty() && inside == 0 { fail Stop { text: "nothing public has `${args[0]}` in its name. `mise run api` lists everything" } }
+}
+priv fn last_part(name: str) -> str { let parts = name.split("."); parts[parts.len() - 1].clone() }

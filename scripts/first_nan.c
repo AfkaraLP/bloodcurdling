@@ -1,6 +1,6 @@
 /* Loaded into a tool by `mise run why` when a sound isn't a number. The tool has the processor stop
    at the first division by zero and the like, and this says where that was, in the same words as a
-   trap's backtrace. scripts/dev.py turns the addresses into lines. On a Mac it also says how far the
+   trap's backtrace. tool/src/inside.blood turns the addresses into lines. On a Mac it also says how far the
    program is from where its file would have it, which goes for a trap's own backtrace too. */
 #define _XOPEN_SOURCE 700
 #define _DEFAULT_SOURCE

@@ -1,0 +1,7 @@
+/// What `mise run` runs: `tasks.toml` compiles this into `.cache/bin/dev` whenever it has changed. It isn't in
+/// the workspace, as no plugin needs it.
+Package {
+    name: "tool"
+    entry: "tool.main"
+    deps: [Dep { name: "regex", source: .Blood, caps: [] }]
+}

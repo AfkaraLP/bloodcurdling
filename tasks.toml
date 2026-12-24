@@ -1,65 +1,77 @@
 # The commands, for this repository and for yours. `mise tasks` lists them.
 
+# What all of them run. Compiled when it has changed, which takes some ten seconds the first time.
+[tool]
+hide = true
+quiet = true
+silent = "stdout"
+dir = "{{vars.framework}}/tool"
+sources = ["package.blood", "package.lock", "src/*.blood"]
+outputs = ["../.cache/bin/bloodcurdling{% if os() == 'windows' %}.exe{% endif %}"]
+run = "echo Compiling the tool behind these commands... >&2 && blood pkg fetch && blood build tool.main --dev -o ../.cache/bin/bloodcurdling{% if os() == 'windows' %}.exe{% endif %}"
+
 [new]
 description = "Start a plugin: mise run new tape_echo [effect|instrument]"
-run = "python {{vars.framework}}/scripts/dev.py new"
+run = [{ task = "tool" }, "bloodcurdling new"]
 
 [api]
 description = "List what the framework has, or show one part of it: mise run api Note"
-run = "python {{vars.framework}}/scripts/dev.py api"
+run = [{ task = "tool" }, "bloodcurdling api"]
 
 [check]
 description = "Typecheck and prove everything, or the plugins you name"
-run = "python {{vars.framework}}/scripts/dev.py check"
+run = [{ task = "tool" }, "bloodcurdling check"]
 
 [test]
 description = "Run a plugin's own `test` blocks, the framework's with `framework`, or everything"
-run = "python {{vars.framework}}/scripts/dev.py test"
+run = [{ task = "tool" }, "bloodcurdling test"]
 
 [build]
 description = "Build every plugin into build/, or the ones you name"
-run = "python {{vars.framework}}/scripts/dev.py build"
+run = [{ task = "tool" }, "bloodcurdling build"]
 
 [validate]
 description = "Build, then run Steinberg's validator and open the editor off screen"
-run = "python {{vars.framework}}/scripts/dev.py validate"
+run = [{ task = "tool" }, "bloodcurdling validate"]
+tools = { python = "3.14.11" }  # scripts/host.py
+env = { PYTHONUTF8 = "1" }
 
 [install]
 description = "Build, then copy to where hosts look for plugins"
-run = "python {{vars.framework}}/scripts/dev.py install"
+run = [{ task = "tool" }, "bloodcurdling install"]
 
 [why]
 description = "Show where a proof fails, and with which settings"
-run = "python {{vars.framework}}/scripts/dev.py why"
+run = [{ task = "tool" }, "bloodcurdling why"]
 
 [params]
 description = "List a plugin's parameters"
-run = "python {{vars.framework}}/scripts/dev.py params"
+run = [{ task = "tool" }, "bloodcurdling params"]
 
 [speed]
 description = "Measure how much of a core a plugin takes: mise run speed echo"
-run = "python {{vars.framework}}/scripts/dev.py speed"
+run = [{ task = "tool" }, "bloodcurdling speed"]
 
 [profile]
 description = "Show which lines of a plugin take the time: mise run profile echo, or: mise run profile echo window"
-run = "python {{vars.framework}}/scripts/dev.py profile"
+run = [{ task = "tool" }, "bloodcurdling profile"]
 
 [render]
 description = "Run a sound file through a plugin: mise run render echo in.wav out.wav \"Feedback=80 %\""
-run = "python {{vars.framework}}/scripts/dev.py render"
+run = [{ task = "tool" }, "bloodcurdling render"]
 
 [listen]
 description = "The same, played right away. Instruments take notes=60,64,67"
-run = "python {{vars.framework}}/scripts/dev.py listen"
+run = [{ task = "tool" }, "bloodcurdling listen"]
 
 [look]
 description = "Draw a plugin's window to a picture: mise run look echo out.png"
-run = "python {{vars.framework}}/scripts/dev.py look"
+run = [{ task = "tool" }, "bloodcurdling look"]
 
 [validator]
 description = "Fetch the VST3 SDK and build Steinberg's own plugin validator (once)"
-run = "python {{vars.framework}}/scripts/dev.py validator"
+run = [{ task = "tool" }, "bloodcurdling validator"]
 
 [start]
 description = "Set up a repository of your own that has this one as a submodule"
-run = "python {{vars.framework}}/scripts/dev.py start"
+run = [{ task = "tool" }, "bloodcurdling start"]

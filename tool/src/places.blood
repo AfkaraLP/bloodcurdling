@@ -1,0 +1,132 @@
+/// Where everything is: the framework, the plugins, and what they are built into.
+namespace tool
+
+/// Ends the command, with something for whoever typed it.
+pub struct Stop { pub text: str, pub code: u8 = 1 }
+
+/// What every command needs to know. Paths have `/` on every system.
+pub struct Desk {
+    /// The framework.
+    pub root: str
+    /// The plugins: the same, or a repository that has the framework as a submodule.
+    pub work: str
+    /// Where the command was typed.
+    pub here: str
+    /// The environment, which parallel jobs can't read for themselves.
+    pub vars: Vec<(str, str)>
+    /// The compiler takes over a gigabyte for a large plugin, so only two of them run at a time.
+    pub compilers: std.sync.Semaphore
+}
+
+pub const HOMES: [str; 2] = ["plugins", "examples"]
+pub const PACKAGES: [str; 5] = ["vst", "surface", "panel", "dsp", "studio"]
+
+pub fn linux() -> bool { std.os.target() is .Linux }
+pub fn mac() -> bool { std.os.target() is .MacOs }
+pub fn windows() -> bool { std.os.target() is .Windows }
+pub fn exe() -> str { if windows() { ".exe" } else { "" } }
+
+pub fn slashes(path: str) -> str { if windows() { path.replace("\\", "/") } else { path.clone() } }
+pub fn is_whole(path: str) -> bool { path.starts_with("/") || (windows() && has(r"^[A-Za-z]:", path)) }
+/// `path` as typed in the folder `from`, whole.
+pub fn whole(from: str, path: str) -> str {
+    let p = slashes(path)
+    slashes(std.path.normalize(if is_whole(p) { p } else { "$from/$p" }))
+}
+pub fn leaf(path: str) -> str { let at = path.rfind("/") ?? return path.clone(); path[at + 1..].clone() }
+pub fn above(path: str) -> str { let at = path.rfind("/") ?? return "."; path[..at].clone() }
+
+pub fn Desk.open() -> Desk needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { Stop } {
+    // This program is `.cache/bin/dev` in the framework.
+    let me = slashes(try { std.sys.Fs.resolve(std.sys.Process.self_path()?)? } catch { e => fail Stop { text: "where is this program? $e" } })
+    let root = above(above(above(me)))
+    let here = slashes(std.sys.Env.var_non_empty("MISE_ORIGINAL_CWD") ?? std.sys.Env.var_non_empty("PWD") ?? root.clone())
+    let work = if std.sys.Env.var_non_empty("MISE_PROJECT_ROOT") is .Some(w) { resolved(w) } else { root.clone() }
+    let vars = [v.clone() for v in std.sys.Env.vars() if !v.0.is_empty() && !v.0.starts_with("=")]
+    Desk { root, work, here, vars, compilers: std.sync.Semaphore.new(2) }
+}
+/// A variable, or nothing. Windows doesn't mind how its name is spelled.
+pub fn Desk.var(d: Desk, name: str) -> str {
+    for (key, value) in d.vars { if key == name || (windows() && lower(key) == lower(name)) { return value.clone() } }
+    ""
+}
+pub fn resolved(path: str) -> str needs { std.sys.Fs } { slashes(std.sys.Fs.resolve(path) ?? path.clone()) }
+
+/// The names of the plugins there are.
+pub fn Desk.plugins(d: Desk) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for h in HOMES { for name in folders("${d.work}/$h") { if exists("${d.work}/$h/$name/package.blood") { out.push(name.clone()) } } }
+    out.sort()
+    out
+}
+/// Its folder, from where the plugins are.
+pub fn Desk.home(d: Desk, name: str) -> str needs { std.sys.Fs } {
+    for h in HOMES { if is_folder("${d.work}/$h/$name") { return "$h/$name" } }
+    "plugins/$name"
+}
+/// `names`, if there are such plugins, or else every one.
+pub fn Desk.known(d: Desk, names: [str]) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
+    let all = d.plugins()
+    for n in names { if !all.contains(n) { fail Stop { text: "there is no plugin called $n. There are: ${std.text.join(all, ", ")}. `mise run new $n` makes one" } } }
+    if names.len() == 0 { all } else { [n.clone() for n in names] }
+}
+
+/// `tape_echo` is `TapeEcho`.
+pub fn title(name: str) -> str {
+    let out = ""
+    for w in cut("[_-]", name) { out.push(capital(w)) }
+    out
+}
+pub fn Desk.bundle(d: Desk, name: str) -> str { "${d.work}/build/${title(name)}.vst3" }
+/// Where the program is in a bundle.
+pub fn inside(name: str) -> str {
+    let t = title(name)
+    if mac() { "Contents/MacOS/$t" } else if windows() { "Contents/x86_64-win/$t.vst3" } else { "Contents/x86_64-linux/$t.so" }
+}
+/// Where hosts look for the bundles of one user.
+pub fn Desk.vst_folder(d: Desk) -> str {
+    let home = d.var("HOME")
+    if mac() { "$home/Library/Audio/Plug-Ins/VST3" }
+    else if windows() { "${slashes(d.var("LOCALAPPDATA"))}/Programs/Common/VST3" }
+    else { "$home/.vst3" }
+}
+
+/// Moves a new file into place. A host may have the old one open, and keeps it.
+pub fn put(fresh: str, to: str) needs { std.sys.Fs, std.sys.Clock } fails { Stop } {
+    if windows() && exists(to) {
+        // There an open library can be renamed, but not replaced.
+        for f in files(above(to)) { if f.contains(".old") { let _ = try std.sys.Fs.remove("${above(to)}/$f") } }
+        rename(to, "$to.old${std.sys.Clock.wall().ns}")?
+    }
+    rename(fresh, to)?
+}
+priv fn rename(from: str, to: str) needs { std.sys.Fs } fails { Stop } {
+    try { std.sys.Fs.rename(from, to)? } catch { e => fail Stop { text: "can't put $to into place: $e" } }
+}
+/// What a bundle on macOS has besides its program.
+pub fn Desk.finish(d: Desk, at: str) needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    if !mac() { return }
+    let name = std.text.strip_suffix(leaf(at), ".vst3") ?? leaf(at)
+    let keys = ""
+    for (key, value) in [("CFBundleName", name.clone()), ("CFBundleExecutable", name.clone()), ("CFBundleIdentifier", "blood.vst.${lower(name)}"), ("CFBundlePackageType", "BNDL"),
+                         ("CFBundleInfoDictionaryVersion", "6.0"), ("CFBundleVersion", "1.0.0"), ("CFBundleShortVersionString", "1.0.0"), ("CFBundleSignature", "????")] {
+        keys.push("\t<key>$key</key>\n\t<string>$value</string>\n")
+    }
+    let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n"
+    write("$at/Contents/Info.plist", "$head$keys\t<key>CSResourcesFileMapped</key>\n\t<true/>\n</dict>\n</plist>\n")?
+    write("$at/Contents/PkgInfo", "BNDL????")?
+    // Signed by nobody in particular, which is enough on the Mac it was built on.
+    let r = d.quietly("codesign", ["--force", "--sign", "-", at.clone()], "")?
+    if !r.is_fine() { fail Stop { text: "codesign refused $at:\n${r.stderr}" } }
+}
+pub fn lower(text: str) -> str {
+    let out = ""
+    for c in text.chars() { out.push(std.text.from_scalar(if c >= 'A' && c <= 'Z' { c + 32 } else { c })) }
+    out
+}
+
+test "names and paths" {
+    assert title("tape_echo") == "TapeEcho" && title("x-y") == "XY"
+    assert leaf("a/b.c") == "b.c" && above("a/b/c") == "a/b" && lower("MyName") == "myname"
+    assert whole("/home/me", "in.wav") == "/home/me/in.wav" && whole("/home/me", "../x") == "/home/x" && whole("/home/me", "/tmp/a") == "/tmp/a"
+}

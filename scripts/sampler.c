@@ -1,5 +1,5 @@
 /* Loaded into a tool by `mise run profile`: notes the call chain 2000 times per second of
-   processor time, and writes the addresses to $SAMPLES. scripts/dev.py turns them into lines. */
+   processor time, and writes the addresses to $SAMPLES. tool/src/inside.blood turns them into lines. */
 #define _XOPEN_SOURCE 700
 #define _DEFAULT_SOURCE
 #define _DARWIN_C_SOURCE

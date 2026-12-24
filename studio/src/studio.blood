@@ -1,6 +1,6 @@
 /// Trying a plugin out without a host.
 ///
-/// Every plugin's `main` is one line, and `scripts/dev.py` runs it:
+/// Every plugin's `main` is one line, and `tool/` runs it:
 ///
 /// ```blood
 /// pub fn main() -> u8 { provide { vst.vst3.Floats } { provide { std.sys.Host } { studio.run<Drive, Params, Face>() } } }

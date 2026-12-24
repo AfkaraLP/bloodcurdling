@@ -1,0 +1,92 @@
+/// Looking for patterns in text.
+namespace tool
+
+/// Where a pattern matched, and what each of its groups caught. A group that took no part is empty.
+pub struct Found { pub start: u64, pub end: u64, pub groups: Vec<str> }
+
+/// Everything `pattern` matches, from left to right. Every pattern is one of ours, so one that isn't a
+/// pattern, or that takes forever, is a bug here.
+pub fn find_all(pattern: str, text: str) -> Vec<Found> { search(pattern, text, std.u64.MAX) }
+pub fn find(pattern: str, text: str) -> Option<Found> {
+    let found = search(pattern, text, 1)
+    (try found.pop()).ok()
+}
+pub fn has(pattern: str, text: str) -> bool { !search(pattern, text, 1).is_empty() }
+
+priv fn search(pattern: str, text: str, most: u64) -> Vec<Found> {
+    let out: Vec<Found> = []
+    try {
+        let m = regex.compile_pcre(pattern)?
+        let at: u64 = 0
+        while at <= text.len() && out.len() < most {
+            let .Some(spans) = m.try_captures_at(text, at)? else { break }
+            let .Some(.Some(whole)) = spans.get_cloned(0) else { break }
+            let groups: Vec<str> = []
+            for s in spans { groups.push(if s is .Some(s) { text[s.lo..s.hi].clone() } else { "" }) }
+            out.push(Found { start: whole.lo, end: whole.hi, groups })
+            // Past an empty match, or it would be found again forever.
+            at = if whole.hi > whole.lo { whole.hi } else { whole.hi + 1 }
+            while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+        }
+    } catch {
+        regex.Refused { .. } => { assert pattern == "a pattern" }
+        regex.MatchLimitExceeded { .. } => { assert pattern == "a quick pattern" }
+    }
+    out
+}
+
+/// `text` with `by` wherever `pattern` matches.
+pub fn swap(pattern: str, text: str, by: str) -> str {
+    let (out, at) = ("", 0u64)
+    for f in find_all(pattern, text) {
+        out.push(text[at..f.start])
+        out.push(by)
+        at = f.end
+    }
+    out.push(text[at..])
+    out
+}
+/// The pieces of `text` between the matches.
+pub fn cut(pattern: str, text: str) -> Vec<str> {
+    let (out, at): (Vec<str>, u64) = ([], 0)
+    for f in find_all(pattern, text) {
+        out.push(text[at..f.start].clone())
+        at = f.end
+    }
+    out.push(text[at..].clone())
+    out
+}
+/// `text` with `n` spaces or more behind it, as far as `width`.
+pub fn wide(text: str, width: u64) -> str {
+    let out = text.clone()
+    for _ in text.len()..width { out.push(" ") }
+    out
+}
+pub fn starting(text: str, chars: u64) -> str {
+    let n: u64 = 0
+    let out = ""
+    for c in text.chars() {
+        if n == chars { break }
+        out.push(std.text.from_scalar(c))
+        n += 1
+    }
+    out
+}
+pub fn one_of(words: [str], word: str) -> bool { words.any { w => w == word } }
+pub fn capital(word: str) -> str {
+    let out = ""
+    for c in word.chars() { out.push(std.text.from_scalar(if out.is_empty() && c >= 'a' && c <= 'z' { c - 32 } else { c })) }
+    out
+}
+pub fn hex(text: str) -> u64 { std.num.parse_u64_radix(std.text.strip_prefix(text, "0x") ?? text, 16) ?? 0 }
+pub fn number(text: str) -> u64 { std.num.parse_u64(text) ?? 0 }
+
+test "patterns find what Python's did" {
+    assert find_all(r"\d+", "a1 b22 c333").len() == 3
+    assert (find(r"(\w)=(\d)?", "x a= b=2") is .Some(f) && f.groups == ["a=", "a", ""])
+    assert cut(r"\n(?=\[|error:)", "one\n[two]\n three\nerror: four") == ["one", "[two]\n three", "error: four"]
+    assert swap(r"//[^\n]*", "a // b\nc", "") == "a \nc"
+    assert find_all(r"x*", "axb").len() == 4
+    assert has(r"(?m)^test ", "a\ntest b") && !has(r"^test ", "a\ntest b")
+    assert capital("tape") == "Tape" && capital("été") == "été" && capital("") == "" && wide("ab", 4) == "ab  " && hex("0x1f") == 31 && starting("Zoë!", 3) == "Zoë"
+}

@@ -1,4 +1,4 @@
-/// What was, or will be, done with this copy of the framework. `scripts/dev.py` compiles plugins in copies
+/// What was, or will be, done with this copy of the framework. `tool/` compiles plugins in copies
 /// of the workspace, and writes a version of this file into each. This one is for plain `blood build`.
 namespace vst
 

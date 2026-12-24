@@ -4,10 +4,9 @@ clang = { version = "23.1.7", os = ["linux", "windows"] }        # Blood links w
 "conda:lld" = { version = "23.1.7", os = ["linux", "windows"] }  # and with this. A Mac has its own
 cmake = "4.5.1"        # Steinberg's validator
 ninja = "1.13.2"       # Steinberg's validator
-python = "3.14.11"     # scripts/
 
 [env]
-PYTHONUTF8 = "1"
+_.path = ["{{config_root}}/.cache/bin"]
 
 [vars]
 framework = "."
