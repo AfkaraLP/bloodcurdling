@@ -1,0 +1,149 @@
+/// What stands between the host and every function that answers with "it worked" or "it didn't".
+///
+/// A trap makes the function that C called return 0, and in VST3 that means it worked: a session that was
+/// never written would look saved. So each function here is called through a second one. That one never
+/// returns 0 when it gets to its end, and the first then knows a trap when it sees one.
+///
+/// Functions that return a count or an address aren't here, as 0 is the right answer for those.
+namespace vst.vst3
+
+priv const DONE: i64 = 0x1_0000_0000
+priv fn done(answer: i32) -> i64 { DONE + answer.to_i64() }
+priv fn told(x: i64) -> i32 { if x == 0 { FAILED } else { (x - DONE).to_i32() } }
+
+test "a trap isn't an answer" {
+    assert told(0) == FAILED && FAILED != OK
+    for answer in [OK, FALSE, BAD_ARGUMENT, NOT_IMPLEMENTED, FAILED, NO_INTERFACE] { assert done(answer) != 0 && told(done(answer)) == answer }
+}
+
+extern service Safe {
+    fn c_query(f: Face, iid: u64, out: u64) -> i64 = "vst_safe_c_query"
+    fn c_terminate(f: Face) -> i64 = "vst_safe_c_terminate"
+    fn c_bus_info(f: Face, media: i32, dir: i32, index: i32, out: u64) -> i64 = "vst_safe_c_bus_info"
+    fn c_activate_bus(f: Face, media: i32, dir: i32, index: i32, on: u8) -> i64 = "vst_safe_c_activate_bus"
+    fn c_set_active(f: Face, on: u8) -> i64 = "vst_safe_c_set_active"
+    fn c_set_state(f: Face, stream: u64) -> i64 = "vst_safe_c_set_state"
+    fn c_get_state(f: Face, stream: u64) -> i64 = "vst_safe_c_get_state"
+    fn c_arrange(f: Face, ins: u64, num_ins: i32, outs: u64, num_outs: i32) -> i64 = "vst_safe_c_arrange"
+    fn c_arrangement(f: Face, dir: i32, index: i32, out: u64) -> i64 = "vst_safe_c_arrangement"
+    fn c_setup(f: Face, s: ProcessSetup) -> i64 = "vst_safe_c_setup"
+    fn c_param_info(f: Face, index: i32, out: u64) -> i64 = "vst_safe_c_param_info"
+    fn c_param_show(f: Face, id: u32, x: f64, out: u64) -> i64 = "vst_safe_c_param_show"
+    fn c_param_read(f: Face, id: u32, text: u64, out: u64) -> i64 = "vst_safe_c_param_read"
+    fn c_set_param(f: Face, id: u32, x: f64) -> i64 = "vst_safe_c_set_param"
+    fn c_set_handler(f: Face, handler: u64) -> i64 = "vst_safe_c_set_handler"
+    fn c_midi_map(f: Face, bus: i32, channel: i16, number: i16, out: u64) -> i64 = "vst_safe_c_midi_map"
+    fn c_bend_info(f: Face, bus: i32, channel: i16, index: i32, out: u64) -> i64 = "vst_safe_c_bend_info"
+    fn c_bend_show(f: Face, bus: i32, channel: i16, kind: u32, x: f64, out: u64) -> i64 = "vst_safe_c_bend_show"
+    fn c_bend_read(f: Face, bus: i32, channel: i16, kind: u32, text: u64, out: u64) -> i64 = "vst_safe_c_bend_read"
+    fn c_physical(f: Face, bus: i32, channel: i16, list: u64) -> i64 = "vst_safe_c_physical"
+    fn c_unit_info(f: Face, index: i32, out: u64) -> i64 = "vst_safe_c_unit_info"
+    fn c_list_info(f: Face, index: i32, out: u64) -> i64 = "vst_safe_c_list_info"
+    fn c_preset_name(f: Face, list: i32, index: i32, out: u64) -> i64 = "vst_safe_c_preset_name"
+    fn f_query(f: Face, iid: u64, out: u64) -> i64 = "vst_safe_f_query"
+    fn f_info(f: Face, out: u64) -> i64 = "vst_safe_f_info"
+    fn f_class(f: Face, index: i32, out: u64) -> i64 = "vst_safe_f_class"
+    fn f_class_2(f: Face, index: i32, out: u64) -> i64 = "vst_safe_f_class_2"
+    fn f_class_w(f: Face, index: i32, out: u64) -> i64 = "vst_safe_f_class_w"
+    fn f_create(f: Face, cid: u64, iid: u64, out: u64) -> i64 = "vst_safe_f_create"
+    fn v_query(f: Face, iid: u64, out: u64) -> i64 = "vst_safe_v_query"
+    fn v_attached(f: Face, parent: u64, kind: u64) -> i64 = "vst_safe_v_attached"
+    fn v_get_size(f: Face, out: u64) -> i64 = "vst_safe_v_get_size"
+    fn v_on_size(f: Face, at: u64) -> i64 = "vst_safe_v_on_size"
+    fn v_frame(f: Face, frame: u64) -> i64 = "vst_safe_v_frame"
+    fn v_constrain(f: Face, at: u64) -> i64 = "vst_safe_v_constrain"
+    fn v_scale(f: Face, scale: f32) -> i64 = "vst_safe_v_scale"
+    /// 1 if it played.
+    fn play(cell: u64, d: ProcessData) -> u32 = "vst_safe_play"
+}
+
+@export("vst_safe_c_query") pub fn safe_c_query(f: Face, iid: u64, out: u64) -> i64 { provide { std.Unsafe } { done(c_query(f, iid, out)) } }
+@c_fn("vst_c_query") pub fn host_c_query(f: Face, iid: u64, out: u64) -> i32 { provide { Safe } { told(Safe.c_query(f, iid, out)) } }
+@export("vst_safe_c_terminate") pub fn safe_c_terminate(f: Face) -> i64 { provide { std.Unsafe } { provide { Host } { done(c_terminate(f)) } } }
+@c_fn("vst_c_terminate") pub fn host_c_terminate(f: Face) -> i32 { provide { Safe } { told(Safe.c_terminate(f)) } }
+@export("vst_safe_c_bus_info") pub fn safe_c_bus_info(f: Face, media: i32, dir: i32, index: i32, out: u64) -> i64 { provide { std.Unsafe } { done(c_bus_info(f, media, dir, index, out)) } }
+@c_fn("vst_c_bus_info") pub fn host_c_bus_info(f: Face, media: i32, dir: i32, index: i32, out: u64) -> i32 { provide { Safe } { told(Safe.c_bus_info(f, media, dir, index, out)) } }
+@export("vst_safe_c_activate_bus") pub fn safe_c_activate_bus(f: Face, media: i32, dir: i32, index: i32, on: u8) -> i64 { provide { std.Unsafe } { done(c_activate_bus(f, media, dir, index, on)) } }
+@c_fn("vst_c_activate_bus") pub fn host_c_activate_bus(f: Face, media: i32, dir: i32, index: i32, on: u8) -> i32 { provide { Safe } { told(Safe.c_activate_bus(f, media, dir, index, on)) } }
+@export("vst_safe_c_set_active") pub fn safe_c_set_active(f: Face, on: u8) -> i64 { provide { std.Unsafe } { provide { Code, Threads } { done(c_set_active(f, on)) } } }
+@c_fn("vst_c_set_active") pub fn host_c_set_active(f: Face, on: u8) -> i32 { provide { Safe } { told(Safe.c_set_active(f, on)) } }
+@export("vst_safe_c_set_state") pub fn safe_c_set_state(f: Face, stream: u64) -> i64 { provide { std.Unsafe } { provide { Mem, Host } { done(c_set_state(f, stream)) } } }
+@c_fn("vst_c_set_state") pub fn host_c_set_state(f: Face, stream: u64) -> i32 { provide { Safe } { told(Safe.c_set_state(f, stream)) } }
+@export("vst_safe_c_get_state") pub fn safe_c_get_state(f: Face, stream: u64) -> i64 { provide { std.Unsafe } { provide { Mem, Host } { done(c_get_state(f, stream)) } } }
+@c_fn("vst_c_get_state") pub fn host_c_get_state(f: Face, stream: u64) -> i32 { provide { Safe } { told(Safe.c_get_state(f, stream)) } }
+@export("vst_safe_c_arrange") pub fn safe_c_arrange(f: Face, ins: u64, num_ins: i32, outs: u64, num_outs: i32) -> i64 { provide { std.Unsafe } { done(c_arrange(f, ins, num_ins, outs, num_outs)) } }
+@c_fn("vst_c_arrange") pub fn host_c_arrange(f: Face, ins: u64, num_ins: i32, outs: u64, num_outs: i32) -> i32 { provide { Safe } { told(Safe.c_arrange(f, ins, num_ins, outs, num_outs)) } }
+@export("vst_safe_c_arrangement") pub fn safe_c_arrangement(f: Face, dir: i32, index: i32, out: u64) -> i64 { provide { std.Unsafe } { done(c_arrangement(f, dir, index, out)) } }
+@c_fn("vst_c_arrangement") pub fn host_c_arrangement(f: Face, dir: i32, index: i32, out: u64) -> i32 { provide { Safe } { told(Safe.c_arrangement(f, dir, index, out)) } }
+@export("vst_safe_c_setup") pub fn safe_c_setup(f: Face, s: ProcessSetup) -> i64 { provide { std.Unsafe } { provide { Code, Threads } { done(c_setup(f, s)) } } }
+@c_fn("vst_c_setup") pub fn host_c_setup(f: Face, s: ProcessSetup) -> i32 { provide { Safe } { told(Safe.c_setup(f, s)) } }
+@export("vst_safe_c_param_info") pub fn safe_c_param_info(f: Face, index: i32, out: u64) -> i64 { provide { std.Unsafe } { done(c_param_info(f, index, out)) } }
+@c_fn("vst_c_param_info") pub fn host_c_param_info(f: Face, index: i32, out: u64) -> i32 { provide { Safe } { told(Safe.c_param_info(f, index, out)) } }
+@export("vst_safe_c_param_show") pub fn safe_c_param_show(f: Face, id: u32, x: f64, out: u64) -> i64 { provide { std.Unsafe } { done(c_param_show(f, id, x, out)) } }
+@c_fn("vst_c_param_show") pub fn host_c_param_show(f: Face, id: u32, x: f64, out: u64) -> i32 { provide { Safe } { told(Safe.c_param_show(f, id, x, out)) } }
+@export("vst_safe_c_param_read") pub fn safe_c_param_read(f: Face, id: u32, text: u64, out: u64) -> i64 { provide { std.Unsafe } { done(c_param_read(f, id, text, out)) } }
+@c_fn("vst_c_param_read") pub fn host_c_param_read(f: Face, id: u32, text: u64, out: u64) -> i32 { provide { Safe } { told(Safe.c_param_read(f, id, text, out)) } }
+@export("vst_safe_c_set_param") pub fn safe_c_set_param(f: Face, id: u32, x: f64) -> i64 { provide { std.Unsafe } { provide { Host } { done(c_set_param(f, id, x)) } } }
+@c_fn("vst_c_set_param") pub fn host_c_set_param(f: Face, id: u32, x: f64) -> i32 { provide { Safe } { told(Safe.c_set_param(f, id, x)) } }
+@export("vst_safe_c_set_handler") pub fn safe_c_set_handler(f: Face, handler: u64) -> i64 { provide { std.Unsafe } { provide { Host } { done(c_set_handler(f, handler)) } } }
+@c_fn("vst_c_set_handler") pub fn host_c_set_handler(f: Face, handler: u64) -> i32 { provide { Safe } { told(Safe.c_set_handler(f, handler)) } }
+@export("vst_safe_c_midi_map") pub fn safe_c_midi_map(f: Face, bus: i32, channel: i16, number: i16, out: u64) -> i64 { provide { std.Unsafe } { done(c_midi_map(f, bus, channel, number, out)) } }
+@c_fn("vst_c_midi_map") pub fn host_c_midi_map(f: Face, bus: i32, channel: i16, number: i16, out: u64) -> i32 { provide { Safe } { told(Safe.c_midi_map(f, bus, channel, number, out)) } }
+@export("vst_safe_c_bend_info") pub fn safe_c_bend_info(f: Face, bus: i32, channel: i16, index: i32, out: u64) -> i64 { provide { std.Unsafe } { done(c_bend_info(f, bus, channel, index, out)) } }
+@c_fn("vst_c_bend_info") pub fn host_c_bend_info(f: Face, bus: i32, channel: i16, index: i32, out: u64) -> i32 { provide { Safe } { told(Safe.c_bend_info(f, bus, channel, index, out)) } }
+@export("vst_safe_c_bend_show") pub fn safe_c_bend_show(f: Face, bus: i32, channel: i16, kind: u32, x: f64, out: u64) -> i64 { provide { std.Unsafe } { done(c_bend_show(f, bus, channel, kind, x, out)) } }
+@c_fn("vst_c_bend_show") pub fn host_c_bend_show(f: Face, bus: i32, channel: i16, kind: u32, x: f64, out: u64) -> i32 { provide { Safe } { told(Safe.c_bend_show(f, bus, channel, kind, x, out)) } }
+@export("vst_safe_c_bend_read") pub fn safe_c_bend_read(f: Face, bus: i32, channel: i16, kind: u32, text: u64, out: u64) -> i64 { provide { std.Unsafe } { done(c_bend_read(f, bus, channel, kind, text, out)) } }
+@c_fn("vst_c_bend_read") pub fn host_c_bend_read(f: Face, bus: i32, channel: i16, kind: u32, text: u64, out: u64) -> i32 { provide { Safe } { told(Safe.c_bend_read(f, bus, channel, kind, text, out)) } }
+@export("vst_safe_c_physical") pub fn safe_c_physical(f: Face, bus: i32, channel: i16, list: u64) -> i64 { provide { std.Unsafe } { done(c_physical(f, bus, channel, list)) } }
+@c_fn("vst_c_physical") pub fn host_c_physical(f: Face, bus: i32, channel: i16, list: u64) -> i32 { provide { Safe } { told(Safe.c_physical(f, bus, channel, list)) } }
+@export("vst_safe_c_unit_info") pub fn safe_c_unit_info(f: Face, index: i32, out: u64) -> i64 { provide { std.Unsafe } { done(c_unit_info(f, index, out)) } }
+@c_fn("vst_c_unit_info") pub fn host_c_unit_info(f: Face, index: i32, out: u64) -> i32 { provide { Safe } { told(Safe.c_unit_info(f, index, out)) } }
+@export("vst_safe_c_list_info") pub fn safe_c_list_info(f: Face, index: i32, out: u64) -> i64 { provide { std.Unsafe } { done(c_list_info(f, index, out)) } }
+@c_fn("vst_c_list_info") pub fn host_c_list_info(f: Face, index: i32, out: u64) -> i32 { provide { Safe } { told(Safe.c_list_info(f, index, out)) } }
+@export("vst_safe_c_preset_name") pub fn safe_c_preset_name(f: Face, list: i32, index: i32, out: u64) -> i64 { provide { std.Unsafe } { done(c_preset_name(f, list, index, out)) } }
+@c_fn("vst_c_preset_name") pub fn host_c_preset_name(f: Face, list: i32, index: i32, out: u64) -> i32 { provide { Safe } { told(Safe.c_preset_name(f, list, index, out)) } }
+@export("vst_safe_f_query") pub fn safe_f_query(f: Face, iid: u64, out: u64) -> i64 { provide { std.Unsafe } { done(f_query(f, iid, out)) } }
+@c_fn("vst_f_query") pub fn host_f_query(f: Face, iid: u64, out: u64) -> i32 { provide { Safe } { told(Safe.f_query(f, iid, out)) } }
+@export("vst_safe_f_info") pub fn safe_f_info(f: Face, out: u64) -> i64 { provide { std.Unsafe } { done(f_info(f, out)) } }
+@c_fn("vst_f_info") pub fn host_f_info(f: Face, out: u64) -> i32 { provide { Safe } { told(Safe.f_info(f, out)) } }
+@export("vst_safe_f_class") pub fn safe_f_class(f: Face, index: i32, out: u64) -> i64 { provide { std.Unsafe } { done(f_class(f, index, out)) } }
+@c_fn("vst_f_class") pub fn host_f_class(f: Face, index: i32, out: u64) -> i32 { provide { Safe } { told(Safe.f_class(f, index, out)) } }
+@export("vst_safe_f_class_2") pub fn safe_f_class_2(f: Face, index: i32, out: u64) -> i64 { provide { std.Unsafe } { done(f_class_2(f, index, out)) } }
+@c_fn("vst_f_class_2") pub fn host_f_class_2(f: Face, index: i32, out: u64) -> i32 { provide { Safe } { told(Safe.f_class_2(f, index, out)) } }
+@export("vst_safe_f_class_w") pub fn safe_f_class_w(f: Face, index: i32, out: u64) -> i64 { provide { std.Unsafe } { done(f_class_w(f, index, out)) } }
+@c_fn("vst_f_class_w") pub fn host_f_class_w(f: Face, index: i32, out: u64) -> i32 { provide { Safe } { told(Safe.f_class_w(f, index, out)) } }
+@export("vst_safe_f_create") pub fn safe_f_create(f: Face, cid: u64, iid: u64, out: u64) -> i64 { provide { std.Unsafe } { provide { Mem, Host, Code, Slots, Threads } { done(f_create(f, cid, iid, out)) } } }
+@c_fn("vst_f_create") pub fn host_f_create(f: Face, cid: u64, iid: u64, out: u64) -> i32 { provide { Safe } { told(Safe.f_create(f, cid, iid, out)) } }
+@export("vst_safe_v_query") pub fn safe_v_query(f: Face, iid: u64, out: u64) -> i64 { provide { std.Unsafe } { done(v_query(f, iid, out)) } }
+@c_fn("vst_v_query") pub fn host_v_query(f: Face, iid: u64, out: u64) -> i32 { provide { Safe } { told(Safe.v_query(f, iid, out)) } }
+@export("vst_safe_v_attached") pub fn safe_v_attached(f: Face, parent: u64, kind: u64) -> i64 { provide { std.Unsafe } { provide { Mem, Host, Code, Clock } { done(v_attached(f, parent, kind)) } } }
+@c_fn("vst_v_attached") pub fn host_v_attached(f: Face, parent: u64, kind: u64) -> i32 { provide { Safe } { told(Safe.v_attached(f, parent, kind)) } }
+@export("vst_safe_v_get_size") pub fn safe_v_get_size(f: Face, out: u64) -> i64 { provide { std.Unsafe } { done(v_get_size(f, out)) } }
+@c_fn("vst_v_get_size") pub fn host_v_get_size(f: Face, out: u64) -> i32 { provide { Safe } { told(Safe.v_get_size(f, out)) } }
+@export("vst_safe_v_on_size") pub fn safe_v_on_size(f: Face, at: u64) -> i64 { provide { std.Unsafe } { provide { Host, Code } { done(v_on_size(f, at)) } } }
+@c_fn("vst_v_on_size") pub fn host_v_on_size(f: Face, at: u64) -> i32 { provide { Safe } { told(Safe.v_on_size(f, at)) } }
+@export("vst_safe_v_frame") pub fn safe_v_frame(f: Face, frame: u64) -> i64 { provide { std.Unsafe } { done(v_frame(f, frame)) } }
+@c_fn("vst_v_frame") pub fn host_v_frame(f: Face, frame: u64) -> i32 { provide { Safe } { told(Safe.v_frame(f, frame)) } }
+@export("vst_safe_v_constrain") pub fn safe_v_constrain(f: Face, at: u64) -> i64 { provide { std.Unsafe } { done(v_constrain(f, at)) } }
+@c_fn("vst_v_constrain") pub fn host_v_constrain(f: Face, at: u64) -> i32 { provide { Safe } { told(Safe.v_constrain(f, at)) } }
+@export("vst_safe_v_scale") pub fn safe_v_scale(f: Face, scale: f32) -> i64 { provide { std.Unsafe } { provide { Host } { done(v_scale(f, scale)) } } }
+@c_fn("vst_v_scale") pub fn host_v_scale(f: Face, scale: f32) -> i32 { provide { Safe } { told(Safe.v_scale(f, scale)) } }
+
+@export("vst_safe_play") pub fn safe_play(cell: u64, d: ProcessData) -> u32 {
+    provide { std.Unsafe } { provide { Mem, Host, Code } {
+        let ok = std.hot.try_with_box_mut<Audio, bool>(peek<u64>(cell + AUDIO_AT)) { a => play(mut a, d, cell + SCRATCH_AT) }
+        if ok ?? false { 1 } else { 0 }
+    } }
+}
+/// Whatever happens, the host gets sound, and its thread's own settings back.
+@c_fn("vst_c_process") pub fn c_process(f: Face, d: ProcessData) -> i32 {
+    provide { std.Unsafe } { provide { Mem, Floats, Safe } {
+        if d.sample_size != 0 || d.frames < 0 { return BAD_ARGUMENT }
+        let floats = skip_tiny_numbers()
+        let ok = Safe.play(f.cell, d)
+        restore_floats(floats)
+        if ok == 0 { pass_through(f.cell, d) }
+        OK
+    } }
+}

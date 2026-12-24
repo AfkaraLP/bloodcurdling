@@ -8,6 +8,10 @@ pub struct Board {
     /// 1 for a meter somebody has looked at since the audio thread last asked.
     priv seen: Vec<std.sync.Atomic<u64>>
     priv tail: std.sync.Atomic<u64>
+    /// In frames, after the last block.
+    priv late: std.sync.Atomic<u64>
+    /// 1 once the meters say something.
+    priv metered: std.sync.Atomic<u64>
     /// The tempo, the beat, the bar, the meter and whether it's playing.
     priv song: Vec<std.sync.Atomic<u64>>
     /// What the plugin keeps, a bit for each 64 of them that the audio thread hasn't picked up, and
@@ -55,6 +59,8 @@ pub fn Board.keeping(specs: [ParamSpec], k: Kept, first: [f32], sounds: u64, mov
         meters: Vec.zeroed_atomic_u64(METERS)
         seen: Vec.zeroed_atomic_u64(METERS)
         tail: std.sync.Atomic.new(0)
+        late: std.sync.Atomic.new(0)
+        metered: std.sync.Atomic.new(0)
         song: Vec.zeroed_atomic_u64(5)
         limits: Kept { count, ..k }
         first: [x for x in first]
@@ -108,6 +114,11 @@ pub fn Board.take_seen(b: Board, index: u64) -> bool {
 /// In frames. See [[Tail.frames]].
 pub fn Board.tail(b: Board) -> u32 { b.tail.load(.Relaxed).to_u32() }
 pub fn Board.set_tail(b: Board, frames: u32) { b.tail.store(frames.to_u64(), .Relaxed) }
+/// How many frames late the sound is. See [[Plugin.latency]].
+pub fn Board.late(b: Board) -> u32 { b.late.load(.Relaxed).to_u32() }
+pub fn Board.set_late(b: Board, frames: u32) { b.late.store(frames.to_u64(), .Relaxed) }
+/// Notes that the meters have been set, and returns whether they had been before.
+pub fn Board.note_meters(b: Board) -> bool { b.metered.load(.Relaxed) == 1 || b.metered.swap(1, .Relaxed) == 1 }
 pub fn Board.set_meter(b: Board, index: u64, value: f32) {
     let cells = b.meters.view_of()
     cells[index].store(value.to_bits().to_u64(), .Relaxed)

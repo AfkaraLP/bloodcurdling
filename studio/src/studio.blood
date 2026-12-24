@@ -278,6 +278,7 @@ priv fn say_why(before: (Option<(vst.Event, u64)>, u64)) needs { std.sys.Stdio }
             .Bend { .. } => "the bend wheel moved"
             .Wheel { .. } => "the modulation wheel moved"
             .Pressure { .. } => "the pressure changed"
+            .Controller { number, .. } => "controller $number moved"
             .Sustain { down } => if down { "the pedal went down" } else { "the pedal came up" }
             _ => "something happened"
         }
@@ -465,7 +466,7 @@ priv fn render<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(args: Vec<str>) need
     let d = deck_in<T, P>(setup, asked.normal, asked.tempo, world_of<T, P>(asked)?)
     let rate = sound.rate.to_u64()
     let late = d.engine.latency().to_u64()
-    let score = if plays { score_of(asked, !instrument)? } else { [] }
+    let score = if plays { score_of<T, P>(asked, !instrument)? } else { [] }
     if plays && !instrument && !asked.quiet && asked.notes.len() == 0 && asked.midi.len() == 0 { say("It holds C2, C3, E3, G3 and C4, since it takes notes. `notes=C3,E3` holds others, and `notes=none` none") }
     let ends = if score.len() > 0 { score[score.len() - 1].at } else { 0.0 }
     let length = if asked.seconds > 0.0 { (asked.seconds * rate.to_f64()).to_u64() } else { std.num.max(std.num.max(sound.frames(), if instrument { side.frames() } else { 0 }), (ends * rate.to_f64()).to_u64() + (if plays { rate / 2 } else { 0 })) }
@@ -506,10 +507,10 @@ priv fn render<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(args: Vec<str>) need
 }
 /// What to play: a MIDI file, or a few notes one after the other and then all together. An effect on
 /// notes is easier to follow when they are `held` all the time.
-priv fn score_of(asked: Asked, held: bool) -> Vec<Moment> needs { std.sys.Fs } fails { Stop } {
+priv fn score_of<T: vst.Plugin<P>, P>(asked: Asked, held: bool) -> Vec<Moment> needs { std.sys.Fs } fails { Stop } {
     if asked.midi.len() > 0 {
         let bytes = try { std.sys.Fs.read(asked.midi)? } catch { std.sys.IoError { .. } => fail stop("can't read ${asked.midi}") }
-        return try { read_midi(bytes)? } catch { std.Malformed { .. } => fail stop("${asked.midi} isn't a MIDI file this can read") }
+        return try { read_midi(bytes, vst.Plugin.info<T>().controllers)? } catch { std.Malformed { .. } => fail stop("${asked.midi} isn't a MIDI file this can read") }
     }
     if asked.quiet { return [] }
     let notes: Vec<u8> = if asked.notes.len() > 0 { asked.notes.clone() } else { [48u8, 60, 64, 67, 72] }
@@ -618,7 +619,7 @@ priv fn look<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>(args: 
     if side.rate != sound.rate && !instrument { fail stop("the sidechain has another rate: ${side.rate} Hz, not ${sound.rate} Hz") }
     let world = world_of<T, P>(asked)?
     let d = deck_in<T, P>(vst.Setup { rate: (if instrument { side.rate } else { sound.rate }).to_f32(), max_frames: 512, channels: 2 }, asked.normal, asked.tempo, world.clone())
-    let score = if plays { score_of(asked, true)? } else { [] }
+    let score = if plays { score_of<T, P>(asked, true)? } else { [] }
     let next: u64 = 0
     let every = std.num.max((d.setup.rate / 512.0 / 50.0).round().to_u64(), 1)
     let names = [r.name.clone() for r in vst.ready_presets<T, P>()]

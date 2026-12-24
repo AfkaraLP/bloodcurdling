@@ -29,6 +29,9 @@ pub const TUNING: u32 = 2
 pub const MONO: u64 = 0x80000
 pub const STEREO: u64 = 3
 
+/// What a host is told to ask again: `kLatencyChanged`.
+pub const LATENCY_CHANGED: u32 = 8
+
 // Parameter flags.
 pub const AUTOMATABLE: i32 = 1
 pub const IS_LIST: i32 = 8
@@ -40,18 +43,42 @@ pub const IS_BYPASS: i32 = 65536
 pub const BYPASS_ID: u32 = 0x4000_0000
 /// MIDI controllers reach a VST3 plugin as hidden parameters: the controller's number is added to this.
 pub const CONTROLLER_ID: u32 = 0x4000_1000
-/// The controllers a plugin hears about: mod wheel, breath, expression, sustain, channel pressure, bend.
+/// The controllers every plugin that takes notes hears about: mod wheel, breath, expression, sustain, channel pressure, bend.
 pub const CONTROLLERS: [u32; 6] = [1, 2, 11, 64, 128, 129]
 
-/// The event a controller's move is, with `x` from 0 to 1.
-pub fn controller_event(number: u32, x: f64) -> vst.Event {
+/// All there are on a channel: MIDI's 128, pressure and the bend. See [[vst.Info.controllers]].
+pub const ALL_CONTROLLERS: u32 = 130
+
+/// The parameter that stands for a controller on a channel, from 0 to 15. On the first channel it's the
+/// same whether or not the plugin tells channels apart.
+pub fn controller_id(number: u32, channel: u32) -> u32 { CONTROLLER_ID + 256 * channel + number }
+/// Which controller a parameter stands for, and on which channel.
+pub fn controller_of(id: u32) -> Option<(u32, u8)> {
+    if id < CONTROLLER_ID || id >= CONTROLLER_ID + 256 * 16 { return .None }
+    let (number, channel) = ((id - CONTROLLER_ID) % 256, (id - CONTROLLER_ID) / 256)
+    if number < ALL_CONTROLLERS { .Some((number, channel.to_u8())) } else { .None }
+}
+
+/// The event of its own that a controller has, if it does, with `x` from 0 to 1.
+pub fn controller_event(number: u32, x: f64) -> Option<vst.Event> {
     let amount = x.to_f32().clamp(0.0, 1.0)
     match number {
-        1 => .Wheel { amount }
-        2 => .Breath { amount }
-        11 => .Expression { amount }
-        64 => .Sustain { down: x >= 0.5 }
-        128 => .Pressure { amount }
-        _ => .Bend { amount: ((x * 16383.0).round() / 8192.0 - 1.0).to_f32().clamp(-1.0, 1.0) }
+        1 => .Some(.Wheel { amount })
+        2 => .Some(.Breath { amount })
+        11 => .Some(.Expression { amount })
+        64 => .Some(.Sustain { down: x >= 0.5 })
+        128 => .Some(.Pressure { amount })
+        129 => .Some(.Bend { amount: ((x * 16383.0).round() / 8192.0 - 1.0).to_f32().clamp(-1.0, 1.0) })
+        _ => .None
     }
+}
+
+test "every controller has a parameter of its own" {
+    let seen: Set<u32> = Set.new()
+    for channel in 0..16u32 { for number in 0..ALL_CONTROLLERS {
+        let id = controller_id(number, channel)
+        assert seen.insert(id) && controller_of(id) == .Some((number, channel.to_u8()))
+    } }
+    assert controller_of(CONTROLLER_ID + 130) is .None && controller_of(BYPASS_ID) is .None && controller_of(CONTROLLER_ID + 4096) is .None
+    assert controller_id(1, 0) == CONTROLLER_ID + 1
 }

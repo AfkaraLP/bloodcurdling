@@ -134,14 +134,17 @@ pub struct Params {
 }
 
 @derive(vst.Prove)   // 🧛 "I vant to play your plugin"
-pub struct Gain { params: Params }
+pub struct Gain { params: Params, gains: [dsp.Smooth; 2] }
 
 impl vst.Plugin<Params> for Gain {
     fn info() -> vst.Info { vst.Info { name: "Gain", vendor: "Examples" } }
-    fn new(setup: vst.Setup, params: Params) -> Self { Gain { params } }
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let gain = dsp.Smooth.new(setup.rate, 0.01, dsp.gain(params.level))
+        Gain { params, gains: [gain, gain] }
+    }
     fn process(mut plugin: Self, mut io: vst.Block) {
         let g = dsp.gain(plugin.params.level)
-        io.map { _, x => x * g }
+        io.map { channel, x => x * plugin.gains[channel].next(g) }   // glides, so no clicks
     }
 }
 
@@ -201,8 +204,8 @@ Even vampires have to be honest in a README:
 - 🍎 **Macs fear strangers.** A plugin somebody downloads needs Apple's blessing first: your own certificate, and notarization.
 - 🧪 **Not yet tried in a real DAW.** Be the first one into the haunted house, and please tell us what you find.
 - 🔍 **The playing is evidence, not a proof for every sound.** What the types and effects say (no I/O, no locks, no parameter out of range) holds for every input. A trap that needs a rare combination can still slip through.
-- 👂 **Nothing here knows what sounds good.** Clicks and wrong pitches pass every check, so listen.
-- 🚢 **Ship with `mise run build` or `mise run install`.** Plain `blood build` skips the long native run.
+- 👂 **Nothing here knows what sounds good.** Clicks (`dsp.Smooth` your knobs!) and wrong pitches pass every check, so listen.
+- 🚢 **Ship with `mise run build` or `mise run install`.** Plain `blood build` skips the long native run, and brands the plugin for it: hosts show "Gain (not fully checked)".
 - 🏚️ **Your plugins live in this workspace,** beside the others.
 - 📁 **WAV files only,** and a session remembers the path rather than the sound.
 

@@ -1,9 +1,11 @@
 /// Whole sounds: a sample, an impulse response, a set of wavetables. They come from a file or from
-/// the plugin's own [[Plugin.prepare]], which works in the background while the sound goes on.
+/// the plugin's own [[Plugin.prepare]], which works in the background once the plugin plays.
 namespace vst
 
 /// One channel after the other.
-pub struct Sound { pub rate: f32, pub channels: u64, pub samples: Vec<f32> }
+pub struct Sound { pub rate: f32, pub channels: u64, pub samples: Vec<f32>
+    /// For a format: what it was made from, as [[stamp]] says it. 0 if nobody noted that.
+    pub made: u64 = 0 }
 pub fn Sound.silent() -> Sound { Sound { rate: 48000.0, channels: 1, samples: [] } }
 /// One channel of anything: it doesn't have to be sound.
 pub fn Sound.of(rate: f32, samples: Vec<f32>) -> Sound { Sound { rate, channels: 1, samples: samples.clone() } }
@@ -62,6 +64,32 @@ pub fn prepared<T: Plugin<P> + Prove, P: Params>(setup: Setup, slot: u64, normal
 /// The same for every slot, with no files.
 pub fn first_sounds<T: Plugin<P> + Prove, P: Params>(setup: Setup, normal: [f64]) -> Vec<Sound> {
     [prepared<T, P>(setup, slot, normal, .None) for slot in 0..std.num.min(Plugin.info<T>().sounds, MOST_SOUNDS)]
+}
+
+/// For a format: a number for all that [[Plugin.prepare]] gets to see, so that a sound made from the same
+/// needn't be made again. A file counts by its path. Never 0.
+pub fn stamp(setup: Setup, slot: u64, normal: [f64], path: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for x in [setup.rate.to_bits().to_u64(), setup.max_frames, setup.channels, if setup.offline { 1 } else { 0 }, slot] { h = stir(h, x) }
+    for x in normal { h = stir(h, x.to_bits()) }
+    for i in 0..path.len() { h = stir(h, path.byte(i).to_u64()) }
+    std.num.max(h, 1)
+}
+@inline priv fn stir(h: u64, x: u64) -> u64 {
+    let y = (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    y ^ (y >> 32)
+}
+/// For a format: takes the sounds out of a stage that is done.
+pub fn Stage.take_sounds(mut s: Stage) -> Vec<Sound> { std.mem.replace(mut s.io.sounds, []) }
+
+test "a stamp tells apart whatever a sound is made from" {
+    let setup = Setup { rate: 48000.0, max_frames: 512, channels: 2 }
+    let first = stamp(setup, 0, [0.5, 0.25], "/a.wav")
+    assert first == stamp(setup, 0, [0.5, 0.25], "/a.wav") && first != 0
+    for other in [
+        stamp(Setup { rate: 44100.0, ..setup }, 0, [0.5, 0.25], "/a.wav"), stamp(Setup { offline: true, ..setup }, 0, [0.5, 0.25], "/a.wav")
+        stamp(setup, 1, [0.5, 0.25], "/a.wav"), stamp(setup, 0, [0.25, 0.5], "/a.wav"), stamp(setup, 0, [0.5, 0.25], "/b.wav"), stamp(setup, 0, [0.5, 0.25], "")
+    ] { assert other != first }
 }
 
 /// The slots the plugin asked for since the last time, a bit for each.

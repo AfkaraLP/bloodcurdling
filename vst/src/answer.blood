@@ -29,6 +29,7 @@ priv const OP_START: u32 = 2
 priv const OP_RUN: u32 = 3
 priv const OP_DROP: u32 = 4
 priv const OP_PREPARE: u32 = 5
+priv const OP_REST: u32 = 6
 
 /// A sound to be made: see [[Plugin.prepare]].
 pub struct Order { pub setup: Setup, pub slot: u64, pub normal: Vec<f64>, pub file: Option<Sound> }
@@ -36,15 +37,16 @@ pub struct Order { pub setup: Setup, pub slot: u64, pub normal: Vec<f64>, pub fi
 /// What came of it, and what the window sees of that: see [[Plugin.picture]].
 pub struct Made { pub sound: Sound, pub picture: Vec<f32> }
 
-/// Everything a format needs to know about a plugin that isn't running.
+/// Everything a format needs to know about a plugin that isn't running. Hosts ask for it while they look
+/// through a folder of plugins, so nothing here starts the plugin or prepares a sound.
 pub struct Described {
     pub info: Info
     pub specs: Vec<ParamSpec>
-    /// What each meter says in silence.
-    pub rest: Vec<f32>
     /// What it keeps at first.
     pub first: Vec<f32>
     pub presets: Vec<Ready>
+    /// See [[Proven.caveat]].
+    pub caveat: str
 }
 /// A plugin that is running: `engine` is a handle for the calls below.
 @derive(Copy)
@@ -63,6 +65,10 @@ pub fn Call.drop(plugin: u32, engine: u64) -> Call { Call { plugin, op: OP_DROP,
 /// `order` is a handle to an [[Order]], which the call takes. The answer is a handle to a [[Made]].
 pub fn Call.prepare(plugin: u32, order: u64) -> Call { Call { plugin, op: OP_PREPARE, a: order, b: 0, c: 0, rate: 0.0, flags: 0 } }
 
+/// What each meter says in silence, as a handle to a `Vec<f32>`. It starts the plugin and makes its sounds
+/// to find out, so it's only for a window that opens before anything has played.
+pub fn Call.rest(plugin: u32) -> Call { Call { plugin, op: OP_REST, a: 0, b: 0, c: 0, rate: 0.0, flags: 0 } }
+
 /// Answers any [[Call]] for the plugin that `proven` is about.
 ///
 /// Several plugins in one package:
@@ -76,7 +82,7 @@ pub fn Call.prepare(plugin: u32, order: u64) -> Call { Call { plugin, op: OP_PRE
 /// ```
 pub fn answer<T: Plugin<P> + Prove + std.Portable + std.Storable, P: Params + std.Portable + std.Storable>(proven: Proven<T, P>, call: Call) -> u64 {
     if call.op == OP_DESCRIBE {
-        return std.hot.box_new_shared<Described>(Described { info: Plugin.info<T>(), specs: Params.specs<P>(), rest: resting<T, P>(), first: first_kept<T, P>(), presets: ready_presets<T, P>() })
+        return std.hot.box_new_shared<Described>(Described { info: Plugin.info<T>(), specs: Params.specs<P>(), first: first_kept<T, P>(), presets: ready_presets<T, P>(), caveat: proven.caveat() })
     }
     if call.op == OP_START {
         let normal = std.hot.box_into_inner<Vec<f64>>(call.a)
@@ -93,6 +99,7 @@ pub fn answer<T: Plugin<P> + Prove + std.Portable + std.Storable, P: Params + st
         let picture = Plugin.picture<T>(slot, sound)
         return std.hot.box_new_shared<Made>(Made { sound: move sound, picture })
     }
+    if call.op == OP_REST { return std.hot.box_new_shared<Vec<f32>>(resting<T, P>()) }
     if call.op == OP_DROP { return if std.hot.try_box_drop<Box<Engine<T, P>>>(call.a) { 1 } else { 0 } }
     0
 }

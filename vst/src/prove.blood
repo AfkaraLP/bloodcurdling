@@ -21,13 +21,37 @@
 /// parameters at every extreme, each one alone at both of its ends, settings picked at random, blocks
 /// from 1 to 4096 frames, two dozen keys at once, changing tempos, a song that stops and jumps, long
 /// stretches of noise and then silence. See [[Trial]].
+///
+/// Each constant is a [[Known]], so none of them claims what nobody looked at. A plugin that was built
+/// without the long run says so in the name that hosts show: see [[Proven.caveat]].
 namespace vst
 
 pub type True = bool where self
 
-/// Evidence that every fact holds for `T`. Only `@derive(vst.Prove)` makes one, and a plugin can't
-/// be exported without it.
-pub struct Proven<T, P> { priv ok: True }
+/// What is known of a fact once a plugin compiles. One that fails is none of these: it doesn't compile.
+@derive(Copy, Eq)
+pub enum Known {
+    /// It held in everything the compiler played.
+    Holds
+    /// The compiler didn't look, because of `huge: true`. The native run has to.
+    NotPlayed
+    /// It needn't hold, as the plugin itself says: `block_size_matters: true`.
+    Waived
+}
+/// Refuses to compile what isn't so.
+priv fn held(so: bool) -> Known {
+    let _ = True(so)
+    .Holds
+}
+
+/// Evidence for `T`: its types and effects are proved, and this is what is [[Known]] of the rest. Only
+/// `@derive(vst.Prove)` makes one, and a plugin can't be exported without it.
+pub struct Proven<T, P> { priv sound: [Known; 3], priv knobs: Known, priv presets: Known }
+/// Whether the compiler played it.
+pub fn Proven.is_played<T, P>(p: Proven<T, P>) -> bool { p.sound[0] == .Holds }
+/// What hosts show behind the plugin's name, so that one nobody played for long can't pass for one that
+/// was. Empty for what `mise run build` and `install` make.
+pub fn Proven.caveat<T, P>(p: Proven<T, P>) -> str { if LONG_RUN { "" } else if p.is_played() { " (not fully checked)" } else { " (never played)" } }
 
 /// `@derive(vst.Prove)` on a plugin with a `params` field. It writes `Gain_PROVEN`, which
 /// [[export]] asks for, and the constants listed at the top of this file.
@@ -40,7 +64,7 @@ pub struct Proven<T, P> { priv ok: True }
     ]
     uses: [
         vst.Params,         vst.internal.play_stereo, vst.internal.play_mono, vst.internal.finite, vst.internal.sane, vst.internal.seamless
-        vst.internal.round_trip, vst.internal.presets_read, vst.Proven.from_facts, vst.True, vst.Played, vst.Proven
+        vst.internal.round_trip, vst.internal.presets_read, vst.Proven.from_facts, vst.Known, vst.Played, vst.Proven
     ]
 )
 pub trait Prove {
@@ -54,25 +78,26 @@ pub trait Prove {
     fn is_huge() -> bool
 }
 pub struct ProveAttrs {
-    /// `@vst.Prove(block_size_matters: true)` drops `BLOCK_SIZE_IS_INAUDIBLE`, for a plugin that
-    /// works in chunks of whatever length it's given.
+    /// `@vst.Prove(block_size_matters: true)` waives `BLOCK_SIZE_IS_INAUDIBLE`, for a plugin that
+    /// works in chunks of whatever length it's given. The constant is `.Waived` then.
     pub block_size_matters: bool = false
     /// `@vst.Prove(heavy: true)` has the compiler play only the starting values, for a plugin that
     /// does more per sample than it has the patience for. The native run still plays everything.
     pub heavy: bool = false
     /// `@vst.Prove(huge: true)` has the compiler not play it at all, for a plugin with buffers of
     /// many seconds or a lot to work out in `new`: a looper, a sampler, a long reverb. Its types and
-    /// effects are still proved. The rest is up to the native run, which `mise run check`, `build`
-    /// and `install` never skip, and `blood build` on its own does.
+    /// effects are still proved, and what the compiler would have played is `.NotPlayed`. That is up to
+    /// the native run, which `mise run check`, `build` and `install` never skip. `blood build` on its own
+    /// does, and hosts then show the plugin as "(never played)".
     pub huge: bool = false
     /// `@vst.Prove(loud: true)` moves the limit of `SOUND_STAYS_SANE` from +80 to +160 dB, for a
     /// plugin that can really be turned up that far, such as an equalizer with many bands at once.
     pub loud: bool = false
 }
 
-/// How one run through the cases went.
+/// How one run through the cases went, if there was one.
 @derive(Copy)
-pub struct Played { pub finite: bool, pub sane: bool, pub seamless: bool }
+pub struct Played { pub played: bool, pub finite: bool, pub sane: bool, pub seamless: bool }
 
 
 /// Louder than this (+80 dB) from a full-scale input is a filter blowing up.
@@ -178,12 +203,14 @@ priv fn test_event(index: u64, part: u64) -> Option<Event> {
         16 => .Some(.Bend { amount: 1.0 })
         20 => .Some(.NoteBend { note, semitones: 7.0, channel: 0, id: -1 })
         24 => .Some(.Wheel { amount: 1.0 })
+        28 => .Some(.Controller { number: 74, amount: 1.0, channel: 1 })
         32 => .Some(.Sustain { down: true })
         40 => .Some(.NoteOff { note, velocity: 0.5, channel: 0, id: -1 })
         48 => .Some(.NoteOn { note, velocity: 0.5, channel: 0, id: -1 })
         56 => .Some(.Pressure { amount: 1.0 })
         64 => .Some(.Sustain { down: false })
         72 => .Some(.Bend { amount: -1.0 })
+        76 => .Some(.Controller { number: 129, amount: 0.0, channel: 15 })
         80 => .Some(.Wheel { amount: 0.0 })
         88 => .Some(.NoteOff { note, velocity: 0.0, channel: 0, id: -1 })
         92 => .Some(.NoteOff { note: note + 7, velocity: 0.0, channel: 0, id: -1 })
@@ -457,16 +484,12 @@ pub fn Trial.step<T: Plugin<P> + Prove, P: Params>(mut t: Trial<T, P>, each: (He
     true
 }
 
-/// Off in the copy of this package that `scripts/dev.py` builds its tools from, so that they can
-/// run a plugin the compiler refuses. Nothing built there leaves `.cache`.
-priv const PLAY: bool = true
-
 priv const STEREO: Setup = Setup { rate: 48000.0, max_frames: 64, channels: 2 }
 priv const MONO: Setup = Setup { rate: 192000.0, max_frames: 64, channels: 1 }
 
 priv fn played<T: Plugin<P> + Prove, P: Params>(setup: Setup, mixes: u64) -> Played {
-    let out = Played { finite: true, sane: true, seamless: true }
-    if !PLAY || Prove.is_huge<T>() { return out }
+    if !PLAY || Prove.is_huge<T>() { return Played { played: false, finite: false, sane: false, seamless: false } }
+    let out = Played { played: true, finite: true, sane: true, seamless: true }
     let t = Trial.new<T, P>(quick(setup, mixes))
     while t.step({ h =>
         match h.judge() {
@@ -494,21 +517,21 @@ pub fn round_trips(spec: ParamSpec) -> bool {
 pub fn vst.internal.play_stereo<T: Plugin<P> + Prove, P: Params>(mixes: u64) -> Played { played<T, P>(STEREO, mixes) }
 @budget(max_steps: 500000000, max_heap_allocs: 1000000)
 pub fn vst.internal.play_mono<T: Plugin<P> + Prove, P: Params>(mixes: u64) -> Played { played<T, P>(MONO, mixes) }
-pub fn vst.internal.finite(a: Played, b: Played) -> True { True(a.finite && b.finite) }
-pub fn vst.internal.sane(a: Played, b: Played) -> True { True(a.sane && b.sane) }
-pub fn vst.internal.seamless(a: Played, b: Played) -> True { True(a.seamless && b.seamless) }
+pub fn vst.internal.finite(a: Played, b: Played) -> Known { if a.played && b.played { held(a.finite && b.finite) } else { .NotPlayed } }
+pub fn vst.internal.sane(a: Played, b: Played) -> Known { if a.played && b.played { held(a.sane && b.sane) } else { .NotPlayed } }
+pub fn vst.internal.seamless(a: Played, b: Played) -> Known { if a.played && b.played { held(a.seamless && b.seamless) } else { .NotPlayed } }
 @budget(max_steps: 50000000, max_heap_allocs: 100000)
-pub fn vst.internal.round_trip<P: Params>() -> True {
-    if !PLAY { return True(true) }
+pub fn vst.internal.round_trip<P: Params>() -> Known {
+    if !PLAY { return .NotPlayed }
     let ok = true
     for spec in Params.specs<P>() { if !round_trips(spec) { ok = false } }
-    True(ok)
+    held(ok)
 }
 @budget(max_steps: 50000000, max_heap_allocs: 1000000)
-pub fn vst.internal.presets_read<T: Plugin<P> + Prove, P: Params>() -> True { True(!PLAY || wrong_preset<T, P>() is .None) }
+pub fn vst.internal.presets_read<T: Plugin<P> + Prove, P: Params>() -> Known { if PLAY { held(wrong_preset<T, P>() is .None) } else { .NotPlayed } }
 /// For derived code.
-pub fn Proven.from_facts<T, P>(finite: True, sane: True, seamless: True, knobs: True, presets: True) -> Proven<T, P> {
-    Proven { ok: True(finite && sane && seamless && knobs && presets) }
+pub fn Proven.from_facts<T, P>(finite: Known, sane: Known, seamless: Known, knobs: Known, presets: Known) -> Proven<T, P> {
+    Proven { sound: [finite, sane, seamless], knobs, presets }
 }
 
 priv fn emitted(mut b: std.meta.Builder, item: u64) -> std.meta.Expr {
@@ -529,7 +552,9 @@ priv fn prove_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
 
     let b = std.meta.builder(s)
     let me = std.meta.named_ty(mut b, s.target)
-    let truth = std.meta.named_ty(mut b, std.meta.declared_use(s, "vst.True")?)
+    let known = std.meta.declared_use(s, "vst.Known")?
+    let truth = std.meta.named_ty(mut b, known)
+    let waived = std.meta.enum_unit(mut b, known, "Waived")
     let run = std.meta.named_ty(mut b, std.meta.declared_use(s, "vst.Played")?)
     let token = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "vst.Proven")?, args: [me, own] })
 
@@ -564,7 +589,7 @@ priv fn prove_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         .Const { name: "${name}_PLAYS_IN_MONO", ty: run, value: if heavy { quote { $mono::<$me, $own>(1) } } else { quote { $mono::<$me, $own>(3) } } },
         .Const { name: "${name}_SOUND_IS_FINITE", ty: truth, value: quote { $finite($a, $z) } },
         .Const { name: "${name}_SOUND_STAYS_SANE", ty: truth, value: quote { $sane($a, $z) } },
-        .Const { name: "${name}_BLOCK_SIZE_IS_INAUDIBLE", ty: truth, value: if free { quote { $sane($a, $z) } } else { quote { $seamless($a, $z) } } },
+        .Const { name: "${name}_BLOCK_SIZE_IS_INAUDIBLE", ty: truth, value: if free { waived } else { quote { $seamless($a, $z) } } },
         .Const { name: "${name}_KNOBS_ROUND_TRIP", ty: truth, value: quote { $round_trip::<$own>() } },
         .Const { name: "${name}_PRESETS_CAN_BE_READ", ty: truth, value: quote { $presets_read::<$me, $own>() } },
         .Const { name: "${name}_PROVEN", ty: token, value: quote { $proven::<$me, $own>($c, $d, $e, $k, $r) } },

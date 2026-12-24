@@ -2,6 +2,8 @@
 """A small VST3 host over ctypes, for the checks Steinberg's validator doesn't make.
 
     host.py build/Drive.vst3            describe it, play it, save and load it, time it
+    host.py build/Drive.vst3 --block-size-matters
+                                        don't expect the same sound in blocks of another size
     host.py build/Drive.vst3 --traps    also expect it to trap, and to be survived
     host.py build/Drive.vst3 --window shot.png
                                         open its editor off screen, drag the first knob, take a picture
@@ -119,6 +121,11 @@ class Plugin:
     def start(self, rate=48000.0, frames=512):
         s = Setup(0, 0, frames, rate); assert call(self.p, 7, I, (P, C.addressof(s))) == 0
         call(self.c, 11, I, (C.c_uint8, 1)); call(self.p, 8, I, (C.c_uint8, 1))
+    def arrange(self, ins):
+        """Asks for this many channels in each input, and for stereo out."""
+        a, b = (P * 2)(*[{1: 0x80000, 2: 3}[n] for n in ins]), (P * 1)(3)
+        return call(self.p, 3, I, (P, C.addressof(a)), (I, len(ins)), (P, C.addressof(b)), (I, 1)) == 0
+    def latency(self): return call(self.p, 6, U)
     def stop(self): call(self.p, 8, I, (C.c_uint8, 0)); call(self.c, 11, I, (C.c_uint8, 0))
     def run(self, xs, params=None, events=(), side=None):
         n = len(xs[0]); keep = []
@@ -365,6 +372,34 @@ def outlive(p):
     (_ctypes.FreeLibrary if os.name == "nt" else _ctypes.dlclose)(p.lib._handle)
     gone.set(); t.join(); print(": fine")
 
+def layouts(p, tone, ev):
+    """A mono track into a stereo effect sounds like a stereo track with the same on both sides."""
+    if p.instrument: return
+    def play(chs):
+        p.stop(); beside = [2] * (p.audio_in - 1)
+        assert p.arrange([chs] + beside), f"{chs} in and 2 out should be fine"
+        p.start(); return [p.run([tone] * chs, events=ev) for _ in range(8)]
+    mono, stereo = play(1), play(2)
+    assert mono == stereo, "mono in should sound like the same on both sides"
+    assert any(v for block in mono for v in block[1]) or not any(v for block in mono for v in block[0]), "both sides should sound"
+    print("  mono in, stereo out: the same as stereo")
+
+def long_blocks(p, tone, size_matters):
+    """Hosts promise how long a block can get. When one breaks its word, nothing in the block may get lost."""
+    ev = [note(True, 60, 0.8, 0), note(False, 60, 0.8, 400)] if p.takes_notes else []
+    knob = next((x for x in p.params if not x.flags & 0x10018 and x.steps == 0), None)
+    turns = {knob.id: [(300, 0.3)]} if knob else {}
+    def play(most):
+        p.stop(); p.start(frames=most)
+        out = [p.run([tone, tone], turns, ev)] + [p.run([tone, tone]) for _ in range(20)]
+        if knob: call(p.k, 15, I, (U, knob.id), (D, knob.start))
+        return [v for block in out for c in block for v in c]
+    # Parameters move on every 16th frame, so that is where to cut.
+    right, cut = play(512), play(256)
+    worst = max(abs(a - b) for a, b in zip(right, cut))
+    assert all(map(math.isfinite, cut)) and (size_matters or worst < 0.005), f"a block longer than promised should sound the same, and is off by {worst:.4f}"
+    p.stop(); p.start(); print(f"  a block longer than promised: off by {worst:.6f}")
+
 def main():
     p = Plugin(sys.argv[1])
     print(f"{p.name} ({p.category}), {p.count} plugin(s) in the file")
@@ -384,6 +419,7 @@ def main():
     if "--traps" in sys.argv:
         assert out == [list(map(lambda v: F(v).value, tone))] * 2, "the dry signal should come through"
         p.stop(); p.start(); print("  survived a trap, passed the input through, and started again")
+    layouts(p, tone, ev); long_blocks(p, tone, "--block-size-matters" in sys.argv)
     knob = p.params[0].id; call(p.k, 15, I, (U, knob), (D, 0.25)); data = p.save()
     call(p.k, 15, I, (U, knob), (D, 0.75)); assert p.load(data) == 0
     assert abs(call(p.k, 14, D, (U, knob)) - 0.25) < 1e-5 or p.params[0].steps, "the session should come back"

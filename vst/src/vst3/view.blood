@@ -62,6 +62,7 @@ priv fn new_view(owner: u64) -> u64 needs { std.Unsafe, Mem, Code, ViewSlots } {
     if width == 0 || height == 0 { return 0 }
     let cell = Mem.calloc(bytes_of(1), bytes_of(VIEW_SCRATCH + 32))
     if cell == 0 { return 0 }
+    rest_meters(owner, plugin)
     let desk = with_main(owner) { m =>
         let _ = m.board.with { b => b.retain() }
         vst.Link.of(vst.Desk.new(move m.board.share(), m.specs))
@@ -90,6 +91,16 @@ priv fn new_view(owner: u64) -> u64 needs { std.Unsafe, Mem, Code, ViewSlots } {
     poke<u64>(cell + TIMER_TABLE + 24, ViewSlots.timer().raw())
     poke<u64>(cell + SCALE_TABLE + 24, ViewSlots.scale().raw())
     cell + VIEW_FACE
+}
+
+/// Shows what the meters say in silence, in a window that opens before the host has played anything. One in
+/// decibels would look full at 0.
+priv fn rest_meters(owner: u64, plugin: u32) needs { std.Unsafe, Code } {
+    if (with_main(owner) { m => m.board.with { b => b.note_meters() } }) ?? true { return }
+    let h = Code.ask(vst.Call.rest(plugin))
+    if h == 0 { say_trap(); return }
+    let .Some(rest) = std.hot.try_box_into_inner<Vec<f32>>(h) else { return }
+    let _ = with_main(owner) { m => m.board.with { b => for i in 0..rest.len() { b.set_meter(i, rest[i]) } } }
 }
 
 priv fn get(cell: u64) -> View needs { std.Unsafe } { std.hot.with_box<View, View>(peek<u64>(cell)) { v => v } }
@@ -141,17 +152,15 @@ priv fn close(cell: u64) needs { std.Unsafe, Mem, Host, Code, Clock } {
     send_edits(v)
 }
 
-@c_fn("vst_v_query") pub fn v_query(f: Face, iid: u64, out: u64) -> i32 {
-    provide { std.Unsafe } {
-        if iid == 0 || out == 0 { return BAD_ARGUMENT }
-        let want = read_iid(iid)
-        let at = if want == VIEW || want == UNKNOWN { VIEW_FACE } else if want == TIMER { TIMER_FACE } else if want == CONTENT_SCALE { SCALE_FACE } else { 0 }
-        if at == 0 { poke<u64>(out, 0); return NO_INTERFACE }
-        let v = get(f.cell)
-        put(f.cell, View { refs: v.refs + 1, ..v })
-        poke<u64>(out, f.cell + at)
-        OK
-    }
+pub fn v_query(f: Face, iid: u64, out: u64) -> i32 needs { std.Unsafe } {
+    if iid == 0 || out == 0 { return BAD_ARGUMENT }
+    let want = read_iid(iid)
+    let at = if want == VIEW || want == UNKNOWN { VIEW_FACE } else if want == TIMER { TIMER_FACE } else if want == CONTENT_SCALE { SCALE_FACE } else { 0 }
+    if at == 0 { poke<u64>(out, 0); return NO_INTERFACE }
+    let v = get(f.cell)
+    put(f.cell, View { refs: v.refs + 1, ..v })
+    poke<u64>(out, f.cell + at)
+    OK
 }
 @c_fn("vst_v_retain") pub fn v_retain(f: Face) -> u32 {
     provide { std.Unsafe } {
@@ -175,25 +184,23 @@ priv fn close(cell: u64) needs { std.Unsafe, Mem, Host, Code, Clock } {
 @c_fn("vst_v_supports") pub fn v_supports(f: Face, kind: u64) -> i32 {
     provide { std.Unsafe } { if kind != 0 && peek_text(kind, 64) == PARENT_KIND { OK } else { FALSE } }
 }
-@c_fn("vst_v_attached") pub fn v_attached(f: Face, parent: u64, kind: u64) -> i32 {
-    provide { std.Unsafe } { provide { Mem, Host, Code, Clock } {
-        if parent == 0 || kind == 0 || peek_text(kind, 64) != PARENT_KIND { return BAD_ARGUMENT }
-        close(f.cell)
-        let v = get(f.cell)
-        let open = Code.ask(vst.Call.edit(v.plugin, .Open { parent: vst.Parent.of(parent), link: v.link, width: v.width, height: v.height }))
-        if open == 0 { return FAILED }
-        let run_loop: u64 = 0
-        if v.frame != 0 && std.os.target() is .Linux {
-            let scratch = f.cell + VIEW_SCRATCH
-            write_iid(scratch, RUN_LOOP)
-            poke<u64>(scratch + 16, 0)
-            if Host.query(method(v.frame, 0), v.frame, scratch, scratch + 16) == OK { run_loop = peek<u64>(scratch + 16) }
-        }
-        put(f.cell, View { open, run_loop, parent, clock: start_clock(f.cell, parent), ..v })
-        let _ = with_main(v.owner) { m => m.board.with { b => b.open_window() } }
-        if run_loop != 0 { let _ = Host.timer(method(run_loop, 5), run_loop, f.cell + TIMER_FACE, 16) }
-        OK
-    } }
+pub fn v_attached(f: Face, parent: u64, kind: u64) -> i32 needs { std.Unsafe, Mem, Host, Code, Clock } {
+    if parent == 0 || kind == 0 || peek_text(kind, 64) != PARENT_KIND { return BAD_ARGUMENT }
+    close(f.cell)
+    let v = get(f.cell)
+    let open = Code.ask(vst.Call.edit(v.plugin, .Open { parent: vst.Parent.of(parent), link: v.link, width: v.width, height: v.height }))
+    if open == 0 { return FAILED }
+    let run_loop: u64 = 0
+    if v.frame != 0 && std.os.target() is .Linux {
+        let scratch = f.cell + VIEW_SCRATCH
+        write_iid(scratch, RUN_LOOP)
+        poke<u64>(scratch + 16, 0)
+        if Host.query(method(v.frame, 0), v.frame, scratch, scratch + 16) == OK { run_loop = peek<u64>(scratch + 16) }
+    }
+    put(f.cell, View { open, run_loop, parent, clock: start_clock(f.cell, parent), ..v })
+    let _ = with_main(v.owner) { m => m.board.with { b => b.open_window() } }
+    if run_loop != 0 { let _ = Host.timer(method(run_loop, 5), run_loop, f.cell + TIMER_FACE, 16) }
+    OK
 }
 @c_fn("vst_v_removed") pub fn v_removed(f: Face) -> i32 {
     provide { std.Unsafe } { provide { Mem, Host, Code, Clock } { close(f.cell) } }
@@ -208,67 +215,60 @@ priv fn beat(cell: u64) needs { std.Unsafe, Mem, Host, Code } {
     if v.open == 0 { return }
     let _ = Code.ask(vst.Call.edit(v.plugin, .Tick { view: v.open }))
     send_edits(v)
+    tell_latency(v.owner)
 }
 /// On a screen with small pixels everything needs more of them. A Mac's hosts count in points, and
 /// don't ask. A window that keeps its size can't follow, and the host is told.
-@c_fn("vst_v_scale") pub fn v_scale(f: Face, scale: f32) -> i32 {
-    provide { std.Unsafe } { provide { Host } {
-        let v = get(f.cell)
-        if !(scale >= 0.25 && scale <= 8.0) { return BAD_ARGUMENT }
-        if !v.stretches || std.os.target() is .MacOs { return FALSE }
-        if scale == v.scale { return OK }
-        let width = std.num.max((v.width.to_f32() * scale / v.scale).round().to_u32(), 1)
-        let height = std.num.max((v.height.to_f32() * scale / v.scale).round().to_u32(), 1)
-        if v.open == 0 || v.frame == 0 { put(f.cell, View { scale, width, height, ..v }); return OK }
-        put(f.cell, View { scale, ..v })
-        // The host makes room, and says so with `onSize`, which is what resizes ours.
-        let room = f.cell + VIEW_SCRATCH
-        poke<ViewRect>(room, ViewRect { left: 0, top: 0, right: width.to_i32(), bottom: height.to_i32() })
-        Host.resize(method(v.frame, 3), v.frame, f.cell + VIEW_FACE, room)
-    } }
+pub fn v_scale(f: Face, scale: f32) -> i32 needs { std.Unsafe, Host } {
+    let v = get(f.cell)
+    if !(scale >= 0.25 && scale <= 8.0) { return BAD_ARGUMENT }
+    if !v.stretches || std.os.target() is .MacOs { return FALSE }
+    if scale == v.scale { return OK }
+    let width = std.num.max((v.width.to_f32() * scale / v.scale).round().to_u32(), 1)
+    let height = std.num.max((v.height.to_f32() * scale / v.scale).round().to_u32(), 1)
+    if v.open == 0 || v.frame == 0 { put(f.cell, View { scale, width, height, ..v }); return OK }
+    put(f.cell, View { scale, ..v })
+    // The host makes room, and says so with `onSize`, which is what resizes ours.
+    let room = f.cell + VIEW_SCRATCH
+    poke<ViewRect>(room, ViewRect { left: 0, top: 0, right: width.to_i32(), bottom: height.to_i32() })
+    Host.resize(method(v.frame, 3), v.frame, f.cell + VIEW_FACE, room)
 }
 @c_fn("vst_v_wheel") pub fn v_wheel(f: Face, distance: f32) -> i32 { FALSE }
 @c_fn("vst_v_key") pub fn v_key(f: Face, key: u16, code: i16, modifiers: i16) -> i32 { FALSE }
 @c_fn("vst_v_focus") pub fn v_focus(f: Face, on: u8) -> i32 { OK }
 
-@c_fn("vst_v_get_size") pub fn v_get_size(f: Face, out: u64) -> i32 {
-    provide { std.Unsafe } {
-        if out == 0 { return BAD_ARGUMENT }
-        let v = get(f.cell)
-        poke<ViewRect>(out, ViewRect { left: 0, top: 0, right: v.width.to_i32(), bottom: v.height.to_i32() })
-        OK
-    }
+pub fn v_get_size(f: Face, out: u64) -> i32 needs { std.Unsafe } {
+    if out == 0 { return BAD_ARGUMENT }
+    let v = get(f.cell)
+    poke<ViewRect>(out, ViewRect { left: 0, top: 0, right: v.width.to_i32(), bottom: v.height.to_i32() })
+    OK
 }
-@c_fn("vst_v_on_size") pub fn v_on_size(f: Face, at: u64) -> i32 {
-    provide { std.Unsafe } { provide { Host, Code } {
-        if at == 0 { return BAD_ARGUMENT }
-        let r = peek<ViewRect>(at)
-        let v = get(f.cell)
-        if r.right <= r.left || r.bottom <= r.top { return BAD_ARGUMENT }
-        let (width, height) = ((r.right - r.left).to_u32(), (r.bottom - r.top).to_u32())
-        if width == v.width && height == v.height { return OK }
-        if !v.stretches { return FALSE }
-        put(f.cell, View { width, height, ..v })
-        if v.open != 0 { let _ = Code.ask(vst.Call.edit(v.plugin, .Resize { view: v.open, width, height })) }
-        OK
-    } }
+pub fn v_on_size(f: Face, at: u64) -> i32 needs { std.Unsafe, Host, Code } {
+    if at == 0 { return BAD_ARGUMENT }
+    let r = peek<ViewRect>(at)
+    let v = get(f.cell)
+    if r.right <= r.left || r.bottom <= r.top { return BAD_ARGUMENT }
+    let (width, height) = ((r.right - r.left).to_u32(), (r.bottom - r.top).to_u32())
+    if width == v.width && height == v.height { return OK }
+    if !v.stretches { return FALSE }
+    put(f.cell, View { width, height, ..v })
+    if v.open != 0 { let _ = Code.ask(vst.Call.edit(v.plugin, .Resize { view: v.open, width, height })) }
+    OK
 }
-@c_fn("vst_v_frame") pub fn v_frame(f: Face, frame: u64) -> i32 {
-    provide { std.Unsafe } { put(f.cell, View { frame, ..get(f.cell) }) }
+pub fn v_frame(f: Face, frame: u64) -> i32 needs { std.Unsafe } {
+    put(f.cell, View { frame, ..get(f.cell) })
     OK
 }
 @c_fn("vst_v_can_resize") pub fn v_can_resize(f: Face) -> i32 {
     provide { std.Unsafe } { if get(f.cell).stretches { OK } else { FALSE } }
 }
 /// Any size is fine for a window that stretches.
-@c_fn("vst_v_constrain") pub fn v_constrain(f: Face, at: u64) -> i32 {
-    provide { std.Unsafe } {
-        if at == 0 { return BAD_ARGUMENT }
-        let v = get(f.cell)
-        if !v.stretches {
-            let r = peek<ViewRect>(at)
-            poke<ViewRect>(at, ViewRect { right: r.left + v.width.to_i32(), bottom: r.top + v.height.to_i32(), ..r })
-        }
-        OK
+pub fn v_constrain(f: Face, at: u64) -> i32 needs { std.Unsafe } {
+    if at == 0 { return BAD_ARGUMENT }
+    let v = get(f.cell)
+    if !v.stretches {
+        let r = peek<ViewRect>(at)
+        poke<ViewRect>(at, ViewRect { right: r.left + v.width.to_i32(), bottom: r.top + v.height.to_i32(), ..r })
     }
+    OK
 }

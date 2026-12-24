@@ -29,6 +29,7 @@ pub struct Stage {
     priv wet: f32
     priv bypass: bool
     priv tail: Tail
+    priv late: u32
     /// One for each of its [[Plugin.grids]].
     priv walks: Vec<Option<Walk>>
     /// How many of them are in use.
@@ -59,6 +60,7 @@ pub fn Stage.new(setup: Setup, latency: u64, bypass: bool) -> Stage {
         wet: if bypass { 0.0 } else { 1.0 }
         bypass
         tail: .None
+        late: latency.to_u32()
         walks: Vec.filled(GRIDS, .None)
         walking: 0
         idle: 0.0
@@ -100,6 +102,8 @@ pub fn Stage.set_transport(mut s: Stage, t: Transport) { s.io.transport = t }
 pub fn Stage.transport(s: Stage) -> Transport { s.io.transport }
 /// What the plugin's [[Plugin.tail]] was after the last block.
 pub fn Stage.tail(s: Stage) -> Tail { s.tail }
+/// How late the plugin's sound was after the last block: its [[Plugin.latency]].
+pub fn Stage.late(s: Stage) -> u32 { s.late }
 /// An editor has seen meter `index`, so its next peak starts afresh.
 pub fn Stage.forget_meter(mut s: Stage, index: u64) { s.io.unseen[index] = false }
 /// The meters, up to the last one that was ever used.
@@ -295,5 +299,6 @@ pub fn Engine.run<T: Plugin<P> + Prove, P: Params>(mut e: Engine<T, P>, mut stag
     stage.changes.clear()
     stage.io.told = false
     stage.tail = Plugin.tail(e.plugin)
+    stage.late = Plugin.latency(e.plugin)
     if dry { stage.mix_dry(frames); stage.dry_at = (stage.dry_at + frames) % stage.dry_len }
 }

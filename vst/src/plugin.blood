@@ -9,8 +9,9 @@ pub enum Role { Effect, Instrument }
 pub struct Info {
     pub name: str
     pub vendor: str
-    /// What saved sessions look the plugin up by. Empty uses the vendor and the name: before
-    /// changing either, put the old `"Vendor/Name"` here so that sessions still open.
+    /// What hosts and saved sessions know the plugin by. `mise run new` makes one up that nobody else
+    /// has, and it stays as it is for good, whatever the plugin is called later. Empty uses
+    /// `"Vendor/Name"`: before changing either, put the old ones here so that sessions still open.
     pub id: str = ""
     pub version: str = "0.1.0"
     pub url: str = ""
@@ -30,6 +31,10 @@ pub struct Info {
     /// Says that each held note can bend on its own, for MPE controllers and for bends drawn on notes:
     /// [[Event]]`.NoteBend`.
     pub bends_notes: bool = false
+    /// Hears every MIDI controller, with its channel: [[Event]]`.Controller`. Hosts get a hidden parameter
+    /// for each of 130 controllers on 16 channels, and some take longer to load a plugin with that many.
+    /// Without it there are the wheel, breath, expression, the pedal, pressure and the bend, from any channel.
+    pub controllers: bool = false
     /// How many slots for whole sounds it has, 64 at most: samples, impulse responses, wavetables.
     /// [[Plugin.prepare]] fills them, and [[Block.sound]] reads them.
     pub sounds: u64 = 0
@@ -110,9 +115,11 @@ pub trait Plugin<P> {
     /// What number `index` of those it [[Info.keeps]] is until something changes it.
     fn kept_at_first(index: u64) -> f32 { 0.0 }
 
-    /// Makes the sound for a slot, on a thread of its own: take as long and allocate as much as it
-    /// needs. It runs for every slot before the plugin plays, when somebody picks a file for it, and
-    /// when the plugin asks with [[Block.prepare]]. `file` is what was picked, at the file's own rate.
+    /// Makes the sound for a slot. It may allocate, and take its time. While the plugin plays it runs on a
+    /// thread of its own: when somebody picks a file, and when the plugin asks with [[Block.prepare]].
+    /// Before that the host waits for it, so that a rendered song has its sounds from the first frame:
+    /// when the host settles on a [[Setup]], and when it starts the plugin again after a parameter moved.
+    /// Hosts never wait for it while they look for plugins. `file` is what was picked, at its own rate.
     ///
     /// Resample it, cut it up, or ignore it and work something out from `params`. Left alone, the
     /// slot holds the file.
@@ -133,8 +140,9 @@ pub trait Plugin<P> {
     /// Settings that come with it, which hosts and [[panel.Ui.presets]] list: see [[Preset]].
     fn presets() -> Vec<Preset> { [] }
 
-    /// How many frames late the output is. Hosts delay everything else to match. It's asked once,
-    /// after `new`.
+    /// How many frames late the output is. Hosts delay everything else to match. It may change with a
+    /// parameter, such as a switch for looking ahead. Hosts then stop the plugin and start it again, so
+    /// it shouldn't follow a knob that people turn while they listen.
     fn latency(plugin: Self) -> u32 { 0 }
 
     /// How long it goes on after the input ends. It may change while playing.

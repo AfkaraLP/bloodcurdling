@@ -1,0 +1,9 @@
+/// What was, or will be, done with this copy of the framework. `scripts/dev.py` compiles plugins in copies
+/// of the workspace, and writes a version of this file into each. This one is for plain `blood build`.
+namespace vst
+
+/// Whether the compiler plays the plugin. Not where the tools are built, so that they can run one that the
+/// compiler refuses. Nothing built there leaves `.cache`.
+pub const PLAY: bool = true
+/// Whether the plugin is held back until the long native run is through with it.
+pub const LONG_RUN: bool = false

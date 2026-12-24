@@ -6,13 +6,14 @@ pub fn play(mut a: Audio, d: ProcessData, scratch: u64) -> bool needs { std.Unsa
     if a.engine == 0 || a.stage == 0 { return false }
     let frames = d.frames.to_u64()
     let offset: u64 = 0
-    // Hosts promise never to send more than they said. This keeps one that does from being fatal.
+    // Hosts promise never to send more than they said. One that does gets it in several pieces, each with
+    // its own events.
     loop {
         let n = std.num.min(frames - offset, a.setup.max_frames)
         let filled = std.hot.try_with_box_mut<Box<vst.Stage>, ()>(a.stage) { b =>
             let s = b.view_of_mut()
             fill(mut s[0], a, d, offset, n)
-            if offset == 0 { cue(mut s[0], mut a, d, scratch) }
+            cue(mut s[0], mut a, d, Piece { from: offset, frames: n, last: offset + n >= frames }, scratch)
         }
         if filled is .None { return false }
         if Code.ask(vst.Call.run(a.plugin, a.engine, a.stage, n)) == 0 {
@@ -33,6 +34,24 @@ pub fn play(mut a: Audio, d: ProcessData, scratch: u64) -> bool needs { std.Unsa
     true
 }
 
+/// The part of the host's block that is being played.
+@derive(Copy)
+priv struct Piece { from: u64, frames: u64, last: bool }
+/// Where in the piece the host's frame `at` is, if it is there. What lies outside of the block belongs to
+/// its nearest end, and an empty block is one piece with everything in it.
+priv fn Piece.place(p: Piece, at: i32) -> Option<u64> {
+    let frame = std.num.max(at, 0).to_u64()
+    if frame < p.from || (!p.last && frame >= p.from + p.frames) { return .None }
+    .Some(std.num.min(frame - p.from, p.frames.saturating_sub(1)))
+}
+test "every frame is in one piece" {
+    let pieces = [Piece { from: 0, frames: 512, last: false }, Piece { from: 512, frames: 512, last: false }, Piece { from: 1024, frames: 6, last: true }]
+    for (at, piece, frame) in [(-3i32, 0u64, 0u64), (0, 0, 0), (511, 0, 511), (512, 1, 0), (900, 1, 388), (1024, 2, 0), (1029, 2, 5), (5000, 2, 5)] {
+        for i in 0..pieces.len() { assert pieces[i].place(at) == (if i == piece { .Some(frame) } else { .None }) }
+    }
+    assert (Piece { from: 0, frames: 0, last: true }).place(7) == .Some(0)
+}
+
 /// Where channel `ch` of a bus is, or 0 if the host left it out.
 priv fn channel_at(buses: u64, count: i32, bus: u64, ch: u64) -> u64 needs { std.Unsafe } {
     if buses == 0 || bus.to_i32() >= count { return 0 }
@@ -50,28 +69,33 @@ priv fn copy_in(mut to: [f32], from: u64, offset: u64) needs { Mem } {
     }
 }
 
+/// The same, where a bus with one channel is heard on both sides.
+priv fn spread(buses: u64, count: i32, bus: u64, ch: u64) -> u64 needs { std.Unsafe } {
+    let mono = buses != 0 && bus.to_i32() < count && peek<AudioBus>(buses + 24 * bus).channels == 1
+    channel_at(buses, count, bus, if mono { 0 } else { ch })
+}
+
 /// Copies the host's input in.
 priv fn fill(mut s: vst.Stage, a: Audio, d: ProcessData, offset: u64, n: u64) needs { std.Unsafe, Mem } {
     for ch in 0..a.setup.channels {
-        let from = if a.effect { channel_at(d.inputs, d.num_inputs, 0, ch) } else { 0 }
+        let from = if a.effect { spread(d.inputs, d.num_inputs, 0, ch) } else { 0 }
         copy_in(mut s.whole(ch, n), from, offset)
     }
     let bus: u64 = if a.effect { 1 } else { 0 }
     for ch in 0..2 {
-        let from = channel_at(d.inputs, d.num_inputs, bus, ch)
-        // A mono sidechain is heard on both sides.
-        copy_in(mut s.whole_side(ch, n), if from == 0 && ch == 1 { channel_at(d.inputs, d.num_inputs, bus, 0) } else { from }, offset)
+        copy_in(mut s.whole_side(ch, n), spread(d.inputs, d.num_inputs, bus, ch), offset)
     }
-    if d.context != 0 { s.set_transport(transport(d.context, offset)) }
+    if d.context != 0 { s.set_transport(transport(d.context, offset, a.setup.rate)) }
     a.board.with { b => b.bring_kept(mut s) }
     a.board.with { b => b.depot.bring(mut s) }
     s.watch(a.board.with { b => b.is_watched() })
     a.board.with { b => for i in 0..s.meters().len() { if b.take_seen(i) { s.forget_meter(i) } } }
 }
 
-priv fn transport(at: u64, offset: u64) -> vst.Transport needs { std.Unsafe } {
+/// The song, `offset` frames into the host's block.
+priv fn transport(at: u64, offset: u64, rate: f32) -> vst.Transport needs { std.Unsafe } {
     let state = peek<u32>(at)
-    let t = vst.Transport { playing: state & 2 != 0, recording: state & 8 != 0, frame: peek<i64>(at + 16) + offset.to_i64() }
+    let t = vst.Transport { playing: state & 2 != 0, recording: state & 8 != 0, frame: peek<i64>(at + 16) }
     if state & 1024 != 0 { t.tempo = peek<f64>(at + 72) }
     if state & 512 != 0 { t.beat = peek<f64>(at + 40) }
     if state & 2048 != 0 { t.bar = peek<f64>(at + 48) }
@@ -79,11 +103,17 @@ priv fn transport(at: u64, offset: u64) -> vst.Transport needs { std.Unsafe } {
         t.beats_per_bar = peek<u32>(at + 80)
         t.beat_unit = peek<u32>(at + 84)
     }
+    if t.playing && offset > 0 {
+        t.frame += offset.to_i64()
+        t.beat += offset.to_f64() * t.tempo / (60.0 * rate.to_f64())
+        let bar = t.bar_beats()
+        if bar > 0.0 && t.beat >= t.bar + bar { t.bar += ((t.beat - t.bar) / bar).floor() * bar }
+    }
     t
 }
 
-/// Queues everything that changes during the block.
-priv fn cue(mut s: vst.Stage, mut a: Audio, d: ProcessData, scratch: u64) needs { std.Unsafe, Host } {
+/// Queues everything that changes during this piece of the block.
+priv fn cue(mut s: vst.Stage, mut a: Audio, d: ProcessData, piece: Piece, scratch: u64) needs { std.Unsafe, Host } {
     let touched = a.board.with { b => b.take_touch() }
     if touched {
         for i in 0..a.ids.len() { s.push(0, .Param { index: i, normal: a.board.with { b => b.get(i) } }) }
@@ -93,12 +123,11 @@ priv fn cue(mut s: vst.Stage, mut a: Audio, d: ProcessData, scratch: u64) needs 
         let .Some(event) = a.board.with { b => b.take_key() } else { break }
         s.push(0, .Event { event })
     }
-    let last: u64 = if d.frames > 0 { d.frames.to_u64() - 1 } else { 0 }
     if d.params_in != 0 {
         let count = Host.unary(method(d.params_in, 3), d.params_in)
         for q in 0..count {
             let queue = Host.index(method(d.params_in, 4), d.params_in, q)
-            if queue != 0 { cue_param(mut s, a, queue, last, scratch) }
+            if queue != 0 { cue_param(mut s, a, queue, piece, scratch) }
         }
     }
     if d.events_in != 0 {
@@ -106,7 +135,7 @@ priv fn cue(mut s: vst.Stage, mut a: Audio, d: ProcessData, scratch: u64) needs 
         for i in 0..count {
             if Host.item(method(d.events_in, 4), d.events_in, i, scratch) != OK { continue }
             let e = peek<NoteEvent>(scratch)
-            let frame = std.num.min(std.num.max(e.frame, 0).to_u64(), last)
+            let .Some(frame) = piece.place(e.frame) else { continue }
             if e.kind == EVENT_EXPRESSION {
                 if bend_from(a, e) is .Some(event) { s.push(frame, .Event { event }) }
                 continue
@@ -126,13 +155,13 @@ priv fn cue(mut s: vst.Stage, mut a: Audio, d: ProcessData, scratch: u64) needs 
     }
 }
 
-priv fn cue_param(mut s: vst.Stage, a: Audio, queue: u64, last: u64, scratch: u64) needs { std.Unsafe, Host } {
+priv fn cue_param(mut s: vst.Stage, a: Audio, queue: u64, piece: Piece, scratch: u64) needs { std.Unsafe, Host } {
     let id = unsigned(Host.unary(method(queue, 3), queue))
     let index: Option<u64> = for i in 0..a.ids.len() { if a.ids[i] == id { break .Some(i) } } else { .None }
     let points = Host.unary(method(queue, 4), queue)
     for p in 0..points {
         if Host.point(method(queue, 5), queue, p, scratch, scratch + 8) != OK { continue }
-        let frame = std.num.min(std.num.max(peek<i32>(scratch), 0).to_u64(), last)
+        let .Some(frame) = piece.place(peek<i32>(scratch)) else { continue }
         let x = peek<f64>(scratch + 8)
         if index is .Some(i) {
             s.push(frame, .Param { index: i, normal: x })
@@ -145,8 +174,9 @@ priv fn cue_param(mut s: vst.Stage, a: Audio, queue: u64, last: u64, scratch: u6
         } else if id == BYPASS_ID {
             s.push(frame, .Bypass { on: x > 0.5 })
             a.board.with { b => b.set_bypassed(x > 0.5) }
-        } else if id >= CONTROLLER_ID && id < CONTROLLER_ID + 130 {
-            s.push(frame, .Event { event: controller_event(id - CONTROLLER_ID, x) })
+        } else if controller_of(id) is .Some((number, channel)) {
+            if controller_event(number, x) is .Some(event) { s.push(frame, .Event { event }) }
+            if a.controllers { s.push(frame, .Event { event: .Controller { number: number.to_u8(), amount: x.to_f32().clamp(0.0, 1.0), channel } }) }
         }
     }
 }
@@ -214,12 +244,14 @@ priv fn drain(mut s: vst.Stage, a: Audio, d: ProcessData, offset: u64, n: u64, s
     }
     if d.outputs != 0 && d.num_outputs > 0 { poke<u64>(d.outputs + 8, 0) }
     let now = s.transport()
-    let tail = s.tail().frames(a.setup.rate)
+    let (tail, late) = (s.tail().frames(a.setup.rate), s.late())
     let meters = s.meters()
     a.board.with { b =>
         for i in 0..meters.len() { b.set_meter(i, meters[i]) }
         if d.context != 0 { b.set_transport(now) }
         b.set_tail(tail)
+        b.set_late(late)
+        let _ = b.note_meters()
     }
     a.board.with { b => b.fetch_kept(mut s) }
     a.board.with { b => b.depot.want(s.take_wanted()) }
@@ -239,7 +271,7 @@ pub fn pass_through(cell: u64, d: ProcessData) needs { std.Unsafe, Mem } {
     let bytes = bytes_of(4 * d.frames.to_u64())
     for ch in 0..2 {
         let to = channel_at(d.outputs, d.num_outputs, 0, ch)
-        let from = if effect { channel_at(d.inputs, d.num_inputs, 0, ch) } else { 0 }
+        let from = if effect { spread(d.inputs, d.num_inputs, 0, ch) } else { 0 }
         if to == 0 || to == from { continue }
         let _ = if from == 0 { Mem.memset(to, 0, bytes) } else { Mem.memmove(to, from, bytes) }
     }

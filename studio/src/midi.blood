@@ -23,8 +23,9 @@ priv fn long(b: [u8], at: u64) -> (u64, u64) {
     (x, at + 4)
 }
 
-/// Every note, bend, wheel and pedal in the file, in order.
-pub fn read_midi(b: [u8]) -> Vec<Moment> fails { std.Malformed } {
+/// Every note, bend, wheel and pedal in the file, in order. With `controllers`, everything else a hand can
+/// move as well, as a plugin with [[vst.Info.controllers]] hears it.
+pub fn read_midi(b: [u8], controllers: bool) -> Vec<Moment> fails { std.Malformed } {
     if b.len() < 14 || !tag(b, 0, "MThd") { fail std.Malformed { at: 0 } }
     let division = big(b, 12, 2)
     if division == 0 || division >= 0x8000 { fail std.Malformed { at: 12 } }
@@ -65,12 +66,20 @@ pub fn read_midi(b: [u8]) -> Vec<Moment> fails { std.Malformed } {
                     8 => .Some(.NoteOff { note: x.to_u8(), velocity: part, channel, id: -1 })
                     9 => .Some(if y == 0 { .NoteOff { note: x.to_u8(), velocity: 0.5, channel, id: -1 } } else { .NoteOn { note: x.to_u8(), velocity: part, channel, id: -1 } })
                     10 => .Some(.NotePressure { note: x.to_u8(), amount: part, channel, id: -1 })
-                    11 => if x == 1 { .Some(.Wheel { amount: part }) } else if x == 64 { .Some(.Sustain { down: y >= 64 }) } else { .None }
+                    11 => match x { 1 => .Some(.Wheel { amount: part }), 2 => .Some(.Breath { amount: part }), 11 => .Some(.Expression { amount: part }), 64 => .Some(.Sustain { down: y >= 64 }), _ => .None }
                     13 => .Some(.Pressure { amount: x.to_f32() / 127.0 })
                     14 => .Some(.Bend { amount: ((x | (y << 7)).to_f32() / 8192.0 - 1.0).min(1.0) })
                     _ => .None
                 }
                 if event is .Some(e) { found.push((tick, e)) }
+                if !controllers { continue }
+                let moved: Option<(u8, f32)> = match kind {
+                    11 => .Some((x.to_u8(), part))
+                    13 => .Some((128, x.to_f32() / 127.0))
+                    14 => .Some((129, (x | (y << 7)).to_f32() / 16383.0))
+                    _ => .None
+                }
+                if moved is .Some((number, amount)) { found.push((tick, .Controller { number, amount, channel })) }
             }
         }
         at = end
@@ -114,6 +123,7 @@ pub fn write_midi(moments: Vec<Moment>, tempo: f64) -> std.bytes.Bytes {
             .NoteOff { note, velocity, channel, .. } => [0x80 | (channel & 15), note & 127, seven(velocity)]
             .Wheel { amount } => [0xB0, 1, seven(amount)]
             .Sustain { down } => [0xB0, 64, if down { 127 } else { 0 }]
+            .Controller { number, amount, channel } => if number < 128 { [0xB0 | (channel & 15), number, seven(amount)] } else { continue }
             _ => continue
         }
         let tick = (m.at * tempo / 60.0 * PER_BEAT + 0.5).to_u64()
@@ -138,9 +148,14 @@ test "a file comes back as it was written" {
     let on: vst.Event = .NoteOn { note: 60, velocity: 1.0, channel: 2, id: -1 }
     let off: vst.Event = .NoteOff { note: 60, velocity: 0.0, channel: 2, id: -1 }
     let moments: Vec<Moment> = [Moment { at: 0.0, event: on }, Moment { at: 0.75, event: off }, Moment { at: 90.0, event: .Sustain { down: true } }]
-    let again = read_midi(write_midi(moments, 90.0).view_of()) catch { std.Malformed { .. } => [] }
+    let again = read_midi(write_midi(moments, 90.0).view_of(), false) catch { std.Malformed { .. } => [] }
     assert again.len() == 3
     for i in 0..3 { assert (again[i].at - moments[i].at).abs() < 0.001 && again[i].event == moments[i].event }
+    let knob: vst.Event = .Controller { number: 74, amount: 1.0, channel: 5 }
+    let turned = write_midi([Moment { at: 0.0, event: knob }], 90.0)
+    let all = read_midi(turned.view_of(), true) catch { std.Malformed { .. } => [] }
+    let few = read_midi(turned.view_of(), false) catch { std.Malformed { .. } => [] }
+    assert all.len() == 1 && all[0].event == knob && few.is_empty()
 }
 priv fn tag(b: [u8], at: u64, name: str) -> bool {
     for i in 0..4 { if b[at + i] != name.byte(i) { return false } }

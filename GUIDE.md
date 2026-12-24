@@ -24,14 +24,17 @@ pub struct Params {
 }
 
 @derive(vst.Prove)
-pub struct Gain { params: Params }
+pub struct Gain { params: Params, gains: [dsp.Smooth; 2] }
 
 impl vst.Plugin<Params> for Gain {
     fn info() -> vst.Info { vst.Info { name: "Gain", vendor: "Me" } }
-    fn new(setup: vst.Setup, params: Params) -> Self { Gain { params } }
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let gain = dsp.Smooth.new(setup.rate, 0.01, dsp.gain(params.level))
+        Gain { params, gains: [gain, gain] }
+    }
     fn process(mut plugin: Self, mut io: vst.Block) {
         let g = dsp.gain(plugin.params.level)
-        io.map { _, x => x * g }
+        io.map { channel, x => x * plugin.gains[channel].next(g) }   // glides, so no clicks
     }
 }
 
@@ -42,6 +45,10 @@ impl panel.Panel for Face { fn new() -> Self { Face {} } }
 ```
 
 `event`, `grid`, `latency` and `tail` are optional. The framework updates `params` just before a change takes effect, and cuts the block there: notes and song steps land on their exact frame, parameters on the 16-frame step before. `process` may be called with any number of frames.
+
+**A parameter jumps from one value to the next, and a jump in loudness clicks.** `dsp.Smooth` glides there: one for each channel, asked for its `next` on every frame. Nothing checks this for you.
+
+`mise run new` also writes an `id` into `info`. Hosts and songs know the plugin by it, so keep it for good, and the name and vendor are free to change. When you copy a plugin, give the copy another.
 
 ### Parameters
 
@@ -88,6 +95,7 @@ A misspelled name or a value out of range is refused by the compiler.
 
 - `role: .Instrument` in `Info`, or `takes_notes: true` for an effect. `vst.Voices` handles polyphony, the pedal, stealing, and mono with legato (`limit(1)`): implement `vst.Voice`, as `new my_synth instrument` shows.
 - `bends_notes: true` lets every held note bend on its own, for MPE keyboards and bends drawn on notes. `vst.Voice` gets them in `bend(lane, semitones)`, and `event` as `.NoteBend`.
+- `controllers: true` hears every MIDI controller with its channel, as `Event.Controller { number, amount, channel }`: knobs on a keyboard, or a bend for each channel (number 129). Without it there are the wheel, breath, expression, pedal, pressure and bend, from any channel.
 - `sidechain: true`, then `io.side(channel)`.
 - `sends_notes: true`, then `io.play(0, vst.Note { note, velocity, lasts: io.frames_in(0.25) })`, in `event` or `process`. It ends the note by itself, on time, and with `after: frames` it starts later, however many blocks away that is. `io.send(frame, event)` sends anything else. The host gets it all in time order, and its bypass ends what was sent and lets incoming notes through.
 - **In time with the song:** `grid` says how far apart the steps are, and each one arrives as an event on its frame. Swing, loops, jumps and gliding tempos are taken care of:
@@ -106,7 +114,7 @@ A misspelled name or a value out of range is refused by the compiler.
 
 ### Samples, and work that takes long
 
-`sounds: 1` in `Info` gives the plugin a slot for a whole sound: a sample, an impulse response, a wavetable. `prepare` fills it **in the background**, so it may allocate and take as long as it likes while the plugin plays on:
+`sounds: 1` in `Info` gives the plugin a slot for a whole sound: a sample, an impulse response, a wavetable. `prepare` fills it, and may allocate and take its time. While the plugin plays, that is **in the background**. Before it plays the host waits, so that a rendered song has its sounds from the first frame. What would come out the same isn't made twice, and a host that only looks through your plugins never waits:
 
 ```blood
 fn prepare(setup: vst.Setup, slot: u64, params: Params, move file: Option<vst.Sound>) -> vst.Sound {
@@ -117,6 +125,7 @@ fn prepare(setup: vst.Setup, slot: u64, params: Params, move file: Option<vst.So
 
 - `file` is the WAV file somebody picked, with its own `rate`, or `None`. A slot needn't be about files at all: a reverb can work out its impulse response there.
 - `io.sound(0)` is what `prepare` made, in `event` and `process`. `Event.Sound { slot }` says that a new one has arrived. Until then the old one stays, and afterwards `io.sound_before(0)` still has it for about two seconds, to fade from one to the other.
+- A file that changes on the disk is read again when somebody picks it again.
 - `remakes` says which parameters it depends on, and `prepare` runs again when they change. For any other reason, ask with `io.prepare(0)`:
 
   ```blood
@@ -167,7 +176,9 @@ What made the difference, most important first:
 **By playing it,** at 48 kHz stereo and 192 kHz mono. In everything that was played, it didn't allocate or trap, made no NaN or infinity, didn't blow up, sounded the same however blocks were cut, and saved what it loaded. That happens twice:
 
 - The *compiler* plays 6 ms (three sets of parameters, noise, a chord, a pedal). A plugin that fails can't be built, by any command. It misses what takes longer to go wrong, and some copies that allocate.
-- *`mise run check`, `build` and `install`* also play it natively for a minute of sound or so: every pair of parameters at its extremes, each one alone at both ends, settings at random, what it [keeps](#what-isnt-a-parameter) at its limits, blocks from 1 to 4096 frames, 24 keys at once, three tempos, a song that stops and jumps back, long noise and then silence. It notices every allocation, notes that are only sent in some block sizes, and what grows slowly, such as a delay that feeds back too much. **`blood check` and `blood build` on their own skip this one, so ship with `mise run build` or `install`.** After an edit it takes 5 to 20 seconds, depending on how much there is to compile and play, and longer the first time.
+- *`mise run check`, `build` and `install`* also play it natively for a minute of sound or so: every pair of parameters at its extremes, each one alone at both ends, settings at random, what it [keeps](#what-isnt-a-parameter) at its limits, blocks from 1 to 4096 frames, 24 keys at once, three tempos, a song that stops and jumps back, long noise and then silence. It notices every allocation, notes that are only sent in some block sizes, and what grows slowly, such as a delay that feeds back too much. **`blood check` and `blood build` on their own skip this one, so ship with `mise run build` or `install`.** What `blood build` makes says so: hosts show it as "Gain (not fully checked)", or "(never played)" with `huge`. After an edit it takes 5 to 20 seconds, depending on how much there is to compile and play, and longer the first time.
+
+Each fact is a constant you can read, such as `Gain_BLOCK_SIZE_IS_INAUDIBLE`, and says what is known of it once the plugin compiles: `.Holds` in what the compiler played, `.NotPlayed` with `huge`, or `.Waived` if the plugin asked for that. One that fails doesn't compile.
 
 When something fails, you get the fact, your line, the frame and the settings. When block sizes differ, you also get what was played just before. For a NaN, the line is the first one that made something that isn't a number.
 
@@ -176,9 +187,9 @@ When something fails, you get the fact, your line, the frame and the settings. W
 - `@vst.Prove(heavy: true)`: the compiler plays a third as much, for a plugin that does more than it has the patience or the memory for. `check` says when you need it.
 - `@vst.Prove(huge: true)`: the compiler doesn't play it, and the native run does it all. The compiler has 64 MB for everything it copies and patience for some 400,000 simple steps in `new`. A stereo delay of 5 seconds fits, and one of 10 doesn't. Loopers, samplers and long reverbs need this.
 - `@vst.Prove(loud: true)`: the limit for "blows up" is +160 dB rather than +80, for an equalizer that can stack that much gain.
-- `@vst.Prove(block_size_matters: true)` drops the block-size fact for a plugin that needs to. A synthesizer usually fails it because a voice didn't start over. When `key.fresh`, restart what belongs to the lane: oscillator, filter. When `key.first`, restart what the eight lanes of a group share: noise, a `dsp.Every`, a `dsp.Smooth`. It ran on, or stood still, while all were silent.
+- `@vst.Prove(block_size_matters: true)` waives the block-size fact for a plugin that needs to. A synthesizer usually fails it because a voice didn't start over. When `key.fresh`, restart what belongs to the lane: oscillator, filter. When `key.first`, restart what the eight lanes of a group share: noise, a `dsp.Every`, a `dsp.Smooth`. It ran on, or stood still, while all were silent.
 
-If a plugin traps in a host anyway, the host survives: the plugin passes sound through until restarted, and the reason is printed to stderr.
+If a plugin traps in a host anyway, the host survives: the plugin passes sound through until restarted, and the reason is printed to stderr. If the framework itself does, the host hears that the call failed, never that it worked.
 
 ## Testing your own plugin
 
@@ -300,7 +311,7 @@ The tasks take the name of any of them. For a synth with many notes, start with 
 ## Limits
 
 - VST3 only, on the three [systems](#systems) above. Not yet tried in a real DAW.
-- 32-bit audio, mono or stereo. At most 512 meters.
+- 32-bit audio, mono or stereo, and mono into stereo: the plugin then starts from the same on both sides. At most 512 meters.
 - Plugins live in this workspace, and their manifest needs `Dep { name: "vst", allow_ffi: true }`, which `new` writes. Blood doesn't let a downloaded package call C.
 - Files are WAV only, picked from a list in the window. They can't be dropped onto it, and a session holds the path, so a moved file has to be picked again.
-- Latency is fixed when the plugin starts. The tail may change while playing.
+- `latency` may change with a parameter, and hosts then restart the plugin. They hear of it at once while its window is open, and otherwise the next time they read or set a parameter. The tail may change at any time.

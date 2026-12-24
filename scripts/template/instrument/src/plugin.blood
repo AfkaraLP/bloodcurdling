@@ -48,7 +48,7 @@ pub struct MyPlugin {
 }
 
 impl vst.Plugin<Params> for MyPlugin {
-    fn info() -> vst.Info { vst.Info { name: "My Plugin", vendor: "Me", role: .Instrument } }
+    fn info() -> vst.Info { vst.Info { name: "My Plugin", vendor: "Me", id: "NEW_ID", role: .Instrument } }
 
     fn new(setup: vst.Setup, params: Params) -> Self {
         // Two groups of eight are sixteen notes.

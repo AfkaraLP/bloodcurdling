@@ -29,6 +29,9 @@ pub struct Echo {
     past: [dsp.Delay; 2]
     dark: [dsp.Filter; 2]
     time: [dsp.Glide; 2]
+    /// The knobs, without the clicks.
+    mix: [dsp.Smooth; 2]
+    feedback: [dsp.Smooth; 2]
     /// The echo's length in seconds, for `tail`.
     length: f32
 }
@@ -40,7 +43,8 @@ impl vst.Plugin<Params> for Echo {
         let filter = dsp.Filter.new(dsp.low_pass(params.tone, 0.7, setup.rate))
         let length = vst.Transport {}.seconds(params.time.beats()).min(LONGEST)
         let time = dsp.Glide.new(setup.rate, 0.08, length * setup.rate)
-        Echo { params, past: [dsp.Delay.new(setup.rate, LONGEST), dsp.Delay.new(setup.rate, LONGEST)], dark: [filter, filter], time: [time, time], length }
+        let (mix, feedback) = (dsp.Smooth.new(setup.rate, 0.01, params.mix), dsp.Smooth.new(setup.rate, 0.01, params.feedback))
+        Echo { params, mix: [mix, mix], feedback: [feedback, feedback], past: [dsp.Delay.new(setup.rate, LONGEST), dsp.Delay.new(setup.rate, LONGEST)], dark: [filter, filter], time: [time, time], length }
     }
 
     /// Until the repeats are 60 dB down.
@@ -60,8 +64,8 @@ impl vst.Plugin<Params> for Echo {
                 let x = io.get(ch, i)
                 let wet = plugin.past[ch].read_far(plugin.time[ch].next(frames))
                 let again = plugin.dark[ch].next(wet)
-                plugin.past[ch].push(x + again * p.feedback)
-                io.set(ch, i, x + wet * p.mix)
+                plugin.past[ch].push(x + again * plugin.feedback[ch].next(p.feedback))
+                io.set(ch, i, x + wet * plugin.mix[ch].next(p.mix))
             }
         }
     }

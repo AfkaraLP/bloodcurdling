@@ -22,6 +22,10 @@ pub enum Event {
     Sustain { down: bool }
     Expression { amount: f32 }
     Breath { amount: f32 }
+    /// Any MIDI controller, from 0 to 1, with the channel it came on, from 0. Number 128 is that channel's
+    /// pressure and 129 its bend, where 0.5 is the middle. Only with [[Info.controllers]], and those with
+    /// an event of their own send that too.
+    Controller { number: u8, amount: f32, channel: u8 }
     /// The song reached step `number` of the plugin's [[Plugin.grid]], counted from the start of the
     /// song. [[nth]] turns it into a place in a pattern. `grid` tells several [[Plugin.grids]] apart.
     Step { number: i64, grid: u64 }

@@ -1,8 +1,8 @@
 /// The plugin object a host holds: IComponent, IAudioProcessor, IEditController, IMidiMapping and
 /// IProcessContextRequirements, all on one [[Face]]d cell.
 ///
-/// Each function here is an entry of a C vtable, in the order VST3 declares them. A trap in one
-/// returns 0 to the host instead of ending it.
+/// Each function here is an entry of a C vtable, in the order VST3 declares them. A trap in one doesn't end
+/// the host. Those that can fail are reached through `safe.blood`, which then says that they did.
 namespace vst.vst3
 
 /// The addresses of the functions below.
@@ -74,13 +74,13 @@ pub fn new_cell(plugin: u32, d: vst.Described) -> u64 needs { std.Unsafe, Mem, S
     let effect = d.info.role is .Effect
     let notes = !effect || d.info.takes_notes
     let board = std.sync.Shared.new(vst.Board.keeping(d.specs, d.info.keeps, d.first, d.info.sounds, d.presets.clone()))
-    board.with { b => for i in 0..d.rest.len() { b.set_meter(i, d.rest[i]) } }
     let audio = Audio {
         board: board.share()
         plugin
         ids: [s.id for s in d.specs]
         effect
         sends_notes: d.info.sends_notes
+        controllers: d.info.controllers
         setup: vst.Setup { rate: 0.0, max_frames: 0, channels: 2 }
         engine: 0
         stage: 0
@@ -88,8 +88,8 @@ pub fn new_cell(plugin: u32, d: vst.Described) -> u64 needs { std.Unsafe, Mem, S
         next_name: 0
     }
     let main = Main {
-        board: move board, plugin, info: d.info.clone(), specs: d.specs.clone(), channels: 2, side: d.info.sidechain
-        setup: .None, handler: 0, latency: 0, used: false, notes, effect, thread: 0, worker: 0
+        board: move board, plugin, info: d.info.clone(), specs: d.specs.clone(), channels: 2, heard: 2, beside: 2, side: d.info.sidechain
+        setup: .None, handler: 0, latency: .None, used: false, notes, effect, thread: 0, worker: 0
     }
     poke<u64>(cell + EFFECT_AT, if effect { 1 } else { 0 })
     poke<u64>(cell + MAIN_AT, box_it(move std.hot.try_box_new_shared<Main>(move main)))
@@ -182,7 +182,7 @@ pub fn let_go(cell: u64) -> u32 needs { std.Unsafe, Mem, Host, Code, Threads } {
     if left > 0 { return left.to_u32() }
     let (thread, worker) = with_main(cell) { m => (m.thread, m.worker) } ?? (0, 0)
     stop_worker(thread, worker)
-    drop_engine(cell)
+    let _ = drop_engine(cell)
     let _ = with_main(cell) { m => m.board.with { b => b.depot.empty() } }
     if move std.hot.try_box_into_inner<Audio>(peek<u64>(cell + AUDIO_AT)) is .Some(a) { free_audio(move a) }
     if move std.hot.try_box_into_inner<Main>(peek<u64>(cell + MAIN_AT)) is .Some(m) {
@@ -194,14 +194,14 @@ pub fn let_go(cell: u64) -> u32 needs { std.Unsafe, Mem, Host, Code, Threads } {
     0
 }
 
-@c_fn("vst_c_query") pub fn c_query(f: Face, iid: u64, out: u64) -> i32 { provide { std.Unsafe } { hand_out(f.cell, iid, out) } }
+pub fn c_query(f: Face, iid: u64, out: u64) -> i32 needs { std.Unsafe } { hand_out(f.cell, iid, out) }
 @c_fn("vst_c_retain") pub fn c_retain(f: Face) -> u32 {
     provide { std.Unsafe } { (with_main(f.cell) { m => m.board.with { b => b.retain() } } ?? 1).to_u32() }
 }
 @c_fn("vst_c_release") pub fn c_release(f: Face) -> u32 { provide { std.Unsafe } { provide { Mem, Host, Code, Threads } { let_go(f.cell) } } }
 @c_fn("vst_c_initialize") pub fn c_initialize(f: Face, context: u64) -> i32 { OK }
-@c_fn("vst_c_terminate") pub fn c_terminate(f: Face) -> i32 {
-    provide { std.Unsafe } { provide { Host } { swap_handler(f.cell, 0) } }
+pub fn c_terminate(f: Face) -> i32 needs { std.Unsafe, Host } {
+    swap_handler(f.cell, 0)
     OK
 }
 @c_fn("vst_c_no_ptr") pub fn c_no_ptr(f: Face, p: u64) -> i32 { NOT_IMPLEMENTED }
@@ -221,8 +221,8 @@ priv fn bus(m: Main, media: i32, dir: i32, index: i32) -> Option<Bus> {
     }
     if media != 0 { return .None }
     if dir == 1 { return if main { .Some(Bus { channels: m.channels.to_i32(), side: false }) } else { .None } }
-    if m.effect && main { return .Some(Bus { channels: m.channels.to_i32(), side: false }) }
-    if m.side && index == (if m.effect { 1 } else { 0 }) { return .Some(Bus { channels: 2, side: true }) }
+    if m.effect && main { return .Some(Bus { channels: m.heard.to_i32(), side: false }) }
+    if m.side && index == (if m.effect { 1 } else { 0 }) { return .Some(Bus { channels: m.beside.to_i32(), side: true }) }
     .None
 }
 
@@ -235,52 +235,48 @@ priv fn bus(m: Main, media: i32, dir: i32, index: i32) -> Option<Bus> {
         } ?? 0
     }
 }
-@c_fn("vst_c_bus_info") pub fn c_bus_info(f: Face, media: i32, dir: i32, index: i32, out: u64) -> i32 {
-    provide { std.Unsafe } {
-        let .Some(b) = with_main(f.cell) { m => bus(m, media, dir, index) } ?? .None else { return BAD_ARGUMENT }
-        poke<i32>(out, media)
-        poke<i32>(out + 4, dir)
-        poke<i32>(out + 8, b.channels)
-        poke_wide(out + 12, 128, if b.side { "Sidechain" } else if media == 1 { "Notes" } else if dir == 0 { "Input" } else { "Output" })
-        poke<i32>(out + 268, if b.side { 1 } else { 0 })
-        poke<u32>(out + 272, if b.side { 0 } else { 1 })
-        OK
-    }
+pub fn c_bus_info(f: Face, media: i32, dir: i32, index: i32, out: u64) -> i32 needs { std.Unsafe } {
+    let .Some(b) = with_main(f.cell) { m => bus(m, media, dir, index) } ?? .None else { return BAD_ARGUMENT }
+    poke<i32>(out, media)
+    poke<i32>(out + 4, dir)
+    poke<i32>(out + 8, b.channels)
+    poke_wide(out + 12, 128, if b.side { "Sidechain" } else if media == 1 { "Notes" } else if dir == 0 { "Input" } else { "Output" })
+    poke<i32>(out + 268, if b.side { 1 } else { 0 })
+    poke<u32>(out + 272, if b.side { 0 } else { 1 })
+    OK
 }
-@c_fn("vst_c_activate_bus") pub fn c_activate_bus(f: Face, media: i32, dir: i32, index: i32, on: u8) -> i32 {
-    provide { std.Unsafe } {
-        if (with_main(f.cell) { m => bus(m, media, dir, index) } ?? .None) is .Some(_) { OK } else { BAD_ARGUMENT }
-    }
+pub fn c_activate_bus(f: Face, media: i32, dir: i32, index: i32, on: u8) -> i32 needs { std.Unsafe } {
+    if (with_main(f.cell) { m => bus(m, media, dir, index) } ?? .None) is .Some(_) { OK } else { BAD_ARGUMENT }
 }
 priv fn channels_of(arrangement: u64) -> u64 { if arrangement == STEREO { 2 } else if arrangement == MONO { 1 } else { 0 } }
 
-@c_fn("vst_c_arrange") pub fn c_arrange(f: Face, ins: u64, num_ins: i32, outs: u64, num_outs: i32) -> i32 {
-    provide { std.Unsafe } {
-        if num_outs < 1 || num_ins < 0 { return FALSE }
-        let out = channels_of(peek<u64>(outs))
-        let first = if num_ins > 0 { channels_of(peek<u64>(ins)) } else { 0 }
-        let second = if num_ins > 1 { channels_of(peek<u64>(ins + 8)) } else { 0 }
-        with_main(f.cell) { m =>
-            let expected: i32 = (if m.effect { 1 } else { 0 }) + (if m.side { 1 } else { 0 })
-            let side = if m.effect { second } else { first }
-            if num_outs != 1 || num_ins != expected || out == 0 || (m.effect && first != out) || (m.side && side == 0) { return FALSE }
-            m.channels = out
-            OK
-        } ?? FALSE
-    }
-}
-@c_fn("vst_c_arrangement") pub fn c_arrangement(f: Face, dir: i32, index: i32, out: u64) -> i32 {
-    provide { std.Unsafe } {
-        let .Some(b) = with_main(f.cell) { m => bus(m, 0, dir, index) } ?? .None else { return BAD_ARGUMENT }
-        poke<u64>(out, if b.channels == 2 { STEREO } else { MONO })
+pub fn c_arrange(f: Face, ins: u64, num_ins: i32, outs: u64, num_outs: i32) -> i32 needs { std.Unsafe } {
+    if num_outs < 1 || num_ins < 0 { return FALSE }
+    let out = channels_of(peek<u64>(outs))
+    let first = if num_ins > 0 { channels_of(peek<u64>(ins)) } else { 0 }
+    let second = if num_ins > 1 { channels_of(peek<u64>(ins + 8)) } else { 0 }
+    with_main(f.cell) { m =>
+        let expected: i32 = (if m.effect { 1 } else { 0 }) + (if m.side { 1 } else { 0 })
+        let side = if m.effect { second } else { first }
+        if num_outs != 1 || num_ins != expected || out == 0 || (m.side && side == 0) { return FALSE }
+        // Mono into stereo is fine. Stereo into mono would lose a side.
+        if m.effect && (first == 0 || first > out) { return FALSE }
+        m.channels = out
+        if m.effect { m.heard = first }
+        if m.side { m.beside = side }
         OK
-    }
+    } ?? FALSE
+}
+pub fn c_arrangement(f: Face, dir: i32, index: i32, out: u64) -> i32 needs { std.Unsafe } {
+    let .Some(b) = with_main(f.cell) { m => bus(m, 0, dir, index) } ?? .None else { return BAD_ARGUMENT }
+    poke<u64>(out, if b.channels == 2 { STEREO } else { MONO })
+    OK
 }
 
 // Starting and stopping.
 
-/// Throws away the running plugin, if there is one.
-priv fn drop_engine(cell: u64) needs { std.Unsafe, Code } {
+/// Throws away the running plugin, if there is one, and returns the sounds it had.
+priv fn drop_engine(cell: u64) -> Vec<vst.Sound> needs { std.Unsafe, Code } {
     let held = std.hot.try_with_box_mut<Audio, (u32, u64, u64)>(peek<u64>(cell + AUDIO_AT)) { a =>
         let was = (a.plugin, a.engine, a.stage)
         a.engine = 0
@@ -289,13 +285,17 @@ priv fn drop_engine(cell: u64) needs { std.Unsafe, Code } {
     }
     if held is .Some(h) {
         if h.1 != 0 { let _ = Code.ask(vst.Call.drop(h.0, h.1)) }
-        if h.2 != 0 { let _ = std.hot.try_box_drop<Box<vst.Stage>>(h.2) }
+        if h.2 != 0 && move std.hot.try_box_into_inner<Box<vst.Stage>>(h.2) is .Some(b) {
+            let s = b.view_of_mut()
+            return s[0].take_sounds()
+        }
     }
+    []
 }
 
 /// Starts the plugin afresh with the current parameters.
 priv fn start_engine(cell: u64) needs { std.Unsafe, Code, Threads } {
-    drop_engine(cell)
+    let had = drop_engine(cell)
     let ready = with_main(cell) { m =>
         m.used = false
         m.board.with { b => b.set_fault(0) }
@@ -308,11 +308,14 @@ priv fn start_engine(cell: u64) needs { std.Unsafe, Code, Threads } {
     if started == 0 { report(cell); return }
     let .Some(s) = std.hot.try_box_into_inner<vst.Started>(started) else { return }
     // Before it plays, and not in the background: a song that is rendered needs them from the first
-    // frame.
+    // frame. Most hosts stop and start a plugin often, so what would come out the same is kept.
     let sounds: Vec<vst.Sound> = []
     let board = with_main(cell) { m => m.board.share() }
     if move board is .Some(b) {
-        for slot in 0..b.with({ x => x.depot.count() }) { sounds.push(move make_sound(plugin, b, setup, slot) ?? vst.Sound.silent()) }
+        for slot in 0..b.with({ x => x.depot.count() }) {
+            let old = if slot < had.len() { std.mem.replace(mut had[slot], vst.Sound.silent()) } else { vst.Sound.silent() }
+            sounds.push(renew_sound(plugin, b, setup, slot, move old))
+        }
         b.release()
     }
     let stage = std.hot.box_new_shared<Box<vst.Stage>>(Box.new(vst.Stage.new(setup, s.latency.to_u64(), bypassed).keeping(keeps, Vec.filled(std.num.min(keeps.count, vst.MOST_KEPT), 0.0f32)).sounding(move sounds)))
@@ -322,7 +325,7 @@ priv fn start_engine(cell: u64) needs { std.Unsafe, Code, Threads } {
         a.setup = setup
     }
     let _ = with_main(cell) { m =>
-        m.latency = s.latency
+        m.board.with { b => b.set_late(s.latency) }
         m.board.with { b => b.renew_kept() }
         if m.worker == 0 && m.board.with({ b => b.depot.count() }) > 0 {
             let (thread, worker) = start_worker(plugin, move m.board.share())
@@ -340,38 +343,55 @@ priv fn report(cell: u64) needs { std.Unsafe, Code } {
     let _ = with_main(cell) { m => m.board.with { b => b.set_fault(if code == 0 { 1 } else { code }) } }
 }
 
-@c_fn("vst_c_setup") pub fn c_setup(f: Face, s: ProcessSetup) -> i32 {
-    provide { std.Unsafe } { provide { Code, Threads } {
-        if s.sample_size != 0 || s.max_frames < 1 || !(s.rate > 0.0) { return FALSE }
-        let _ = with_main(f.cell) { m =>
-            m.setup = .Some(vst.Setup { rate: s.rate.to_f32(), max_frames: s.max_frames.to_u64(), channels: m.channels, offline: s.mode == 2 })
-        }
-        start_engine(f.cell)
-        OK
-    } }
+pub fn c_setup(f: Face, s: ProcessSetup) -> i32 needs { std.Unsafe, Code, Threads } {
+    if s.sample_size != 0 || s.max_frames < 1 || !(s.rate > 0.0) { return FALSE }
+    let _ = with_main(f.cell) { m =>
+        m.setup = .Some(vst.Setup { rate: s.rate.to_f32(), max_frames: s.max_frames.to_u64(), channels: m.channels, offline: s.mode == 2 })
+    }
+    start_engine(f.cell)
+    OK
 }
-@c_fn("vst_c_set_active") pub fn c_set_active(f: Face, on: u8) -> i32 {
-    provide { std.Unsafe } { provide { Code, Threads } {
-        if on != 0 {
-            // The host may have picked another channel count since it told us the sample rate.
-            let fresh = with_main(f.cell) { m =>
-                let same = m.setup is .Some(s) && s.channels == m.channels
-                if m.setup is .Some(s) { m.setup = .Some(vst.Setup { channels: m.channels, ..s }) }
-                let fresh = same && !m.used
-                m.used = true
-                fresh
-            } ?? true
-            if !fresh {
-                start_engine(f.cell)
-                let _ = with_main(f.cell) { m => m.used = true }
-            }
+pub fn c_set_active(f: Face, on: u8) -> i32 needs { std.Unsafe, Code, Threads } {
+    if on != 0 {
+        // The host may have picked another channel count since it told us the sample rate.
+        let fresh = with_main(f.cell) { m =>
+            let same = m.setup is .Some(s) && s.channels == m.channels
+            if m.setup is .Some(s) { m.setup = .Some(vst.Setup { channels: m.channels, ..s }) }
+            let fresh = same && !m.used
+            m.used = true
+            fresh
+        } ?? true
+        if !fresh {
+            start_engine(f.cell)
+            let _ = with_main(f.cell) { m => m.used = true }
         }
-        OK
-    } }
+    }
+    OK
 }
 @c_fn("vst_c_set_processing") pub fn c_set_processing(f: Face, on: u8) -> i32 { OK }
 @c_fn("vst_c_sample_size") pub fn c_sample_size(f: Face, size: i32) -> i32 { if size == 0 { OK } else { FALSE } }
-@c_fn("vst_c_latency") pub fn c_latency(f: Face) -> u32 { provide { std.Unsafe } { with_main(f.cell) { m => m.latency } ?? 0 } }
+@c_fn("vst_c_latency") pub fn c_latency(f: Face) -> u32 {
+    provide { std.Unsafe } {
+        with_main(f.cell) { m =>
+            let late = m.board.with { b => b.late() }
+            m.latency = .Some(late)
+            late
+        } ?? 0
+    }
+}
+/// Tells the host if the plugin has become later or earlier than it knows. Only the host's main thread may,
+/// and a plugin has none of its own: this runs with every beat of an open window, and whenever the host
+/// reads or sets a parameter.
+pub fn tell_latency(cell: u64) needs { std.Unsafe, Host } {
+    let handler = with_main(cell) { m =>
+        let late = m.board.with { b => b.late() }
+        let .Some(known) = m.latency else { return 0u64 }
+        if m.handler == 0 || late == known { return 0 }
+        m.latency = .Some(late)
+        m.handler
+    } ?? 0
+    if handler != 0 { let _ = Host.id(method(handler, 6), handler, LATENCY_CHANGED) }
+}
 @c_fn("vst_c_tail") pub fn c_tail(f: Face) -> u32 {
     provide { std.Unsafe } {
         with_main(f.cell) { m => m.board.with { b => b.tail() } } ?? 0
@@ -380,52 +400,36 @@ priv fn report(cell: u64) needs { std.Unsafe, Code } {
 /// Everything `ProcessContext` can hold that [[vst.Transport]] shows.
 @c_fn("vst_c_context_needs") pub fn c_context_needs(f: Face) -> u32 { 4 | 8 | 64 | 128 | 1024 }
 
-@c_fn("vst_c_process") pub fn c_process(f: Face, d: ProcessData) -> i32 {
-    provide { std.Unsafe } { provide { Mem, Host, Code, Floats } {
-        if d.sample_size != 0 || d.frames < 0 { return BAD_ARGUMENT }
-        // It's the host's thread, so the host gets its own setting back afterwards.
-        let floats = skip_tiny_numbers()
-        let ok = std.hot.try_with_box_mut<Audio, bool>(peek<u64>(f.cell + AUDIO_AT)) { a => play(mut a, d, f.cell + SCRATCH_AT) }
-        restore_floats(floats)
-        if (ok ?? false) == false { pass_through(f.cell, d) }
-        OK
-    } }
-}
-
 // Sessions.
 
 priv const CHUNK: u64 = 4096
 
-@c_fn("vst_c_get_state") pub fn c_get_state(f: Face, stream: u64) -> i32 {
-    provide { std.Unsafe } { provide { Mem, Host } {
-        if stream == 0 { return BAD_ARGUMENT }
-        let .Some(data) = move with_main(f.cell) { m => m.board.with { b => vst.save_session(m.specs, b) } } else { return FAILED }
-        let p = Mem.calloc(bytes_of(data.len() + 8), bytes_of(1))
-        if p == 0 { return FAILED }
-        let bytes = data.view_of()
-        for i in 0..bytes.len() { poke<u8>(p + 8 + i, bytes[i]) }
-        let r = Host.bytes(method(stream, 4), stream, p + 8, bytes.len().to_i32(), p)
-        Mem.free(p)
-        r
-    } }
+pub fn c_get_state(f: Face, stream: u64) -> i32 needs { std.Unsafe, Mem, Host } {
+    if stream == 0 { return BAD_ARGUMENT }
+    let .Some(data) = move with_main(f.cell) { m => m.board.with { b => vst.save_session(m.specs, b) } } else { return FAILED }
+    let p = Mem.calloc(bytes_of(data.len() + 8), bytes_of(1))
+    if p == 0 { return FAILED }
+    let bytes = data.view_of()
+    for i in 0..bytes.len() { poke<u8>(p + 8 + i, bytes[i]) }
+    let r = Host.bytes(method(stream, 4), stream, p + 8, bytes.len().to_i32(), p)
+    Mem.free(p)
+    r
 }
-@c_fn("vst_c_set_state") pub fn c_set_state(f: Face, stream: u64) -> i32 {
-    provide { std.Unsafe } { provide { Mem, Host } {
-        if stream == 0 { return BAD_ARGUMENT }
-        let p = Mem.calloc(bytes_of(CHUNK + 8), bytes_of(1))
-        if p == 0 { return FAILED }
-        let data: Vec<u8> = []
-        loop {
-            poke<i32>(p, 0)
-            let _ = Host.bytes(method(stream, 3), stream, p + 8, CHUNK.to_i32(), p)
-            let n = peek<i32>(p)
-            if n <= 0 || data.len() > 16_000_000 { break }
-            for i in 0..n.to_u64() { data.push(peek<u8>(p + 8 + i)) }
-        }
-        Mem.free(p)
-        let known = with_main(f.cell) { m => m.board.with { b => vst.load_session(m.specs, b, data) } } ?? false
-        if known { OK } else { FALSE }
-    } }
+pub fn c_set_state(f: Face, stream: u64) -> i32 needs { std.Unsafe, Mem, Host } {
+    if stream == 0 { return BAD_ARGUMENT }
+    let p = Mem.calloc(bytes_of(CHUNK + 8), bytes_of(1))
+    if p == 0 { return FAILED }
+    let data: Vec<u8> = []
+    loop {
+        poke<i32>(p, 0)
+        let _ = Host.bytes(method(stream, 3), stream, p + 8, CHUNK.to_i32(), p)
+        let n = peek<i32>(p)
+        if n <= 0 || data.len() > 16_000_000 { break }
+        for i in 0..n.to_u64() { data.push(peek<u8>(p + 8 + i)) }
+    }
+    Mem.free(p)
+    let known = with_main(f.cell) { m => m.board.with { b => vst.load_session(m.specs, b, data) } } ?? false
+    if known { OK } else { FALSE }
 }
 /// The controller half of the same object already has the state.
 @c_fn("vst_c_component_state") pub fn c_component_state(f: Face, stream: u64) -> i32 { OK }
@@ -435,92 +439,89 @@ priv const CHUNK: u64 = 4096
 @derive(Copy)
 priv enum Knob { Own { index: u64 }, Bypass, Preset, Controller { number: u32 } }
 
+/// How many parameters stand for controllers.
+priv fn controllers(m: Main) -> u64 { if !m.notes { 0 } else if m.info.controllers { 16 * ALL_CONTROLLERS.to_u64() } else { CONTROLLERS.len() } }
+
 priv fn knob(specs: [vst.ParamSpec], id: u32) -> Option<Knob> {
     if id == BYPASS_ID { return .Some(.Bypass) }
     if id == vst.PRESET_ID { return .Some(.Preset) }
-    if id >= CONTROLLER_ID && id < CONTROLLER_ID + 130 { return .Some(.Controller { number: id - CONTROLLER_ID }) }
+    if controller_of(id) is .Some((number, _)) { return .Some(.Controller { number }) }
     for i in 0..specs.len() { if specs[i].id == id { return .Some(.Own { index: i }) } }
     .None
 }
 
 @c_fn("vst_c_param_count") pub fn c_param_count(f: Face) -> i32 {
-    provide { std.Unsafe } { with_main(f.cell) { m => (m.specs.len() + 1 + (if m.board.with({ b => b.presets().len() }) > 0 { 1 } else { 0 }) + (if m.notes { CONTROLLERS.len() } else { 0 })).to_i32() } ?? 0 }
+    provide { std.Unsafe } { with_main(f.cell) { m => (m.specs.len() + 1 + (if m.board.with({ b => b.presets().len() }) > 0 { 1 } else { 0 }) + controllers(m)).to_i32() } ?? 0 }
 }
 priv struct Shown { id: u32, name: str, steps: i32, start: f64, flags: i32 }
 
-@c_fn("vst_c_param_info") pub fn c_param_info(f: Face, index: i32, out: u64) -> i32 {
-    provide { std.Unsafe } {
-        if index < 0 || out == 0 { return BAD_ARGUMENT }
-        let i = index.to_u64()
-        let found = with_main<Option<Shown>>(f.cell) { m =>
-            if i < m.specs.len() {
-                let s = m.specs[i]
-                let list = if s.kind is .Choice { IS_LIST } else { 0 }
-                return .Some(Shown { id: s.id, name: s.name.clone(), steps: s.steps().to_i32(), start: s.normal(s.default), flags: AUTOMATABLE | list })
-            }
-            if i == m.specs.len() { return .Some(Shown { id: BYPASS_ID, name: "Bypass", steps: 1, start: 0.0, flags: AUTOMATABLE | IS_BYPASS }) }
-            let k = i - m.specs.len() - 1
-            let presets = m.board.with { b => b.presets().len() }
-            if presets > 0 {
-                if k == 0 { return .Some(Shown { id: vst.PRESET_ID, name: "Preset", steps: (presets - 1).to_i32(), start: 0.0, flags: AUTOMATABLE | IS_LIST | IS_PROGRAM }) }
-                k -= 1
-            }
-            if !m.notes || k >= CONTROLLERS.len() { return .None }
-            let number = CONTROLLERS[k]
-            .Some(Shown { id: CONTROLLER_ID + number, name: "MIDI $number", steps: 0, start: if number == 129 { 0.5 } else { 0.0 }, flags: IS_HIDDEN })
+pub fn c_param_info(f: Face, index: i32, out: u64) -> i32 needs { std.Unsafe } {
+    if index < 0 || out == 0 { return BAD_ARGUMENT }
+    let i = index.to_u64()
+    let found = with_main<Option<Shown>>(f.cell) { m =>
+        if i < m.specs.len() {
+            let s = m.specs[i]
+            let list = if s.kind is .Choice { IS_LIST } else { 0 }
+            return .Some(Shown { id: s.id, name: s.name.clone(), steps: s.steps().to_i32(), start: s.normal(s.default), flags: AUTOMATABLE | list })
         }
-        let .Some(.Some(s)) = move found else { return BAD_ARGUMENT }
-        poke<u32>(out, s.id)
-        poke_wide(out + 4, 128, s.name)
-        poke_wide(out + 260, 128, s.name)
-        poke_wide(out + 516, 128, "")
-        poke<i32>(out + 772, s.steps)
-        poke<f64>(out + 776, s.start)
-        poke<i32>(out + 784, 0)
-        poke<i32>(out + 788, s.flags)
-        OK
+        if i == m.specs.len() { return .Some(Shown { id: BYPASS_ID, name: "Bypass", steps: 1, start: 0.0, flags: AUTOMATABLE | IS_BYPASS }) }
+        let k = i - m.specs.len() - 1
+        let presets = m.board.with { b => b.presets().len() }
+        if presets > 0 {
+            if k == 0 { return .Some(Shown { id: vst.PRESET_ID, name: "Preset", steps: (presets - 1).to_i32(), start: 0.0, flags: AUTOMATABLE | IS_LIST | IS_PROGRAM }) }
+            k -= 1
+        }
+        if k >= controllers(m) { return .None }
+        let (number, channel) = if m.info.controllers { ((k % ALL_CONTROLLERS.to_u64()).to_u32(), (k / ALL_CONTROLLERS.to_u64()).to_u32()) } else { (CONTROLLERS[k], 0u32) }
+        .Some(Shown { id: controller_id(number, channel), name: if channel == 0 { "MIDI $number" } else { "MIDI $number, channel ${channel + 1}" }, steps: 0, start: if number == 129 { 0.5 } else { 0.0 }, flags: IS_HIDDEN })
     }
+    let .Some(.Some(s)) = move found else { return BAD_ARGUMENT }
+    poke<u32>(out, s.id)
+    poke_wide(out + 4, 128, s.name)
+    poke_wide(out + 260, 128, s.name)
+    poke_wide(out + 516, 128, "")
+    poke<i32>(out + 772, s.steps)
+    poke<f64>(out + 776, s.start)
+    poke<i32>(out + 784, 0)
+    poke<i32>(out + 788, s.flags)
+    OK
 }
-@c_fn("vst_c_param_show") pub fn c_param_show(f: Face, id: u32, x: f64, out: u64) -> i32 {
-    provide { std.Unsafe } {
-        let text = with_main<Option<str>>(f.cell) { m =>
-            match knob(m.specs, id) {
-                .Some(.Own { index }) => .Some(m.specs[index].show(m.specs[index].plain(x)))
-                .Some(.Bypass) => .Some(if x > 0.5 { "On" } else { "Off" })
-                .Some(.Preset) => {
-                    let names = m.board.with { b => b.presets() }
-                    if names.is_empty() { .None } else { .Some(names[(x.clamp(0.0, 1.0) * (names.len() - 1).to_f64() + 0.5).to_u64()].clone()) }
-                }
-                .Some(.Controller { .. }) => .Some(vst.fixed(x * 127.0, 0))
-                .None => .None
+pub fn c_param_show(f: Face, id: u32, x: f64, out: u64) -> i32 needs { std.Unsafe } {
+    let text = with_main<Option<str>>(f.cell) { m =>
+        match knob(m.specs, id) {
+            .Some(.Own { index }) => .Some(m.specs[index].show(m.specs[index].plain(x)))
+            .Some(.Bypass) => .Some(if x > 0.5 { "On" } else { "Off" })
+            .Some(.Preset) => {
+                let names = m.board.with { b => b.presets() }
+                if names.is_empty() { .None } else { .Some(names[(x.clamp(0.0, 1.0) * (names.len() - 1).to_f64() + 0.5).to_u64()].clone()) }
             }
+            .Some(.Controller { .. }) => .Some(vst.fixed(x * 127.0, 0))
+            .None => .None
         }
-        let .Some(.Some(t)) = move text else { return BAD_ARGUMENT }
-        poke_wide(out, 128, t)
-        OK
     }
+    let .Some(.Some(t)) = move text else { return BAD_ARGUMENT }
+    poke_wide(out, 128, t)
+    OK
 }
-@c_fn("vst_c_param_read") pub fn c_param_read(f: Face, id: u32, text: u64, out: u64) -> i32 {
-    provide { std.Unsafe } {
-        if text == 0 || out == 0 { return BAD_ARGUMENT }
-        let said = peek_wide(text)
-        let x = with_main<Option<f64>>(f.cell) { m =>
-            match knob(m.specs, id) {
-                .Some(.Own { index }) => if m.specs[index].read(said) is .Some(plain) { .Some(m.specs[index].normal(plain)) } else { .None }
-                .Some(.Preset) => {
-                    let names = m.board.with { b => b.presets() }
-                    for i in 0..names.len() { if names[i] == said { return .Some(i.to_f64() / (names.len() - 1).to_f64()) } }
-                    .None
-                }
-                .Some(.Bypass) => .Some(if said == "On" || said == "on" || said == "1" { 1.0 } else { 0.0 })
-                .Some(.Controller { .. }) => try { .Some(std.num.parse_f64(said)? / 127.0) } catch { std.Malformed { .. } => .None }
-                .None => .None
+pub fn c_param_read(f: Face, id: u32, text: u64, out: u64) -> i32 needs { std.Unsafe } {
+    if text == 0 || out == 0 { return BAD_ARGUMENT }
+    let said = peek_wide(text)
+    let x = with_main<Option<f64>>(f.cell) { m =>
+        match knob(m.specs, id) {
+            .Some(.Own { index }) => if m.specs[index].read(said) is .Some(plain) { .Some(m.specs[index].normal(plain)) } else { .None }
+            .Some(.Preset) => {
+                let names = m.board.with { b => b.presets() }
+                for i in 0..names.len() { if names[i] == said { return .Some(i.to_f64() / (names.len() - 1).to_f64()) } }
+                .None
             }
+            .Some(.Bypass) => .Some(if said == "On" || said == "on" || said == "1" { 1.0 } else { 0.0 })
+            .Some(.Controller { .. }) => try { .Some(std.num.parse_f64(said)? / 127.0) } catch { std.Malformed { .. } => .None }
+            .None => .None
         }
-        let .Some(.Some(n)) = x else { return FALSE }
-        poke<f64>(out, n)
-        OK
     }
+    let .Some(.Some(n)) = x else { return FALSE }
+    poke<f64>(out, n)
+    OK
 }
 @c_fn("vst_c_to_plain") pub fn c_to_plain(f: Face, id: u32, x: f64) -> f64 {
     provide { std.Unsafe } {
@@ -533,7 +534,8 @@ priv struct Shown { id: u32, name: str, steps: i32, start: f64, flags: i32 }
     }
 }
 @c_fn("vst_c_get_param") pub fn c_get_param(f: Face, id: u32) -> f64 {
-    provide { std.Unsafe } {
+    provide { std.Unsafe } { provide { Host } {
+        tell_latency(f.cell)
         with_main(f.cell) { m =>
             match knob(m.specs, id) {
                 .Some(.Own { index }) => m.board.with { b => b.get(index) }
@@ -543,85 +545,80 @@ priv struct Shown { id: u32, name: str, steps: i32, start: f64, flags: i32 }
                 .None => 0.0
             }
         } ?? 0.0
-    }
-}
-@c_fn("vst_c_set_param") pub fn c_set_param(f: Face, id: u32, x: f64) -> i32 {
-    provide { std.Unsafe } { provide { Host } {
-        if id == vst.PRESET_ID {
-            let handler = with_main(f.cell) { m =>
-                let .Some(k) = m.board.with { b => b.other_preset(x) } else { return 0u64 }
-                m.board.with { b => b.load_preset(k) }
-                m.handler
-            } ?? 0
-            // Every other parameter moved, and the host shows them.
-            if handler != 0 { let _ = Host.id(method(handler, 6), handler, 4) }
-            return OK
-        }
-        with_main(f.cell) { m =>
-            match knob(m.specs, id) {
-                .Some(.Own { index }) => m.board.with { b => b.set(index, x.clamp(0.0, 1.0)) }
-                .Some(.Bypass) => m.board.with { b => b.set_bypassed(x > 0.5) }
-                .Some(.Controller { .. }) | .Some(.Preset) => {}
-                .None => return BAD_ARGUMENT
-            }
-            OK
-        } ?? FAILED
     } }
 }
-@c_fn("vst_c_midi_map") pub fn c_midi_map(f: Face, bus: i32, channel: i16, number: i16, out: u64) -> i32 {
-    provide { std.Unsafe } {
-        if bus != 0 || number < 0 || out == 0 { return FALSE }
-        for n in CONTROLLERS {
-            if n == number.to_u32() { poke<u32>(out, CONTROLLER_ID + n); return OK }
-        }
-        FALSE
+pub fn c_set_param(f: Face, id: u32, x: f64) -> i32 needs { std.Unsafe, Host } {
+    tell_latency(f.cell)
+    if id == vst.PRESET_ID {
+        let handler = with_main(f.cell) { m =>
+            let .Some(k) = m.board.with { b => b.other_preset(x) } else { return 0u64 }
+            m.board.with { b => b.load_preset(k) }
+            m.handler
+        } ?? 0
+        // Every other parameter moved, and the host shows them.
+        if handler != 0 { let _ = Host.id(method(handler, 6), handler, 4) }
+        return OK
     }
+    with_main(f.cell) { m =>
+        match knob(m.specs, id) {
+            .Some(.Own { index }) => m.board.with { b => b.set(index, x.clamp(0.0, 1.0)) }
+            .Some(.Bypass) => m.board.with { b => b.set_bypassed(x > 0.5) }
+            .Some(.Controller { .. }) | .Some(.Preset) => {}
+            .None => return BAD_ARGUMENT
+        }
+        OK
+    } ?? FAILED
+}
+pub fn c_midi_map(f: Face, bus: i32, channel: i16, number: i16, out: u64) -> i32 needs { std.Unsafe } {
+    if bus != 0 || channel < 0 || channel > 15 || number < 0 || out == 0 { return FALSE }
+    // Every channel has its own if the plugin wants to know, and shares the first one's otherwise.
+    if (with_main(f.cell) { m => m.info.controllers }) ?? false {
+        if number.to_u32() >= ALL_CONTROLLERS { return FALSE }
+        poke<u32>(out, controller_id(number.to_u32(), channel.to_u32()))
+        return OK
+    }
+    for n in CONTROLLERS {
+        if n == number.to_u32() { poke<u32>(out, CONTROLLER_ID + n); return OK }
+    }
+    FALSE
 }
 
 // Bending one note: the host's "note expression", with tuning as its only kind.
 
 @c_fn("vst_c_bend_count") pub fn c_bend_count(f: Face, bus: i32, channel: i16) -> i32 { if bus == 0 { 1 } else { 0 } }
-@c_fn("vst_c_bend_info") pub fn c_bend_info(f: Face, bus: i32, channel: i16, index: i32, out: u64) -> i32 {
-    provide { std.Unsafe } {
-        if bus != 0 || index != 0 || out == 0 { return BAD_ARGUMENT }
-        poke<u32>(out, TUNING)
-        poke_wide(out + 4, 128, "Tuning")
-        poke_wide(out + 260, 128, "Tun")
-        poke_wide(out + 516, 128, "st")
-        poke<i32>(out + 772, -1)
-        poke<f64>(out + 776, 0.5)
-        poke<f64>(out + 784, 0.0)
-        poke<f64>(out + 792, 1.0)
-        poke<i32>(out + 800, 0)
-        poke<u32>(out + 808, 0)
-        // It goes both ways.
-        poke<i32>(out + 812, 1)
-        OK
-    }
+pub fn c_bend_info(f: Face, bus: i32, channel: i16, index: i32, out: u64) -> i32 needs { std.Unsafe } {
+    if bus != 0 || index != 0 || out == 0 { return BAD_ARGUMENT }
+    poke<u32>(out, TUNING)
+    poke_wide(out + 4, 128, "Tuning")
+    poke_wide(out + 260, 128, "Tun")
+    poke_wide(out + 516, 128, "st")
+    poke<i32>(out + 772, -1)
+    poke<f64>(out + 776, 0.5)
+    poke<f64>(out + 784, 0.0)
+    poke<f64>(out + 792, 1.0)
+    poke<i32>(out + 800, 0)
+    poke<u32>(out + 808, 0)
+    // It goes both ways.
+    poke<i32>(out + 812, 1)
+    OK
 }
-@c_fn("vst_c_bend_show") pub fn c_bend_show(f: Face, bus: i32, channel: i16, kind: u32, x: f64, out: u64) -> i32 {
-    provide { std.Unsafe } {
-        if bus != 0 || kind != TUNING || out == 0 { return BAD_ARGUMENT }
-        poke_wide(out, 128, vst.fixed(240.0 * (x - 0.5), 2))
-        OK
-    }
+pub fn c_bend_show(f: Face, bus: i32, channel: i16, kind: u32, x: f64, out: u64) -> i32 needs { std.Unsafe } {
+    if bus != 0 || kind != TUNING || out == 0 { return BAD_ARGUMENT }
+    poke_wide(out, 128, vst.fixed(240.0 * (x - 0.5), 2))
+    OK
 }
-@c_fn("vst_c_bend_read") pub fn c_bend_read(f: Face, bus: i32, channel: i16, kind: u32, text: u64, out: u64) -> i32 {
-    provide { std.Unsafe } {
-        if bus != 0 || kind != TUNING || text == 0 || out == 0 { return BAD_ARGUMENT }
-        let x = try { std.num.parse_f64(peek_wide(text).trim())? } catch { std.Malformed { .. } => return FALSE }
-        poke<f64>(out, (x / 240.0 + 0.5).clamp(0.0, 1.0))
-        OK
-    }
+pub fn c_bend_read(f: Face, bus: i32, channel: i16, kind: u32, text: u64, out: u64) -> i32 needs { std.Unsafe } {
+    if bus != 0 || kind != TUNING || text == 0 || out == 0 { return BAD_ARGUMENT }
+    let x = try { std.num.parse_f64(peek_wide(text).trim())? } catch { std.Malformed { .. } => return FALSE }
+    poke<f64>(out, (x / 240.0 + 0.5).clamp(0.0, 1.0))
+    OK
 }
 /// Moving a finger sideways on a key bends it. Pressing arrives as [[vst.Event]]`.NotePressure` anyway.
-@c_fn("vst_c_physical") pub fn c_physical(f: Face, bus: i32, channel: i16, list: u64) -> i32 {
-    provide { std.Unsafe } {
-        if bus != 0 || list == 0 { return BAD_ARGUMENT }
-        let map = peek<u64>(list + 8)
-        for i in 0..peek<u32>(list).to_u64() { poke<u32>(map + 8 * i + 4, if peek<u32>(map + 8 * i) == 0 { TUNING } else { std.u32.MAX }) }
-        OK
-    }
+pub fn c_physical(f: Face, bus: i32, channel: i16, list: u64) -> i32 needs { std.Unsafe } {
+    if bus != 0 || list == 0 { return BAD_ARGUMENT }
+    let map = peek<u64>(list + 8)
+    for i in 0..peek<u32>(list).to_u64() { poke<u32>(map + 8 * i + 4, if peek<u32>(map + 8 * i) == 0 { TUNING } else { std.u32.MAX }) }
+    OK
 }
 
 // Presets: one unit, with one list of programs.
@@ -633,32 +630,26 @@ priv fn preset_names(cell: u64) -> Vec<str> needs { std.Unsafe } { move with_mai
 @c_fn("vst_c_one") pub fn c_one(f: Face) -> i32 { 1 }
 @c_fn("vst_c_zero") pub fn c_zero(f: Face) -> i32 { 0 }
 @c_fn("vst_c_list_count") pub fn c_list_count(f: Face) -> i32 { 1 }
-@c_fn("vst_c_unit_info") pub fn c_unit_info(f: Face, index: i32, out: u64) -> i32 {
-    provide { std.Unsafe } {
-        if index != 0 || out == 0 { return BAD_ARGUMENT }
-        poke<i32>(out, 0)
-        poke<i32>(out + 4, -1)
-        poke_wide(out + 8, 128, "Root")
-        poke<i32>(out + 264, LIST)
-        OK
-    }
+pub fn c_unit_info(f: Face, index: i32, out: u64) -> i32 needs { std.Unsafe } {
+    if index != 0 || out == 0 { return BAD_ARGUMENT }
+    poke<i32>(out, 0)
+    poke<i32>(out + 4, -1)
+    poke_wide(out + 8, 128, "Root")
+    poke<i32>(out + 264, LIST)
+    OK
 }
-@c_fn("vst_c_list_info") pub fn c_list_info(f: Face, index: i32, out: u64) -> i32 {
-    provide { std.Unsafe } {
-        if index != 0 || out == 0 { return BAD_ARGUMENT }
-        poke<i32>(out, LIST)
-        poke_wide(out + 4, 128, "Presets")
-        poke<i32>(out + 260, preset_names(f.cell).len().to_i32())
-        OK
-    }
+pub fn c_list_info(f: Face, index: i32, out: u64) -> i32 needs { std.Unsafe } {
+    if index != 0 || out == 0 { return BAD_ARGUMENT }
+    poke<i32>(out, LIST)
+    poke_wide(out + 4, 128, "Presets")
+    poke<i32>(out + 260, preset_names(f.cell).len().to_i32())
+    OK
 }
-@c_fn("vst_c_preset_name") pub fn c_preset_name(f: Face, list: i32, index: i32, out: u64) -> i32 {
-    provide { std.Unsafe } {
-        let names = preset_names(f.cell)
-        if list != LIST || out == 0 || index < 0 || index.to_u64() >= names.len() { return BAD_ARGUMENT }
-        poke_wide(out, 128, names[index.to_u64()])
-        OK
-    }
+pub fn c_preset_name(f: Face, list: i32, index: i32, out: u64) -> i32 needs { std.Unsafe } {
+    let names = preset_names(f.cell)
+    if list != LIST || out == 0 || index < 0 || index.to_u64() >= names.len() { return BAD_ARGUMENT }
+    poke_wide(out, 128, names[index.to_u64()])
+    OK
 }
 @c_fn("vst_c_preset_about") pub fn c_preset_about(f: Face, list: i32, index: i32, what: u64, out: u64) -> i32 { FALSE }
 @c_fn("vst_c_no_pitches") pub fn c_no_pitches(f: Face, list: i32, index: i32) -> i32 { FALSE }
@@ -678,8 +669,8 @@ priv fn swap_handler(cell: u64, new: u64) needs { std.Unsafe, Host } {
     } ?? 0
     if old != 0 { let _ = Host.unary(method(old, 2), old) }
 }
-@c_fn("vst_c_set_handler") pub fn c_set_handler(f: Face, handler: u64) -> i32 {
-    provide { std.Unsafe } { provide { Host } { swap_handler(f.cell, handler) } }
+pub fn c_set_handler(f: Face, handler: u64) -> i32 needs { std.Unsafe, Host } {
+    swap_handler(f.cell, handler)
     OK
 }
 @c_fn("vst_c_create_view") pub fn c_create_view(f: Face, name: u64) -> u64 {

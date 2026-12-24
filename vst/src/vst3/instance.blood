@@ -33,8 +33,11 @@ pub linear struct Main {
     plugin: u32
     info: vst.Info
     specs: Vec<vst.ParamSpec>
-    /// How many channels the main input and output have.
+    /// How many channels the main output has, the main input and the sidechain. The input may be mono where
+    /// the output is stereo: the plugin then has the same on both sides to start from.
     channels: u64
+    heard: u64
+    beside: u64
     side: bool
     effect: bool
     /// Whether it hears notes.
@@ -42,7 +45,8 @@ pub linear struct Main {
     setup: Option<vst.Setup>
     /// The host's IComponentHandler, held.
     handler: u64
-    latency: u32
+    /// The latency the host knows of, once it has asked.
+    latency: Option<u32>
     /// Whether the engine has played since it was started.
     used: bool
     /// The thread that makes sounds, and the handle to what it works on.
@@ -56,6 +60,7 @@ pub linear struct Audio {
     ids: Vec<u32>
     effect: bool
     sends_notes: bool
+    controllers: bool
     setup: vst.Setup
     engine: u64
     stage: u64
