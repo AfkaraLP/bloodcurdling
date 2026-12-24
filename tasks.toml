@@ -8,7 +8,14 @@ silent = "stdout"
 dir = "{{vars.framework}}/tool"
 sources = ["package.blood", "package.lock", "src/*.blood"]
 outputs = ["../.cache/bin/bloodcurdling{% if os() == 'windows' %}.exe{% endif %}"]
-run = "echo Compiling the tool behind these commands... >&2 && blood pkg fetch && blood build tool.main --dev -o ../.cache/bin/bloodcurdling{% if os() == 'windows' %}.exe{% endif %}"
+# The clang in mise.toml has to be told where its own C library is, as `Desk.blood` in tool/src/compiler.blood says.
+run = '''
+echo "Compiling the tool behind these commands..." >&2
+own="$(dirname "$(dirname "$(readlink -f "$(command -v clang)")")")/x86_64-conda-linux-gnu/sysroot"
+if [ -d "$own" ] && [ -z "$CCC_OVERRIDE_OPTIONS" ]; then export CCC_OVERRIDE_OPTIONS="# +--sysroot=$own"; fi
+blood pkg fetch && blood build tool.main --dev -o ../.cache/bin/bloodcurdling
+'''
+run_windows = "echo Compiling the tool behind these commands... >&2 && blood pkg fetch && blood build tool.main --dev -o ../.cache/bin/bloodcurdling.exe"
 
 [new]
 description = "Start a plugin: mise run new tape_echo [effect|instrument]"
