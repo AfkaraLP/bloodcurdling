@@ -1,0 +1,74 @@
+/// The parts plugins are made of. Everything is pure, nothing allocates outside `new`, and
+/// everything works on one sample of one channel at a time, so keep one of each per channel.
+namespace dsp
+
+/// Decibels to a factor: `0` is `1.0` and `-6` is about `0.5`.
+@inline
+pub fn gain(db: f32) -> f32 { exp2(db * 0.166_096_4) }
+
+/// A factor to decibels: `1.0` is `0`. Silence is -120.
+@inline
+pub fn decibels(gain: f32) -> f32 { log2(gain.abs().max(0.000_001)) * 6.020_6 }
+
+/// The frequency of a MIDI note, in Hz. 69 is A4, 440 Hz. Fractions are fine.
+@inline
+pub fn note_hz(note: f32) -> f32 { 440.0 * exp2((note - 69.0) / 12.0) }
+
+/// The left and the right of a sound at `place`, from -1 (left) to 1 (right). Equally loud everywhere,
+/// and 1 on both sides in the middle.
+@inline
+pub fn pan(place: f32) -> (f32, f32) {
+    let turn = (place.clamp(-1.0, 1.0) + 1.0) * 0.125
+    (sine(turn + 0.25) * 1.414_213_6, sine(turn) * 1.414_213_6)
+}
+
+/// Between `a` and `b`: 0 is `a` and 1 is `b`.
+@inline
+pub fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// Bends smoothly to ±1, and leaves quiet sound alone. A close match for `tanh`, many times faster.
+@inline
+pub fn soft_clip(x: f32) -> f32 {
+    let v = x.clamp(-3.0, 3.0)
+    v * (27.0 + v * v) / (27.0 + 9.0 * v * v)
+}
+
+/// Follows a target smoothly, so that a knob or a gate doesn't click.
+/// For a delay in frames, which is a large number that has to be exact, use [[Glide]].
+@derive(Copy)
+pub struct Smooth { priv now: f32, priv keep: f32 }
+/// Covers most of the way in `seconds`, starting at `start`.
+pub fn Smooth.new(rate: f32, seconds: f32, start: f32) -> Smooth { Smooth { now: start, keep: keep_for(rate, seconds) } }
+@inline
+pub fn Smooth.next(mut s: Smooth, target: f32) -> f32 {
+    s.now = target + (s.now - target) * s.keep
+    // Lands on the target, instead of creeping up on it forever.
+    if (s.now - target).abs() < 0.000_01 { s.now = target }
+    s.now
+}
+@inline pub fn Smooth.value(s: Smooth) -> f32 { s.now }
+
+/// How much of the distance is left after one frame, if a third of it is left after `seconds`.
+pub fn keep_for(rate: f32, seconds: f32) -> f32 { if seconds * rate <= 0.0 { 0.0 } else { (-1.0 / (seconds * rate)).exp() } }
+
+/// Tracks how loud something is: up in `attack` seconds, down in `release`.
+@derive(Copy)
+pub struct Follower { priv level: f32, priv up: f32, priv down: f32 }
+pub fn Follower.new(rate: f32, attack: f32, release: f32) -> Follower {
+    Follower { level: 0.0, up: keep_for(rate, attack), down: keep_for(rate, release) }
+}
+/// Changes the times without a jump.
+pub fn Follower.set(mut f: Follower, rate: f32, attack: f32, release: f32) {
+    f.up = keep_for(rate, attack)
+    f.down = keep_for(rate, release)
+}
+/// The level now, without taking a sample.
+@inline pub fn Follower.value(f: Follower) -> f32 { f.level }
+/// Takes a sample, or a level that's already positive, and returns the level now.
+@inline
+pub fn Follower.next(mut f: Follower, x: f32) -> f32 {
+    let target = x.abs()
+    let keep = if target > f.level { f.up } else { f.down }
+    f.level = target + (f.level - target) * keep
+    f.level
+}

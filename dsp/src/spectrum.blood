@@ -1,0 +1,226 @@
+/// Sound as frequencies.
+namespace dsp
+
+/// The Fourier transform of `size` complex numbers, a power of two. Sound isn't complex: for that,
+/// [[RealFft]] takes half the time.
+pub struct Fft {
+    priv size: u64
+    /// The turns for each round, one after the other: 1 number, then 2, 4 and so on.
+    priv cos: Vec<f32>
+    priv sin: Vec<f32>
+    priv swap: Vec<u64>
+}
+
+pub fn Fft.new(size: u64) -> Fft requires size >= 2 && size & (size - 1) == 0 {
+    let bits: u64 = 0
+    while (1u64 << bits) < size { bits += 1 }
+    let swap: Vec<u64> = Vec.with_capacity(size)
+    for i in 0..size {
+        let back: u64 = 0
+        for b in 0..bits { if (i >> b) & 1 == 1 { back = back | (1u64 << (bits - 1 - b)) } }
+        swap.push(back)
+    }
+    let cos: Vec<f32> = Vec.with_capacity(size)
+    let sin: Vec<f32> = Vec.with_capacity(size)
+    let half: u64 = 1
+    while half < size {
+        for k in 0..half {
+            let angle = std.f64.PI * k.to_f64() / half.to_f64()
+            cos.push(angle.cos().to_f32())
+            sin.push(angle.sin().to_f32())
+        }
+        half *= 2
+    }
+    Fft { size, cos: move cos, sin: move sin, swap: move swap }
+}
+/// Turns samples into frequencies, in place: number `k` is `k * rate / size` hertz.
+pub fn Fft.forward(f: Fft, mut re: Vec<f32>, mut im: Vec<f32>) requires re.len() == f.size && im.len() == f.size { f.turn(mut re, mut im) }
+/// Turns frequencies back into samples.
+pub fn Fft.backward(f: Fft, mut re: Vec<f32>, mut im: Vec<f32>) requires re.len() == f.size && im.len() == f.size {
+    // Going back is going forward with the two parts swapped.
+    f.turn(mut im, mut re)
+    let scale = 1.0 / f.size.to_f32()
+    for i in 0..f.size { re[i] *= scale; im[i] *= scale }
+}
+priv fn Fft.turn(f: Fft, mut re: Vec<f32>, mut im: Vec<f32>) {
+    for i in 0..f.size {
+        let j = f.swap[i]
+        if j > i {
+            let (a, b) = (re[i], im[i])
+            re[i] = re[j]
+            im[i] = im[j]
+            re[j] = a
+            im[j] = b
+        }
+    }
+    let half: u64 = 1
+    while half < f.size {
+        // Where this round's turns start.
+        let turns = half - 1
+        let at: u64 = 0
+        while at < f.size {
+            let k: u64 = 0
+            // Loading from eight numbers and not from the whole list makes no difference to the
+            // processor. But the compiler copies what `load_slice` and `store_slice` are given when it
+            // plays a plugin to prove it, and would run out of memory.
+            while k + 8 <= half {
+                let (c, s) = (std.simd.f32x8.load_slice(f.cos[turns + k..turns + k + 8], 0), std.simd.f32x8.load_slice(f.sin[turns + k..turns + k + 8], 0))
+                let (i, j) = (at + k, at + k + half)
+                let (ar, ai) = (std.simd.f32x8.load_slice(re[i..i + 8], 0), std.simd.f32x8.load_slice(im[i..i + 8], 0))
+                let (br, bi) = (std.simd.f32x8.load_slice(re[j..j + 8], 0), std.simd.f32x8.load_slice(im[j..j + 8], 0))
+                let x = br.fma(c, bi * s)
+                let y = bi * c - br * s
+                let (p, q) = ((ar + x).to_array(), (ai + y).to_array())
+                let (u, v) = ((ar - x).to_array(), (ai - y).to_array())
+                for m in 0..8 { re[i + m] = p[m] }
+                for m in 0..8 { im[i + m] = q[m] }
+                for m in 0..8 { re[j + m] = u[m] }
+                for m in 0..8 { im[j + m] = v[m] }
+                k += 8
+            }
+            while k < half {
+                let (c, s) = (f.cos[turns + k], f.sin[turns + k])
+                let (i, j) = (at + k, at + k + half)
+                let x = re[j] * c + im[j] * s
+                let y = im[j] * c - re[j] * s
+                re[j] = re[i] - x
+                im[j] = im[i] - y
+                re[i] += x
+                im[i] += y
+                k += 1
+            }
+            at += 2 * half
+        }
+        half *= 2
+    }
+}
+
+/// The frequencies of a moment of sound, from 0 Hz at place 0 to half the rate at the last one.
+pub struct Bins { pub re: Vec<f32>, pub im: Vec<f32> }
+/// How strong frequency number `k` is.
+@inline pub fn Bins.size(b: Bins, k: u64) -> f32 { (b.re[k] * b.re[k] + b.im[k] * b.im[k]).sqrt() }
+/// Makes it `gain` times as strong.
+@inline pub fn Bins.scale(mut b: Bins, k: u64, gain: f32) { b.re[k] *= gain; b.im[k] *= gain }
+
+pub fn Bins.new(size: u64) -> Bins { Bins { re: Vec.filled(size / 2 + 1, 0.0), im: Vec.filled(size / 2 + 1, 0.0) } }
+
+/// The Fourier transform of `size` samples, a power of two from 4.
+///
+/// Nothing is scaled on the way there: a sine of level 1 in the middle of a bin has the size
+/// `size / 2`, and a steady 1 has `size` in bin 0. A window lowers both by its average, a half for
+/// Hann's. On the way back it's divided by `size`, so that both ways together change nothing.
+pub struct RealFft { priv half: Fft, priv cos: Vec<f32>, priv sin: Vec<f32>, priv re: Vec<f32>, priv im: Vec<f32> }
+pub fn RealFft.new(size: u64) -> RealFft requires size >= 4 && size & (size - 1) == 0 {
+    let n = size / 2
+    let angle = std.f64.PI / n.to_f64()
+    RealFft {
+        half: Fft.new(n), cos: [(k.to_f64() * angle).cos().to_f32() for k in 0..=n], sin: [(k.to_f64() * angle).sin().to_f32() for k in 0..=n]
+        re: Vec.filled(n, 0.0), im: Vec.filled(n, 0.0)
+    }
+}
+/// Turns samples into frequencies: number `k` is `k * rate / size` hertz.
+pub fn RealFft.forward(mut f: RealFft, xs: [f32], mut bins: Bins) requires xs.len() == 2 * f.re.len() && bins.re.len() == f.re.len() + 1 && bins.im.len() == bins.re.len() {
+    let n = f.re.len()
+    // Two samples pass as one complex number, and are told apart afterwards.
+    for i in 0..n { f.re[i] = xs[2 * i]; f.im[i] = xs[2 * i + 1] }
+    f.half.forward(mut f.re, mut f.im)
+    for k in 0..=n {
+        let (i, j) = (k & (n - 1), (n - k) & (n - 1))
+        let (er, ei) = ((f.re[i] + f.re[j]) * 0.5, (f.im[i] - f.im[j]) * 0.5)
+        let (or, oi) = ((f.im[i] + f.im[j]) * 0.5, (f.re[j] - f.re[i]) * 0.5)
+        bins.re[k] = er + or * f.cos[k] + oi * f.sin[k]
+        bins.im[k] = ei + oi * f.cos[k] - or * f.sin[k]
+    }
+}
+/// Turns frequencies back into samples.
+pub fn RealFft.backward(mut f: RealFft, bins: Bins, mut xs: Vec<f32>) requires xs.len() == 2 * f.re.len() && bins.re.len() == f.re.len() + 1 && bins.im.len() == bins.re.len() {
+    let n = f.re.len()
+    for k in 0..n {
+        let j = n - k
+        // The first and the last are real for any sound, whatever was done to them.
+        let (ai, bi) = if k == 0 { (0.0f32, 0.0f32) } else { (bins.im[k], bins.im[j]) }
+        let (er, ei) = ((bins.re[k] + bins.re[j]) * 0.5, (ai - bi) * 0.5)
+        let (dr, di) = ((bins.re[k] - bins.re[j]) * 0.5, (ai + bi) * 0.5)
+        let (or, oi) = (dr * f.cos[k] - di * f.sin[k], dr * f.sin[k] + di * f.cos[k])
+        f.re[k] = er - oi
+        f.im[k] = ei + or
+    }
+    f.half.backward(mut f.re, mut f.im)
+    for i in 0..n { xs[2 * i] = f.re[i]; xs[2 * i + 1] = f.im[i] }
+}
+
+/// Changes one channel's sound as frequencies, a quarter of a window at a time, and joins the pieces
+/// seamlessly. The sound comes out [[Spectral.latency]] frames late.
+///
+/// ```blood
+/// let y = plugin.spectra[ch].step(x)
+/// if plugin.spectra[ch].is_ready() {
+///     // The rest of the plugin can be used here.
+///     for k in 0..plugin.floor.len() {
+///         if plugin.spectra[ch].bins.size(k) < plugin.floor[k] { plugin.spectra[ch].bins.scale(k, 0.1) }
+///     }
+/// }
+/// ```
+///
+/// [[Spectral.next]] is shorter, for a change that needs nothing from the plugin. The work comes in
+/// bursts, one every quarter of a window: give each channel another `start` to spread them out.
+pub struct Spectral {
+    priv fft: RealFft
+    priv window: Vec<f32>
+    priv heard: Vec<f32>
+    priv made: Vec<f32>
+    priv piece: Vec<f32>
+    /// What to change when [[Spectral.is_ready]].
+    pub bins: Bins
+    priv at: u64
+    priv wait: u64
+    priv ready: bool
+}
+
+/// `size` is a power of two: 2048 tells low notes apart, 512 follows drums better. `start` is from 0
+/// to a quarter of it.
+pub fn Spectral.new(size: u64, start: u64) -> Spectral requires size >= 16 && size & (size - 1) == 0 && start < size / 4 {
+    let turn = std.f64.TAU / size.to_f64()
+    Spectral {
+        fft: RealFft.new(size), window: [(0.5 - 0.5 * (i.to_f64() * turn).cos()).sqrt().to_f32() for i in 0..size]
+        heard: Vec.filled(size, 0.0), made: Vec.filled(size, 0.0), piece: Vec.filled(size, 0.0)
+        bins: Bins.new(size), at: 0, wait: size / 4 - start, ready: false
+    }
+}
+/// What to answer in `latency`.
+pub fn Spectral.latency(s: Spectral) -> u32 { s.window.len().to_u32() }
+/// Whether the last [[Spectral.step]] filled `bins`. Change them before the next one.
+@inline pub fn Spectral.is_ready(s: Spectral) -> bool { s.ready }
+/// Takes a sample and returns one from [[Spectral.latency]] frames ago.
+@inline
+pub fn Spectral.step(mut s: Spectral, x: f32) -> f32 {
+    if s.ready { s.put_back() }
+    let y = s.made[s.at]
+    s.made[s.at] = 0.0
+    s.heard[s.at] = x
+    s.at = (s.at + 1) & (s.heard.len() - 1)
+    s.wait -= 1
+    if s.wait == 0 { s.take_out() }
+    y
+}
+/// The same, with `f` making the change whenever there is one to make.
+@inline
+pub fn Spectral.next(mut s: Spectral, x: f32, f: (mut Bins) -> ()) -> f32 {
+    let y = s.step(x)
+    if s.ready { f(mut s.bins) }
+    y
+}
+priv fn Spectral.take_out(mut s: Spectral) {
+    let size = s.heard.len()
+    s.wait = size / 4
+    s.ready = true
+    for i in 0..size { s.piece[i] = s.heard[(s.at + i) & (size - 1)] * s.window[i] }
+    s.fft.forward(s.piece, mut s.bins)
+}
+priv fn Spectral.put_back(mut s: Spectral) {
+    let size = s.heard.len()
+    s.ready = false
+    s.fft.backward(s.bins, mut s.piece)
+    // Four windows overlap everywhere, and their squares add up to 2.
+    for i in 0..size { s.made[(s.at + i) & (size - 1)] += s.piece[i] * s.window[i] * 0.5 }
+}

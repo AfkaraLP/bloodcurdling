@@ -1,0 +1,69 @@
+/// Whole sounds: a sample, an impulse response, a set of wavetables. They come from a file or from
+/// the plugin's own [[Plugin.prepare]], which works in the background while the sound goes on.
+namespace vst
+
+/// One channel after the other.
+pub struct Sound { pub rate: f32, pub channels: u64, pub samples: Vec<f32> }
+pub fn Sound.silent() -> Sound { Sound { rate: 48000.0, channels: 1, samples: [] } }
+/// One channel of anything: it doesn't have to be sound.
+pub fn Sound.of(rate: f32, samples: Vec<f32>) -> Sound { Sound { rate, channels: 1, samples: samples.clone() } }
+pub fn Sound.frames(s: Sound) -> u64 { if s.channels == 0 { 0 } else { s.samples.len() / s.channels } }
+pub fn Sound.is_empty(s: Sound) -> bool { s.samples.is_empty() }
+@inline
+pub fn Sound.channel(s: Sound, channel: u64) -> [f32] from { s } requires channel < s.channels {
+    let n = s.samples.len() / s.channels
+    s.samples.view_of()[channel * n..channel * n + n]
+}
+/// One sample, or 0 past the end. A mono sound is the same on every channel.
+@inline
+pub fn Sound.at(s: Sound, channel: u64, frame: u64) -> f32 {
+    let n = s.frames()
+    if frame >= n { 0.0 } else { s.samples[std.num.min(channel, s.channels - 1) * n + frame] }
+}
+
+/// How many slots a plugin can have.
+pub const MOST_SOUNDS: u64 = 64
+
+/// The sound in a slot: see [[Info.sounds]].
+@inline
+pub fn Block.sound(b: Block, slot: u64) -> view Sound from { b } requires slot < b.sounds.len() { b.sounds[slot] }
+/// What was in the slot until the last [[Event]]`.Sound`, to fade from one to the other. It's there for
+/// about two seconds, and then empty.
+@inline
+pub fn Block.sound_before(b: Block, slot: u64) -> view Sound from { b } requires slot < b.before.len() { b.before[slot] }
+/// Has [[Plugin.prepare]] make the slot again, with the parameters as they are now. It works in the
+/// background. The old sound stays until [[Event]]`.Sound` says that the new one is there. Asking
+/// again before that is fine: the last one counts. When it only depends on parameters,
+/// [[Plugin.remakes]] does this for you.
+pub fn Block.prepare(mut b: Block, slot: u64) requires slot < b.sounds.len() { b.wanted = b.wanted | (1u64 << slot) }
+
+/// For a format: puts `sound` in a slot at the start of the next block, and hands back the one before
+/// the old one, which stays for [[Block.sound_before]].
+/// Neither allocates nor frees.
+pub fn Stage.swap_sound(mut s: Stage, slot: u64, move sound: Sound) -> Sound {
+    let old = std.mem.replace(mut s.io.sounds[slot], move sound)
+    s.push(0, .Event { event: .Sound { slot } })
+    std.mem.replace(mut s.io.before[slot], move old)
+}
+/// For a format: takes away what was there before, once there was time to fade it out.
+pub fn Stage.drop_before(mut s: Stage, slot: u64) -> Sound { std.mem.replace(mut s.io.before[slot], Sound.silent()) }
+/// For a format: gives a stage the sounds a plugin starts with, one for each slot.
+pub fn Stage.sounding(move s: Stage, move sounds: Vec<Sound>) -> Stage {
+    s.io.sounds = move sounds
+    s.io.before = [Sound.silent() for _ in 0..s.io.sounds.len()]
+    for slot in 0..s.io.sounds.len() { s.push(0, .Event { event: .Sound { slot } }) }
+    move s
+}
+/// What the plugin makes of `file` for a slot, with these normalized parameter values.
+pub fn prepared<T: Plugin<P> + Prove, P: Params>(setup: Setup, slot: u64, normal: [f64], move file: Option<Sound>) -> Sound {
+    let specs = Params.specs<P>()
+    Plugin.prepare<T>(setup, slot, Params.load<P>([specs[i].plain(normal[i]) for i in 0..specs.len()]), move file)
+}
+/// The same for every slot, with no files.
+pub fn first_sounds<T: Plugin<P> + Prove, P: Params>(setup: Setup, normal: [f64]) -> Vec<Sound> {
+    [prepared<T, P>(setup, slot, normal, .None) for slot in 0..std.num.min(Plugin.info<T>().sounds, MOST_SOUNDS)]
+}
+
+/// The slots the plugin asked for since the last time, a bit for each.
+pub fn Stage.take_wanted(mut s: Stage) -> u64 { std.mem.replace(mut s.io.wanted, 0) }
+pub fn Stage.sounds(s: Stage) -> u64 { s.io.sounds.len() }

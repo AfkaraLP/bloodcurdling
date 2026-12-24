@@ -1,0 +1,82 @@
+/// One running plugin as the host layer sees it, with no idea of the plugin's own types.
+///
+/// Its state sits in two boxes. *Main* is for the host's main thread; *Audio* for whichever thread
+/// is processing. They share the [[vst.Board]] and nothing else, so neither waits for the other.
+namespace vst.vst3
+
+/// The plugin package's own export. See [[vst.Call]].
+pub extern service Code {
+    fn ask(call: vst.Call) -> u64 = "vst_plugin"
+    fn trap_code() -> u32 = "blood_last_trap_code"
+    /// What went wrong, as a C string: the check that failed and the line it is on.
+    fn trap_text() -> u64 = "blood_last_trap_msg"
+    fn text_len(p: u64) -> std.ffi.CSize = "strlen"
+    fn write(to: i32, p: u64, bytes: std.ffi.CSize) -> std.ffi.CSsize = "write"
+    fn say(to: i32, text: std.ffi.CStr, bytes: std.ffi.CSize) -> std.ffi.CSsize = "write"
+}
+
+/// Says on stderr why the plugin just stopped, where a host started from a terminal shows it.
+pub fn say_trap() needs { Code } {
+    let p = Code.trap_text()
+    if p == 0 { return }
+    let _ = Code.say(2, c"\nA plugin hit a bug and is off until it is restarted: ", std.ffi.CSize.from_u64(54))
+    let _ = Code.write(2, p, Code.text_len(p))
+    let _ = Code.say(2, c"\n", std.ffi.CSize.from_u64(1))
+}
+
+pub linear struct Main {
+    board: std.sync.Shared<vst.Board>
+    plugin: u32
+    info: vst.Info
+    specs: Vec<vst.ParamSpec>
+    /// How many channels the main input and output have.
+    channels: u64
+    side: bool
+    effect: bool
+    /// Whether it hears notes.
+    notes: bool
+    setup: Option<vst.Setup>
+    /// The host's IComponentHandler, held.
+    handler: u64
+    latency: u32
+    /// Whether the engine has played since it was started.
+    used: bool
+    /// The thread that makes sounds, and the handle to what it works on.
+    thread: u64
+    worker: u64
+}
+
+pub linear struct Audio {
+    board: std.sync.Shared<vst.Board>
+    plugin: u32
+    ids: Vec<u32>
+    effect: bool
+    sends_notes: bool
+    setup: vst.Setup
+    engine: u64
+    stage: u64
+    /// Which key each of the last notes with an id was on, as what bends one names only its id.
+    named: Vec<Named>
+    next_name: u64
+}
+@derive(Copy)
+pub struct Named { id: i32, note: u8, channel: u8 }
+
+/// Where a cell keeps its handles. See the top of `com.blood`.
+pub const MAIN_AT: u64 = 0
+pub const FACES_AT: u64 = 16
+pub const FACES: u64 = 8
+pub const AUDIO_AT: u64 = FACES_AT + 16 * FACES
+/// 1 for an effect, 0 for an instrument.
+pub const EFFECT_AT: u64 = AUDIO_AT + 8
+pub const CELL_SIZE: u64 = EFFECT_AT + 8
+
+/// Runs `f` on a cell's main state, waiting out another thread that is in the middle of the same
+/// thing. Nothing calls the host from inside `f`, so the wait is short and can't be for ourselves.
+pub fn with_main<R: ?Discard>(cell: u64, f: |mut Main| -> R from { f }) -> Option<R> needs { std.Unsafe } {
+    let h = peek<u64>(cell + MAIN_AT)
+    for _ in 0..200_000 {
+        if move std.hot.try_with_box_mut<Main, R>(h, f) is .Some(r) { return .Some(move r) }
+    }
+    .None
+}

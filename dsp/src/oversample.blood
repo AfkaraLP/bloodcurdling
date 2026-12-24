@@ -1,0 +1,70 @@
+/// Distortion without the harsh ringing.
+namespace dsp
+
+/// A half-band filter is two chains of six all-passes, for the even samples and the odd ones. They
+/// don't wait for each other, so both run at once, in the first two lanes. -100 dB past the edge.
+priv const EVEN: [f32; 6] = [0.036_681_502, 0.274_631_76, 0.561_098_97, 0.769_741_83, 0.892_260_82, 0.962_094_55]
+priv const ODD: [f32; 6] = [0.136_547_62, 0.423_138_62, 0.677_540_05, 0.839_889_62, 0.931_541_96, 0.987_816_37]
+
+/// What each all-pass last heard. One's output is the next one's input, so seven are enough for six.
+@derive(Copy) priv struct Chains { past: [simd<f32, 4>; 7] }
+priv fn quiet() -> Chains { Chains { past: [std.simd.f32x4.splat(0.0); 7] } }
+@inline
+priv fn Chains.next(mut c: Chains, even: f32, odd: f32) -> (f32, f32) {
+    let v = std.simd.f32x4.from_array([even, odd, 0.0, 0.0])
+    for i in 0..6 {
+        let y = (v - c.past[i + 1]).fma(std.simd.f32x4.from_array([EVEN[i], ODD[i], 0.0, 0.0]), c.past[i])
+        c.past[i] = v
+        v = y
+    }
+    c.past[6] = v
+    (v.lane(0), v.lane(1))
+}
+
+/// Runs a function at twice the rate.
+///
+/// Bending a wave adds harmonics, and the ones that don't fit under half the rate fold back as
+/// tones that were never played. At twice the rate there's room for them, and they're filtered out
+/// on the way back:
+///
+/// ```blood
+/// let y = twice.next(x) { v => dsp.soft_clip(v * drive) }
+/// ```
+@derive(Copy)
+pub struct Twice { priv up: Chains, priv down: Chains, priv last: f32 }
+pub fn Twice.new() -> Twice { Twice { up: quiet(), down: quiet(), last: 0.0 } }
+/// Low frequencies come out [[Twice.latency]] frames late, high ones more. Mix a dry sound inside `f`, where it is
+/// late by the same amount, rather than outside.
+@inline
+pub fn Twice.next(mut t: Twice, x: f32, f: (f32) -> f32) -> f32 {
+    let (a, b) = t.up.next(x, x)
+    let v = [a, b]
+    for i in 0..2 { v[i] = f(v[i]) }
+    t.halve(v[0], v[1])
+}
+/// How late low frequencies are. Answer it in `latency` if the sound is ever mixed with a dry one
+/// outside.
+pub fn Twice.latency(t: Twice) -> u32 { 4 }
+/// Brings two samples at twice the rate down to one, for something that makes its own sound up
+/// there, such as an FM oscillator.
+@inline
+pub fn Twice.halve(mut t: Twice, first: f32, second: f32) -> f32 {
+    let (a, b) = t.down.next(first, second)
+    let y = (a + t.last) * 0.5
+    t.last = b
+    y
+}
+
+/// Runs a function at four times the rate, for heavy distortion.
+@derive(Copy)
+pub struct Four { priv outer: Twice, priv inner: Twice }
+pub fn Four.new() -> Four { Four { outer: Twice.new(), inner: Twice.new() } }
+/// See [[Twice.latency]].
+pub fn Four.latency(t: Four) -> u32 { 6 }
+@inline
+pub fn Four.next(mut t: Four, x: f32, f: (f32) -> f32) -> f32 {
+    let (a, b) = t.outer.up.next(x, x)
+    let v = [a, b]
+    for i in 0..2 { v[i] = t.inner.next(v[i]) { u => f(u) } }
+    t.outer.halve(v[0], v[1])
+}

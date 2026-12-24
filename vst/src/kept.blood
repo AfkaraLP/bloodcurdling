@@ -1,0 +1,88 @@
+/// What a session saves besides the parameters: a curve drawn in the window, a sound that was
+/// recorded, a noise profile that was learned, which page was open.
+namespace vst
+
+/// How many numbers a plugin keeps, and between which limits. Say it in [[Info.keeps]]:
+///
+/// ```blood
+/// fn info() -> vst.Info { vst.Info { name: "Scribble", vendor: "Me", keeps: vst.Kept { count: 256 } } }
+/// ```
+///
+/// Both the audio code and the window read and write them by their place, from 0: [[Block.kept]] and
+/// [[Block.keep]], `ui.kept(i)` and `ui.keep(i, x)`. Neither waits for the other. They start at
+/// 0, or as [[Plugin.kept_at_first]] says.
+///
+/// The plugin gets [[Event]]`.Kept` before its first sound, and at the start of the next block when
+/// the window or a session changed some. That's the place to work out a table from them. Hosts can't automate them. For what should be automated, use a parameter.
+@derive(Copy, Eq)
+pub struct Kept {
+    /// At most [[MOST_KEPT]].
+    pub count: u64
+    pub low: f32 = -1.0
+    pub high: f32 = 1.0
+}
+/// About five seconds of mono sound.
+pub const MOST_KEPT: u64 = 262_144
+
+pub fn keeps_nothing() -> Kept { Kept { count: 0 } }
+/// `x` within the limits, whatever it is.
+@inline
+pub fn Kept.limit(k: Kept, x: f32) -> f32 { if x >= k.low { if x <= k.high { x } else { k.high } } else { if x < k.low { k.low } else { k.rest() } } }
+/// Zero, or the limit nearest to it.
+pub fn Kept.rest(k: Kept) -> f32 { (0.0f32).max(k.low).min(k.high) }
+
+/// What a plugin keeps when nothing has changed it.
+pub fn first_kept<T: Plugin<P> + Prove, P: Params>() -> Vec<f32> {
+    let k = Plugin.info<T>().keeps
+    [k.limit(Plugin.kept_at_first<T>(i)) for i in 0..std.num.min(k.count, MOST_KEPT)]
+}
+
+/// For a format: gives a stage room for what the plugin keeps.
+/// `first` holds one number for each.
+pub fn Stage.keeping(move s: Stage, k: Kept, first: [f32]) -> Stage {
+    let count = first.len()
+    s.io.limits = Kept { count, ..k }
+    s.io.kept = [x for x in first]
+    s.io.written = Vec.filled((count + 63) / 64, 0)
+    if count > 0 { s.tell_kept() }
+    move s
+}
+/// Changes one from outside the plugin. Follow it with [[Stage.tell_kept]].
+@inline pub fn Stage.put_kept(mut s: Stage, index: u64, x: f32) { s.io.kept[index] = s.io.limits.limit(x) }
+/// Has the plugin hear that something changed, once a block at most.
+pub fn Stage.tell_kept(mut s: Stage) {
+    if s.io.told { return }
+    s.io.told = true
+    s.push(0, .Event { event: .Kept })
+}
+pub fn Stage.kept(s: Stage) -> [f32] from { s } { s.io.kept.view_of() }
+
+/// Hands `each` the place and the value of everything the plugin wrote since the last time.
+pub fn Stage.take_written(mut s: Stage, each: (u64, f32) -> ()) -> bool {
+    if s.io.first_written >= s.io.last_written { return false }
+    for w in s.io.first_written..s.io.last_written {
+        let bits = s.io.written[w]
+        if bits == 0 { continue }
+        s.io.written[w] = 0
+        for i in 0..64 { if (bits >> i) & 1 == 1 { each(w * 64 + i, s.io.kept[w * 64 + i]) } }
+    }
+    s.io.first_written = std.u64.MAX
+    s.io.last_written = 0
+    true
+}
+
+/// One of the numbers a session keeps: see [[Info.keeps]].
+@inline
+pub fn Block.kept(b: Block, index: u64) -> f32 requires index < b.limits.count { b.kept[index] }
+/// All of them, for a table or a recording.
+@inline
+pub fn Block.all_kept(b: Block) -> [f32] from { b } { b.kept.view_of() }
+/// Changes one, within the limits. The window sees it, and the session saves it.
+@inline
+pub fn Block.keep(mut b: Block, index: u64, x: f32) requires index < b.limits.count {
+    b.kept[index] = b.limits.limit(x)
+    let w = index / 64
+    b.written[w] = b.written[w] | (1u64 << (index % 64))
+    b.first_written = std.num.min(b.first_written, w)
+    b.last_written = std.num.max(b.last_written, w + 1)
+}

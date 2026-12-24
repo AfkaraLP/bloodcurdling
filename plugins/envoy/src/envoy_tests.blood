@@ -1,0 +1,44 @@
+namespace envoy
+
+priv fn started(r: vst.Rehearsal<Envoy, Params>) -> Vec<(u64, u8, f32)> {
+    let out: Vec<(u64, u8, f32)> = []
+    for s in r.sent() { if s.event is .NoteOn { note, velocity, .. } { out.push((s.frame, note, velocity)) } }
+    out
+}
+test "a step of three hits is three notes, evenly apart" {
+    let r = vst.Rehearsal.new<Envoy, Params>(48000.0, 2)
+    r.song_plays(true)
+    for s in 0..STEPS { r.keep(s, if s == 0 { 4.0 } else { -1.0 }) }
+    r.keep(HITS_AT, 3.0)
+    let _ = r.play(48000) { _, _ => 0.0 }
+    let got = started(r)
+    assert got.len() == 3
+    assert (got[0].0, got[1].0, got[2].0) == (0, 2000, 4000)
+    for g in got { assert g.1 == 67 }
+}
+test "the two lanes drift apart, and come back" {
+    let r = vst.Rehearsal.new<Envoy, Params>(48000.0, 2)
+    r.song_plays(true)
+    for s in 0..STEPS { r.keep(s, 0.0) }
+    // The first note of sixteen lands on another accent the second time.
+    for s in 0..STEPS { r.keep(LEVELS_AT + s, if s == 4 { 1.0 } else { 0.5 }) }
+    let _ = r.play(6000 * 48) { _, _ => 0.0 }
+    let got = started(r)
+    assert got.len() == 48
+    assert got[0].2 == 0.5
+    assert got[16].2 == 1.0
+}
+test "a held key moves the melody" {
+    let r = vst.Rehearsal.new<Envoy, Params>(48000.0, 2)
+    r.song_plays(false)
+    r.set(Params.Id.Run, 1.0)
+    let _ = r.play(24000) { _, _ => 0.0 }
+    assert started(r).len() == 0
+    r.press(65, 1.0)
+    let _ = r.play(4800) { _, _ => 0.0 }
+    let got = started(r)
+    assert got.len() == 1 && got[0].1 == 65
+    r.release(65)
+    let _ = r.play(24000) { _, _ => 0.0 }
+    assert started(r).len() == 0
+}

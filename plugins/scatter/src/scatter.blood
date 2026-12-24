@@ -1,0 +1,219 @@
+/// Scatter: cuts what plays into steps of the song, and repeats, reverses, slows, stops, gates or
+/// crushes each one. Paint the pattern, or play the tricks from the keyboard, from C1 (36) up.
+namespace scatter
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Swing = f32 where self >= 0.0 && self <= 0.75
+pub type Count = u32 where self >= 1 && self <= 16
+pub type Cuts = u32 where self >= 2 && self <= 16
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Trick { Through, Repeat, Reverse, Half, Stop, Gate, Crush }
+priv const TRICKS: [Trick; 7] = [.Through, .Repeat, .Reverse, .Half, .Stop, .Gate, .Crush]
+
+@derive(Copy, vst.Params)
+pub struct Step { @vst.Params(name: "") trick: Trick = .Through }
+priv fn pattern() -> [Step; 16] {
+    let t = Step { trick: .Through }
+    [t, t, t, Step { trick: .Repeat }, t, t, Step { trick: .Reverse }, t, t, Step { trick: .Gate }, t, Step { trick: .Half }, t, t, Step { trick: .Crush }, Step { trick: .Stop }]
+}
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    rate: vst.Length = .Eighth
+    length: Count = Count(16)
+    @vst.Params(default: "0 %")
+    swing: Swing
+    cuts: Cuts = Cuts(4)
+    @vst.Params(default: "100 %")
+    chance: Percent
+    /// How coarse Crush is.
+    @vst.Params(default: "50 %")
+    grit: Percent
+    @vst.Params(default: "100 %")
+    mix: Percent
+    @vst.Params(name: "Step")
+    steps: [Step; 16] = pattern()
+}
+
+@derive(Copy, vst.Choice)
+pub enum Meter { Step, Trick, Level }
+
+/// The longest step it can hold. The compiler refuses a buffer of over about a million samples.
+priv const LONGEST: f32 = 2.4
+
+@derive(vst.Prove)
+pub struct Scatter {
+    params: Params
+    past: [dsp.Delay; 2]
+    /// The trick going on, how many frames ago it began and how many it takes.
+    trick: Trick
+    age: u64
+    lasts: u64
+    /// The trick of the key that is down, if any.
+    keys: Vec<u8>
+    said: [f32; 2]
+    /// What is left of a jump, fading out so that it doesn't click.
+    jump: [f32; 2]
+    jumped: bool
+    held: [f32; 2]
+    fade: f32
+    mix: dsp.Smooth
+}
+
+priv fn Scatter.begin(mut s: Scatter, trick: Trick, lasts: u64) {
+    if trick != .Through || s.trick != .Through { s.jumped = true }
+    s.trick = trick
+    s.age = 0
+    s.lasts = lasts
+}
+priv fn trick_of(note: u8) -> Option<Trick> { if note >= 36 && note < 43 { .Some(TRICKS[note.to_u64() - 36]) } else { .None } }
+
+/// What one channel plays right now, `n` frames into a trick that lasts `l`.
+priv fn Scatter.play(mut s: Scatter, ch: u64, x: f32, cut: u64, grit: f32) -> f32 {
+    let (n, l) = (s.age, s.lasts)
+    let past = n.to_f64()
+    match s.trick {
+        .Through => x
+        .Repeat => s.past[ch].ago(n - n % cut)
+        // Of the step before, from its end.
+        .Reverse => s.past[ch].ago(2 * n + 1)
+        .Half => s.past[ch].read_far(past * 0.5)
+        .Stop => {
+            // Slows evenly until it stands still.
+            let t = past.min(l.to_f64())
+            s.past[ch].read_far(past - (t - t * t / (2.0 * l.to_f64()))) * (1.0 - (t / l.to_f64()).to_f32() * 0.5)
+        }
+        .Gate => {
+            let into = (n % cut).to_f32() / cut.to_f32()
+            x * ((0.5 - into) * 24.0).clamp(0.0, 1.0) * (into * 48.0).min(1.0)
+        }
+        .Crush => {
+            let hold = 1 + (grit * grit * 40.0).to_u64()
+            if n % hold == 0 {
+                let steps = dsp.exp2(10.0 - 7.0 * grit)
+                s.held[ch] = (x * steps).round() / steps
+            }
+            s.held[ch]
+        }
+    }
+}
+
+impl vst.Plugin<Params> for Scatter {
+    fn info() -> vst.Info { vst.Info { name: "Scatter", vendor: "Clay Audio", takes_notes: true } }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let rate = setup.rate
+        Scatter {
+            params, past: [dsp.Delay.new(rate, 2.0 * LONGEST), dsp.Delay.new(rate, 2.0 * LONGEST)], trick: .Through, age: 0, lasts: 1, keys: Vec.with_capacity(16)
+            said: [0.0, 0.0], jump: [0.0, 0.0], jumped: false, held: [0.0, 0.0], fade: dsp.keep_for(rate, 0.0015), mix: dsp.Smooth.new(rate, 0.01, params.mix)
+        }
+    }
+
+    fn grid(plugin: Self) -> Option<vst.Grid> { .Some(vst.Grid { beats: plugin.params.rate.beats(), swing: plugin.params.swing }) }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        let p = plugin.params
+        let most = (LONGEST * io.rate()).to_u64()
+        let lasts = std.num.min(io.frames_in(p.rate.beats()), most)
+        match event {
+            .Step { number, .. } => {
+                let at = vst.nth(number, p.length.to_u64())
+                io.meter(Meter.Step, at.to_f32())
+                if plugin.keys.len() > 0 { return }
+                let lucky = vst.noise(vst.nth(number, 1 << 20)) * 0.5 + 0.5 < p.chance
+                plugin.begin(if lucky { p.steps[at].trick } else { .Through }, lasts)
+            }
+            .NoteOn { note, .. } => if trick_of(note) is .Some(t) {
+                if plugin.keys.len() < 16 { plugin.keys.push(note) }
+                plugin.begin(t, lasts)
+            }
+            .NoteOff { note, .. } => {
+                let was = plugin.keys.len()
+                let kept: u64 = 0
+                for i in 0..plugin.keys.len() { if plugin.keys[i] != note { plugin.keys[kept] = plugin.keys[i]; kept += 1 } }
+                while plugin.keys.len() > kept { let _ = plugin.keys.pop() ?? break }
+                if was > 0 && kept == 0 { plugin.begin(.Through, lasts) }
+            }
+            _ => {}
+        }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        if !io.transport().playing && plugin.keys.len() == 0 && plugin.trick != .Through { plugin.begin(.Through, 1) }
+        let cut = std.num.max(plugin.lasts / p.cuts.to_u64(), 32)
+        // A held key can outlast its step: everything it reads has to stay in what is remembered.
+        let most = (LONGEST * io.rate()).to_u64()
+        let loudest: f32 = 0.0
+        for i in 0..io.frames() {
+            let mix = plugin.mix.next(p.mix)
+            if plugin.age >= most { let (trick, lasts) = (plugin.trick, plugin.lasts); plugin.begin(trick, lasts) }
+            for ch in 0..io.channels() {
+                let x = io.get(ch, i)
+                plugin.past[ch].push(x)
+                let y = plugin.play(ch, x, cut, p.grit)
+                // Repeats jump back at every cut.
+                if plugin.jumped || (plugin.trick == .Repeat && plugin.age > 0 && plugin.age % cut == 0) { plugin.jump[ch] = plugin.said[ch] - y }
+                y += plugin.jump[ch]
+                plugin.jump[ch] = plugin.jump[ch] * plugin.fade
+                plugin.said[ch] = y
+                loudest = loudest.max(y.abs())
+                io.set(ch, i, dsp.mix(x, y, mix))
+            }
+            plugin.jumped = false
+            plugin.age += 1
+        }
+        io.meter(Meter.Trick, vst.Choice.index(plugin.trick).to_f32())
+        io.peak(Meter.Level, loudest)
+    }
+}
+
+priv const COLORS: [u32; 7] = [0x5A6472, 0xFFB84D, 0xFF6F91, 0x5CC8FF, 0xB18CFF, 0x6EE7A8, 0xF97316]
+
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 760, height: 400 } }
+    fn new() -> Self { Face {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0xFF6F91)
+        let p = vst.Params.load<Params>([ui.value_at(i) for i in 0..ui.count()])
+        let names = vst.Choice.labels<Trick>()
+        let area = ui.area().inset(12.0)
+        let foot = area.cut_bottom(110.0)
+        let _ = area.cut_bottom(8.0)
+        ui.card(area)
+        let board = area.inset(10.0)
+        let side = board.cut_left(70.0)
+        let playing = ui.transport().playing
+        let (now, trick) = (ui.level(Meter.Step).to_u64(), ui.level(Meter.Trick).to_u64())
+        let titles = side.rows(7)
+        for r in 0..7 { ui.text(titles[6 - r], 12.0, .Left, if r == trick { panel.hex(COLORS[r]) } else { ui.theme.dim }, names[r]) }
+
+        // Paint across the steps: which one is where the mouse is, and the trick is how high.
+        if ui.drag("paint", board) is .Some(d) {
+            let step = std.num.min((d.x.clamp(0.0, 1.0) * 16.0).to_u64(), 15)
+            let to = std.num.min((d.y.clamp(0.0, 1.0) * 7.0).to_u64(), 6)
+            ui.change(vst.at(Params.Id.Steps, step, Step.Id.Trick), d, to.to_f32())
+        }
+        let columns = board.columns(16)
+        for i in 0..16 {
+            let inside = i < p.length.to_u64()
+            let cells = columns[i].rows(7)
+            for r in 0..7 {
+                let c = cells[6 - r].inset(2.0)
+                let chosen = vst.Choice.index(p.steps[i].trick) == r
+                let color = if chosen { panel.hex(COLORS[r]) } else { ui.theme.track.fade(if i % 4 == 0 { 0.7 } else { 0.4 }) }
+                ui.canvas.fill(c, 4.0, color.fade(if inside { 1.0 } else { 0.25 }))
+            }
+            if playing && i == now { ui.canvas.stroke(columns[i], 5.0, 1.5, ui.theme.text.fade(0.8)) }
+        }
+
+        ui.card(foot)
+        let f = foot.inset(8.0).columns(7)
+        ui.menu(f[0].middle(90.0, 30.0), Params.Id.Rate)
+        let ids: [Params.Id; 6] = [.Length, .Swing, .Cuts, .Chance, .Grit, .Mix]
+        for i in 0..6 { ui.knob(f[i + 1].inset(2.0), ids[i]) }
+    }
+}

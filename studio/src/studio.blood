@@ -1,0 +1,656 @@
+/// Trying a plugin out without a host.
+///
+/// Every plugin's `main` is one line, and `scripts/dev.py` runs it:
+///
+/// ```blood
+/// pub fn main() -> u8 { provide { studio.Floats } { provide { std.sys.Host } { studio.run<Drive, Params, Face>() } } }
+/// ```
+namespace studio
+
+/// The processor's floating-point settings, which the VST3 layer sets the same way.
+pub extern service Floats {
+    fn get(@ptr mut mode: [u32]) -> i32 = "fegetenv"
+    fn set(@ptr mode: [u32]) -> i32 = "fesetenv"
+}
+/// Numbers too small to hear are up to a hundred times slower to work with. Rounds them to zero.
+priv fn skip_tiny_numbers() needs { Floats } {
+    let mode = [0u32; 8]
+    let _ = Floats.get(mut mode)
+    mode[7] = mode[7] | 0x8040
+    let _ = Floats.set(mode)
+}
+
+priv struct Stop { why: str }
+priv fn stop(why: str) -> Stop { Stop { why: why.clone() } }
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out("$line\n")? } catch { std.sys.IoError { .. } => () } }
+
+/// Does what the command line asks with the plugin `T`, whose panel is `F`. Plugins without a panel
+/// of their own use [[panel.Auto]].
+pub fn run<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Floats } {
+    skip_tiny_numbers()
+    let args = std.os.args()
+    if args.len() == 0 { say("What should it do? why, params, speed, render or look"); return 2 }
+    let rest = [args[i].clone() for i in 1..args.len()]
+    try {
+        if args[0] == "why" && rest.len() == 2 { hunt<T, P>(rest[0] == "1", std.num.parse_u64(rest[1]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }); return 0 }
+        if args[0] == "why" { return why<T, P>() }
+        if args[0] == "params" { params<T, P>() }
+        else if args[0] == "speed" { speed<T, P, F>(rest)? }
+        else if args[0] == "draw" {
+            let asked = read_args<T, P>(rest, true)?
+            say("${drawing<P, F>(asked, world_of<T, P>(asked)?)} ms")
+        }
+        else if args[0] == "render" { render<T, P>(rest)? }
+        else if args[0] == "look" { look<T, P, F>(rest)? }
+        else { fail stop("there's no `${args[0]}`. Use why, params, speed, render or look") }
+        0
+    } catch { Stop { why } => { std.sys.Stdio.eprintln(why); 1 } }
+}
+
+// Command lines.
+
+/// What the words after the command said: `"Drive=12 dB"` for a parameter, found by its name or its
+/// field, and a few settings of the world around the plugin.
+priv struct Asked {
+    files: Vec<str>
+    normal: Vec<f64>
+    notes: Vec<u8>
+    /// `notes=none`.
+    quiet: bool
+    tempo: f64
+    velocity: f32
+    wheel: f32
+    bend: f32
+    rate: u32
+    seconds: f64
+    /// `"Freeze=On@2.5"`: which parameter, its new value, and when.
+    moves: Vec<(u64, f64, f64)>
+    midi: str
+    sent: str
+    /// `load=kick.wav`, or `load1=snare.wav` for the second slot.
+    loads: Vec<(u64, str)>
+    /// `keep=1,0,0.5` or `keep=melody.txt`.
+    keep: str
+    /// `side=kick.wav`, for the sidechain.
+    side: str
+    /// `preset=Warm`, by its place.
+    preset: u64
+}
+priv fn number(name: str, text: str, low: f64, high: f64) -> f64 fails { Stop } {
+    let x = try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => fail stop("`$name=$text` should be a number") }
+    if !(x >= low && x <= high) { fail stop("`$name` goes from $low to $high, not $text") }
+    x
+}
+priv fn read_args<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(args: Vec<str>, instrument: bool) -> Asked fails { Stop } {
+    let specs = vst.Params.specs<P>()
+    let out = Asked { files: [], normal: [s.normal(s.default) for s in specs], notes: [], quiet: false, tempo: 120.0, velocity: 0.8, wheel: 0.0, bend: 0.0, rate: 48000, seconds: 0.0, moves: [], midi: "", sent: "", loads: [], keep: "", side: "", preset: 0 }
+    let sidechain = vst.Plugin.info<T>().sidechain
+    let presets = vst.ready_presets<T, P>()
+    // First, so that what else is asked for changes it.
+    for a in args {
+        if !a.starts_with("preset=") { continue }
+        let said = a[7..].clone()
+        let found = for i in 0..presets.len() { if presets[i].name == said { break true } } else { false }
+        if !found { fail stop(if presets.is_empty() { "this plugin has no presets" } else { "there's no preset called `$said`. There are: ${std.text.join([r.name.clone() for r in presets], ", ")}" }) }
+        for i in 0..presets.len() { if presets[i].name == said { out.preset = i; out.normal = presets[i].normal.clone() } }
+    }
+    for a in args {
+        if a.starts_with("preset=") { continue }
+        let cut = try { a.find("=")? } catch { std.NotFound { .. } => { out.files.push(a.clone()); continue } }
+        let (name, value) = (a[..cut].clone(), a[cut + 1..].clone())
+        let found = false
+        for i in 0..specs.len() {
+            if specs[i].name == name || specs[i].key == name {
+                // `Cutoff=200 Hz@1.5` moves it there after 1.5 seconds.
+                let when = value.split("@")
+                let plain = match specs[i].parse(when[0]) { .Ok(x) => x, .Err(why) => fail stop(why) }
+                if when.len() > 1 { out.moves.push((i, specs[i].normal(plain), number(name, when[1].trim(), 0.0, 3600.0)?)) }
+                else { out.normal[i] = specs[i].normal(plain) }
+                found = true
+            }
+        }
+        if found { continue }
+        if name == "tempo" { out.tempo = number(name, value, 10.0, 999.0)? }
+        else if name == "velocity" { out.velocity = number(name, value, 0.0, 1.0)?.to_f32() }
+        else if name == "wheel" { out.wheel = number(name, value, 0.0, 1.0)?.to_f32() }
+        else if name == "bend" { out.bend = number(name, value, -1.0, 1.0)?.to_f32() }
+        else if name == "rate" { out.rate = number(name, value, 8000.0, 384000.0)?.to_u32() }
+        else if name == "seconds" { out.seconds = number(name, value, 0.01, 3600.0)? }
+        else if name == "midi" { out.midi = value.clone() }
+        else if name == "sent" { out.sent = value.clone() }
+        else if name == "keep" { out.keep = value.clone() }
+        else if name == "side" {
+            if !sidechain { fail stop("this plugin has no sidechain: its `Info` doesn't say `sidechain: true`") }
+            out.side = value.clone()
+        }
+        else if name.starts_with("load") && slot_in(name) is .Some(slot) { out.loads.push((slot, value.clone())) }
+        else if name == "notes" {
+            if !instrument { fail stop("this plugin takes no notes: its `Info` says neither `role: .Instrument` nor `takes_notes: true`") }
+            if value.trim() == "" || value.trim() == "none" { out.quiet = true; continue }
+            for n in value.split(",") { out.notes.push(if vst.note_number(n.trim()) is .Some(key) { key } else { number("notes", n.trim(), 0.0, 127.0)?.to_u8() }) }
+        } else {
+            fail stop("There's no parameter called `$name`. There are: ${std.text.join([s.name.clone() for s in specs], ", ")}. Besides those: tempo, notes, velocity, wheel, bend, rate, seconds, midi, sent, side, load, keep and preset")
+        }
+    }
+    out
+}
+
+/// 0 for `load`, and 3 for `load3`.
+priv fn slot_in(name: str) -> Option<u64> {
+    if name == "load" { return .Some(0) }
+    try { .Some(std.num.parse_u64(name[4..])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+/// What the plugin has besides parameters: the numbers it keeps, and the files in its slots.
+priv struct World { kept: Vec<f32>, files: Vec<Option<vst.Sound>>, paths: Vec<str> }
+priv fn plain_world<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() -> World {
+    let count = std.num.min(vst.Plugin.info<T>().sounds, vst.MOST_SOUNDS)
+    let files: Vec<Option<vst.Sound>> = [.None for _ in 0..count]
+    World { kept: vst.first_kept<T, P>(), files, paths: ["" for _ in 0..count] }
+}
+/// The files as the window sees them, before the plugin has made anything of them.
+priv fn World.slots(w: World) -> Vec<panel.Slot> {
+    [panel.Slot { path: w.paths[i].clone(), state: if w.files[i] is .Some(_) { .Ready } else { .None }, picture: if w.files[i] is .Some(f) { f.overview() } else { [] } } for i in 0..w.files.len()]
+}
+priv fn World.clone_file(w: World, slot: u64) -> Option<vst.Sound> { if w.files[slot] is .Some(f) { .Some(f.clone()) } else { .None } }
+priv fn world_of<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(asked: Asked) -> World needs { std.sys.Fs } fails { Stop } {
+    let w = plain_world<T, P>()
+    if asked.preset > 0 { w.kept = vst.ready_presets<T, P>()[asked.preset].kept.clone() }
+    for (slot, path) in asked.loads {
+        if w.files.len() == 0 { fail stop("this plugin loads no files: its `Info` has no `sounds: 1`") }
+        if slot >= w.files.len() { fail stop("there's no slot $slot. They go from 0 to ${w.files.len() - 1}") }
+        let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail stop("can't read $path") }
+        w.files[slot] = .Some(try { vst.read_wav(bytes)? } catch { std.Malformed { .. } => fail stop("$path isn't a WAV file of 16, 24 or 32 bits") })
+        w.paths[slot] = path.clone()
+    }
+    if asked.keep != "" {
+        if w.kept.len() == 0 { fail stop("this plugin keeps no numbers: its `Info` has no `keeps`") }
+        // A list, or a file with one in it.
+        let text: str = if asked.keep.contains("/") {
+            try { std.sys.Fs.read_text(asked.keep)? } catch { std.sys.IoError { .. } => fail stop("can't read ${asked.keep}"), std.Malformed { .. } => fail stop("${asked.keep} isn't text") }
+        } else { asked.keep.clone() }
+        let limits = vst.Plugin.info<T>().keeps
+        let at: u64 = 0
+        for line in text.lines() { for part in line.replace(",", " ").split(" ") {
+            if part.trim() == "" { continue }
+            let x = try { std.num.parse_f64(part.trim())? } catch { std.Malformed { .. } => fail stop("`${part.trim()}` in `keep` should be a number") }
+            if at >= w.kept.len() { fail stop("`keep` has more numbers than the ${w.kept.len()} it keeps") }
+            w.kept[at] = limits.limit(x.to_f32())
+            at += 1
+        } }
+    }
+    w
+}
+
+priv fn params<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() needs { std.sys.Stdio } {
+    let presets = [r.name.clone() for r in vst.ready_presets<T, P>()]
+    for s in vst.Params.specs<P>() {
+        let range = if s.labels.len() > 0 { std.text.join(s.labels, ", ") } else { "${s.show(s.min)} to ${s.show(s.max)}" }
+        say("${pad(s.name, 20)} ${pad(s.show(s.default), 12)} $range")
+    }
+    if presets.len() > 0 { say("Presets: ${std.text.join(presets, ", ")}") }
+}
+priv fn pad(text: str, width: u64) -> str {
+    let s = text.clone()
+    while s.len() < width { s.push(" ") }
+    s
+}
+
+// Listening for trouble.
+
+priv fn why<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() -> u8 needs { std.sys.Stdio } {
+    let seen: Vec<vst.Verdict> = []
+    let wrong = false
+    for (rate, channels, name) in [(48000.0f32, 2u64, "stereo, 48 kHz"), (192000.0, 1, "mono, 192 kHz")] {
+        say("$name:")
+        if listen<T, P>(rate, channels, name, mut seen) { wrong = true }
+    }
+    for s in vst.Params.specs<P>() {
+        if !vst.round_trips(s) {
+            say("KNOBS_ROUND_TRIP: ${s.name} doesn't keep its value in a saved session")
+            wrong = true
+        }
+    }
+    if vst.wrong_preset<T, P>() is .Some(what) { say("PRESETS_CAN_BE_READ: $what"); wrong = true }
+    warn_late<T, P>()
+    warn_tail<T, P>()
+    warn_hung<T, P>()
+    if wrong || seen.len() > 0 { 1 } else { say("Every fact holds."); 0 }
+}
+
+/// Plays up to case `index` again, and has the processor stop at the first thing in it that makes no
+/// number. `scripts/first_nan.c` says where.
+priv fn hunt<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mono: bool, index: u64) needs { Floats } {
+    let t = vst.Trial.new<T, P>(if mono { vst.thorough(192000.0, 1) } else { vst.thorough(48000.0, 2) })
+    while t.case() <= index {
+        if t.case() == index {
+            let mode = [0u32; 8]
+            let _ = Floats.get(mut mode)
+            // Stops for what is invalid, a division by zero and an overflow. The low bits say what has happened so far.
+            mode[7] = mode[7] & ~(0x80u32 | 0x200 | 0x400 | 0x3F)
+            let _ = Floats.set(mode)
+        }
+        if !t.step({ _ => }) { return }
+    }
+}
+
+/// Plays [[vst.thorough]]. Returns whether the sound ran away.
+priv fn listen<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(rate: f32, channels: u64, name: str, mut seen: Vec<vst.Verdict>) -> bool needs { std.sys.Stdio } {
+    let plan = vst.thorough(rate, channels)
+    let t = vst.Trial.new<T, P>(plan)
+    let peaks: Vec<f32> = []
+    let seamless = vst.Prove.is_seamless<T>()
+    loop {
+        // A trap ends the program, and its message can't name the values. So say them first.
+        let index = t.case()
+        say("  from frame ${index * 4800}: ${t.settings(index)}")
+        let found: Vec<(vst.Verdict, vst.Heard)> = []
+        let peak: f32 = 0.0
+        let more = t.step { h =>
+            let v = h.judge()
+            peak = peak.max(h.whole.abs())
+            if v != .Fine && (v != .Seam || seamless) && !seen.contains(v) { seen.push(v); found.push((v, h)) }
+        }
+        if !more { break }
+        for (v, h) in found {
+            let where_ = "frame ${h.frame}, ${if h.channel == 0 { "left" } else { "right" }}"
+            say(match v {
+                .NotFinite => "SOUND_IS_FINITE: $where_ is ${std.text.show(h.whole)}"
+                .Insane => "SOUND_STAYS_SANE: $where_ is ${std.text.show(h.whole)}, over ${if vst.Prove.is_loud<T>() { "160 dB" } else { "80 dB" }} too loud${if vst.Prove.is_loud<T>() { "" } else { ". If it can really be turned up that far, `@vst.Prove(loud: true)` allows 160 dB" }}"
+                .Seam => "BLOCK_SIZE_IS_INAUDIBLE: $where_ is ${std.text.show(h.whole)} in large blocks, and ${std.text.show(h.pieces)} in small ones"
+                .Fine => ""
+            })
+            if v == .Seam { say_why(t.before(h.frame - index * 4800)) }
+            say("  in $name, with ${t.settings(index)}")
+        }
+        if t.stray() is .Some(found) && seamless && !seen.contains(.Seam) {
+            let (s, large) = found
+            seen.push(.Seam)
+            say("BLOCK_SIZE_IS_INAUDIBLE: ${sent_text(index * 4800 + s.frame, s.event)} is only sent in ${if large { "large" } else { "small" }} blocks")
+            say_why(t.before(s.frame))
+            say("  in $name, with ${t.settings(index)}")
+        }
+        let .Some(step) = t.steady(index) else { continue }
+        if step == 0 { peaks.clear() }
+        peaks.push(peak)
+        // The noise has been the same for 60 cases. Whatever is still growing won't stop.
+        if step == 59 {
+            let (early, late) = (0.0f32, 0.0f32)
+            for i in 0..10 { early = early.max(peaks[20 + i]); late = late.max(peaks[50 + i]) }
+            if late > 4.0 && late > early * 1.7 && !seen.contains(.Insane) {
+                say("SOUND_STAYS_SANE: it keeps getting louder: ${db(early)} after ${vst.fixed(144000.0 / rate.to_f64(), 1)} s of the same noise, ${db(late)} after ${vst.fixed(288000.0 / rate.to_f64(), 1)} s")
+                say("  in $name, with ${t.settings(index)}")
+                return true
+            }
+        }
+    }
+    false
+}
+/// What to look at when two ways of cutting blocks differ.
+priv fn say_why(before: (Option<(vst.Event, u64)>, u64)) needs { std.sys.Stdio } {
+    let (last, into) = before
+    if last is .Some((event, ago)) {
+        let what = match event {
+            .NoteOn { note, .. } => "${vst.note_name(note)} started"
+            .NoteOff { note, .. } => "${vst.note_name(note)} was let go"
+            .NoteBend { .. } => "a single note was bent"
+            .Bend { .. } => "the bend wheel moved"
+            .Wheel { .. } => "the modulation wheel moved"
+            .Pressure { .. } => "the pressure changed"
+            .Sustain { down } => if down { "the pedal went down" } else { "the pedal came up" }
+            _ => "something happened"
+        }
+        say("  $what ${if ago == 0 { "on this very frame" } else { "$ago frames before" }}, and the small block began $into frames before")
+        if event is .NoteOn { .. } { say("  The usual cause: something of the voice's that isn't put back when `key.fresh`, such as an oscillator, a filter or an envelope") }
+        return
+    }
+    say("  Nothing was played for a while, and the small block began $into frames before")
+}
+priv fn db(x: f32) -> str { "${vst.fixed((20.0 * std.f32.log10(x.max(0.000001))).to_f64(), 1)} dB" }
+
+/// Compares what [[vst.Plugin.latency]] says with where the input turns up in the output. Plenty of
+/// plugins don't repeat their input at all, so this can only be a hint.
+priv fn warn_late<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() needs { std.sys.Stdio } {
+    if vst.Plugin.info<T>().role == .Instrument { return }
+    let specs = vst.Params.specs<P>()
+    let setup = vst.Setup { rate: 48000.0, max_frames: 512, channels: 2 }
+    let d = deck<T, P>(setup, [s.normal(s.default) for s in specs], 120.0)
+    let said = d.engine.latency().to_u64()
+    let span = std.num.max(said * 2, 2048)
+    let (heard, made): (Vec<f32>, Vec<f32>) = ([], [])
+    for b in 0..(span + 8192) / 512 + 1 {
+        for ch in 0..2 {
+            let xs = d.stage.whole(ch, 512)
+            for i in 0..512 { xs[i] = vst.noise(b * 512 + i) * 0.2 }
+        }
+        for i in 0..512 { heard.push(vst.noise(b * 512 + i) * 0.2) }
+        d.play(512)
+        let ys = d.stage.whole(0, 512)
+        for i in 0..512 { made.push(ys[i]) }
+    }
+    let (best, at) = (0.0f32, 0u64)
+    let at_said: f32 = 0.0
+    for lag in 0..=span {
+        let (xy, xx, yy) = (0.0f32, 0.000001f32, 0.000001f32)
+        for i in 0..2048 {
+            let (x, y) = (heard[span + 4096 + i - lag], made[span + 4096 + i])
+            xy += x * y
+            xx += x * x
+            yy += y * y
+        }
+        let c = (xy / (xx * yy).sqrt()).abs()
+        if lag == said { at_said = c }
+        if c > best { best = c; at = lag }
+    }
+    // Filters are a few frames late, which nobody corrects.
+    if best > 0.7 && at_said < best * 0.5 && (said > 0 || at > 16) {
+        say("Worth a look: `latency` says $said frames, but the input comes out $at frames late")
+    }
+}
+/// Compares [[vst.Plugin.tail]] with how long an effect goes on after its input.
+priv fn warn_tail<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() needs { std.sys.Stdio } {
+    if vst.Plugin.info<T>().role == .Instrument { return }
+    let d = deck<T, P>(vst.Setup { rate: 48000.0, max_frames: 480, channels: 2 }, [s.normal(s.default) for s in vst.Params.specs<P>()], 120.0)
+    let loudest: f32 = 0.0
+    let said: f32 = 0.0
+    let last: u64 = 0
+    // A second of noise, and ten of nothing.
+    for b in 0..1100 {
+        for ch in 0..2 {
+            let xs = d.stage.whole(ch, 480)
+            for i in 0..480 { xs[i] = if b < 100 { vst.noise(b * 480 + i) * 0.5 } else { 0.0 } }
+        }
+        if b == 100 {
+            d.stopped = true
+            match d.engine.tail() { .None => {}, .Seconds { length } => said = length, .Endless => return }
+        }
+        d.play(480)
+        let peak: f32 = 0.0
+        for ch in 0..2 { for y in d.stage.whole(ch, 480) { peak = peak.max(y.abs()) } }
+        if b < 100 { loudest = loudest.max(peak) } else if peak > loudest * 0.001 { last = b - 99 }
+    }
+    let goes_on = last.to_f32() / 100.0 - d.engine.latency().to_f32() / 48000.0
+    if goes_on > said * 1.5 + 0.1 {
+        let long: str = if last >= 1000 { "is still going 10 s" } else { "goes on for ${vst.fixed(goes_on.to_f64(), 1)} s" }
+        say("Worth a look: the sound $long after its input ends, and `tail` says ${vst.fixed(said.to_f64(), 1)} s. A host may cut it off there")
+    }
+}
+/// Looks for notes that nobody will ever end: the keys are up and the song has stopped.
+priv fn warn_hung<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() needs { std.sys.Stdio } {
+    let info = vst.Plugin.info<T>()
+    if !info.sends_notes { return }
+    let d = deck<T, P>(vst.Setup { rate: 48000.0, max_frames: 480, channels: 2 }, [s.normal(s.default) for s in vst.Params.specs<P>()], 120.0)
+    let hears = info.role == .Instrument || info.takes_notes
+    // The block each note started in, by channel and key.
+    let started: Vec<u64> = Vec.filled(2048, 0)
+    for b in 0..1000 {
+        for ch in 0..2 {
+            let xs = d.stage.whole(ch, 480)
+            for i in 0..480 { xs[i] = 0.0 }
+        }
+        if hears && b < 400 && b % 50 == 0 { d.stage.push(0, .Event { event: .NoteOn { note: (48 + b / 10).to_u8(), velocity: 0.8, channel: 0, id: -1 } }) }
+        if hears && b >= 100 && b < 500 && b % 50 == 0 { d.stage.push(240, .Event { event: .NoteOff { note: (48 + (b - 100) / 10).to_u8(), velocity: 0.5, channel: 0, id: -1 } }) }
+        if b == 600 { d.stopped = true }
+        d.play(480)
+        for s in d.stage.sent() { if s.event is .NoteOn { note, channel, .. } { started[(channel & 15).to_u64() * 128 + (note & 127).to_u64()] = b } }
+    }
+    for i in 0..2048 {
+        let (note, channel) = ((i % 128).to_u8(), (i / 128).to_u8())
+        if started[i] < 600 && d.stage.io.hangs(note, channel) {
+            say("Worth a look: it sent ${vst.note_name(note)} (key $note) after ${vst.fixed(started[i].to_f64() / 100.0, 1)} s and never ended it, though the keys are up and the song has stopped. `io.play` ends notes by itself")
+            return
+        }
+    }
+}
+// Playing.
+
+/// The plugin with everything around it, as a host would run it.
+priv struct Deck<T, P> { engine: vst.Engine<T, P>, stage: vst.Stage, setup: vst.Setup, beat: f64, tempo: f64, stopped: bool, world: World, normal: Vec<f64> }
+priv fn deck<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(setup: vst.Setup, normal: Vec<f64>, tempo: f64) -> Deck<T, P> {
+    deck_in<T, P>(setup, normal, tempo, plain_world<T, P>())
+}
+priv fn deck_in<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(setup: vst.Setup, normal: Vec<f64>, tempo: f64, move world: World) -> Deck<T, P> {
+    let engine = vst.Engine.start<T, P>(setup, normal)
+    let sounds = [vst.prepared<T, P>(setup, slot, normal, world.clone_file(slot)) for slot in 0..world.files.len()]
+    let stage = vst.Stage.new(setup, engine.latency().to_u64(), false).keeping(vst.Plugin.info<T>().keeps, world.kept).sounding(move sounds)
+    Deck { engine, stage, setup, beat: 0.0, tempo, stopped: false, world: move world, normal: normal.clone() }
+}
+priv fn Deck.play<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut d: Deck<T, P>, frames: u64) {
+    let per_beat = 60.0 * d.setup.rate.to_f64() / d.tempo
+    d.stage.set_transport(vst.Transport { playing: !d.stopped, tempo: d.tempo, beat: d.beat, bar: (d.beat / 4.0).floor() * 4.0, frame: (d.beat * per_beat).to_i64() })
+    d.engine.run(mut d.stage, frames)
+    if !d.stopped { d.beat += frames.to_f64() / per_beat }
+    // What a host does in the background is done here before the next block.
+    let wanted = d.stage.take_wanted()
+    for slot in 0..d.stage.sounds() {
+        if (wanted >> slot) & 1 == 1 { let _ = d.stage.swap_sound(slot, vst.prepared<T, P>(d.setup, slot, d.normal, d.world.clone_file(slot))) }
+    }
+}
+/// What the next `n` frames bring: sound, a sidechain, parameters that move, and notes. Returns how
+/// many of the `score` have been played.
+priv fn Deck.feed<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut d: Deck<T, P>, at: u64, n: u64, sound: Sound, side: Sound, asked: Asked, score: Vec<Moment>, played: u64) -> u64 {
+    let rate = d.setup.rate.to_f64()
+    for ch in 0..d.setup.channels {
+        let xs = d.stage.whole(ch, n)
+        for i in 0..n { xs[i] = sample(sound, at + i, std.num.min(ch, sound.channels - 1)) }
+    }
+    for ch in 0..2 {
+        let xs = d.stage.whole_side(ch, n)
+        for i in 0..n { xs[i] = sample(side, at + i, std.num.min(ch, side.channels - 1)) }
+    }
+    for (index, normal, when) in asked.moves {
+        let frame = (when * rate).to_u64()
+        if frame >= at && frame < at + n { d.stage.push(frame - at, .Param { index, normal }); d.normal[index] = normal }
+    }
+    let next = played
+    while next < score.len() && (score[next].at * rate).to_u64() < at + n {
+        d.stage.push((score[next].at * rate).to_u64() - at, .Event { event: score[next].event })
+        next += 1
+    }
+    next
+}
+
+priv fn silence(rate: u32) -> Sound { Sound { rate, channels: 2, samples: [] } }
+priv fn read_sound(path: str) -> Sound needs { std.sys.Fs } fails { Stop } {
+    try { read_wav(std.sys.Fs.read(path)?)? } catch {
+        std.sys.IoError { .. } => fail stop("can't read $path")
+        std.Malformed { .. } => fail stop("$path isn't a WAV file of 16, 24 or 32 bits")
+    }
+}
+
+/// `render song.wav out.wav Drive="12 dB"` for an effect, and `render out.wav notes=60,64,67` for
+/// an instrument. Both play on for a while, so that echoes are heard.
+priv fn render<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let info = vst.Plugin.info<T>()
+    let instrument = info.role == .Instrument
+    let plays = instrument || info.takes_notes
+    let asked = read_args<T, P>(args, plays)?
+    // Something that only needs notes can go without a sound file.
+    let alone = instrument || (plays && asked.files.len() == 1)
+    let most: u64 = if instrument { 1 } else { 2 }
+    if asked.files.len() == 0 || asked.files.len() > most || (!alone && asked.files.len() < 2) {
+        let files = "${if instrument { "" } else if plays { "[IN.wav] " } else { "IN.wav " }}OUT.wav${if info.sidechain { " [side=KICK.wav]" } else { "" }}"
+        let notes: str = if plays { " [notes=60,64,67 | midi=IN.mid] [sent=OUT.mid]" } else { "" }
+        let more = "${if info.sounds > 0 { " [load=SOUND.wav]" } else { "" }}${if info.keeps.count > 0 { " [keep=1,0,0.5 | keep=./numbers.txt]" } else { "" }}"
+        fail stop("usage: render $files$notes$more [\"Drive=12 dB\"] [\"Drive=0 dB@1.5\"] [seconds=8${if plays { " velocity=0.3 wheel=1 bend=-1" } else { "" }} tempo=90${if instrument { " rate=96000" } else { "" }}]")
+    }
+    let out = if alone { asked.files[0].clone() } else { asked.files[1].clone() }
+    let beside = asked.side != ""
+    let side = if beside { read_sound(asked.side)? } else { silence(asked.rate) }
+    let sound = if alone { silence(if beside { side.rate } else { asked.rate }) } else { read_sound(asked.files[0])? }
+    if beside && side.rate != sound.rate { fail stop("the sidechain has another rate: ${side.rate} Hz, not ${sound.rate} Hz") }
+    if sound.channels > 2 || side.channels > 2 { fail stop("only mono and stereo files") }
+    let setup = vst.Setup { rate: sound.rate.to_f32(), max_frames: 512, channels: sound.channels, offline: true }
+    let d = deck_in<T, P>(setup, asked.normal, asked.tempo, world_of<T, P>(asked)?)
+    let rate = sound.rate.to_u64()
+    let late = d.engine.latency().to_u64()
+    let score = if plays { score_of(asked, !instrument)? } else { [] }
+    if plays && !instrument && !asked.quiet && asked.notes.len() == 0 && asked.midi.len() == 0 { say("It holds C2, C3, E3, G3 and C4, since it takes notes. `notes=C3,E3` holds others, and `notes=none` none") }
+    let ends = if score.len() > 0 { score[score.len() - 1].at } else { 0.0 }
+    let length = if asked.seconds > 0.0 { (asked.seconds * rate.to_f64()).to_u64() } else { std.num.max(std.num.max(sound.frames(), if instrument { side.frames() } else { 0 }), (ends * rate.to_f64()).to_u64() + (if plays { rate / 2 } else { 0 })) }
+    let tail = match d.engine.tail() { .None => if instrument { rate } else { 0 }, .Seconds { length: s } => (s.clamp(0.0, 20.0) * sound.rate.to_f32()).to_u64(), .Endless => rate * 5 }
+    let made = Sound { rate: sound.rate, channels: setup.channels, samples: Vec.with_capacity((length + tail) * setup.channels) }
+    d.stage.push(0, .Event { event: .Wheel { amount: asked.wheel } })
+    d.stage.push(0, .Event { event: .Bend { amount: asked.bend } })
+    let sent: Vec<Moment> = []
+    let next: u64 = 0
+    let peak: f32 = 0.0
+    let at: u64 = 0
+    let end = length + tail + late
+    while at < end {
+        let n = std.num.min(end - at, 512)
+        next = d.feed(at, n, sound, side, asked, score, next)
+        d.play(n)
+        for s in d.stage.sent() { sent.push(Moment { at: (at + s.frame).to_f64() / rate.to_f64(), event: s.event }) }
+        for i in 0..n {
+            if at + i < late { continue }
+            for ch in 0..setup.channels {
+                let y = d.stage.whole(ch, n)[i]
+                peak = peak.max(y.abs())
+                made.samples.push(y)
+            }
+        }
+        at += n
+    }
+    try { std.sys.Fs.write(out, std.bytes.Bytes.into_vec(write_wav(made)))? } catch { std.sys.IoError { .. } => fail stop("can't write $out") }
+    say("$out: ${vst.fixed(made.frames().to_f64() / sound.rate.to_f64(), 1)} s, peak ${vst.fixed((20.0 * std.f32.log10(peak.max(0.000001))).to_f64(), 1)} dB")
+    if sent.len() > 0 {
+        let first = [sent_text((sent[i].at * rate.to_f64() + 0.5).to_u64(), sent[i].event) for i in 0..std.num.min(sent.len(), 12)]
+        say("It sent ${sent.len()} notes and other events. The first ones, by frame: ${std.text.join(first, ", ")}")
+    }
+    if asked.sent.len() > 0 {
+        try { std.sys.Fs.write(asked.sent, std.bytes.Bytes.into_vec(write_midi(sent, asked.tempo)))? } catch { std.sys.IoError { .. } => fail stop("can't write ${asked.sent}") }
+        say(asked.sent)
+    }
+}
+/// What to play: a MIDI file, or a few notes one after the other and then all together. An effect on
+/// notes is easier to follow when they are `held` all the time.
+priv fn score_of(asked: Asked, held: bool) -> Vec<Moment> needs { std.sys.Fs } fails { Stop } {
+    if asked.midi.len() > 0 {
+        let bytes = try { std.sys.Fs.read(asked.midi)? } catch { std.sys.IoError { .. } => fail stop("can't read ${asked.midi}") }
+        return try { read_midi(bytes)? } catch { std.Malformed { .. } => fail stop("${asked.midi} isn't a MIDI file this can read") }
+    }
+    if asked.quiet { return [] }
+    let notes: Vec<u8> = if asked.notes.len() > 0 { asked.notes.clone() } else { [48u8, 60, 64, 67, 72] }
+    let each = 2.0 / notes.len().to_f64()
+    let out: Vec<Moment> = []
+    for k in 0..(if held { 0 } else { notes.len() }) {
+        out.push(Moment { at: each * k.to_f64(), event: .NoteOn { note: notes[k], velocity: asked.velocity, channel: 0, id: -1 } })
+        out.push(Moment { at: each * (k + 1).to_f64(), event: .NoteOff { note: notes[k], velocity: 0.5, channel: 0, id: -1 } })
+    }
+    for n in notes { out.push(Moment { at: if held { 0.0 } else { 2.0 }, event: .NoteOn { note: n, velocity: asked.velocity, channel: 0, id: -1 } }) }
+    for n in notes { out.push(Moment { at: 3.5, event: .NoteOff { note: n, velocity: 0.5, channel: 0, id: -1 } }) }
+    out
+}
+priv fn sent_text(frame: u64, e: vst.Event) -> str {
+    match e {
+        .NoteOn { note, .. } => "${vst.note_name(note)} (key $note) on at $frame"
+        .NoteOff { note, .. } => "${vst.note_name(note)} (key $note) off at $frame"
+        _ => "something that isn't a note at $frame"
+    }
+}
+priv fn sample(s: Sound, frame: u64, channel: u64) -> f32 { if frame < s.frames() { s.samples[frame * s.channels + channel] } else { 0.0 } }
+
+/// How much of a core the plugin takes, with every control where it starts unless told otherwise.
+priv fn speed<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>(args: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let instrument = vst.Plugin.info<T>().role == .Instrument
+    let plays = instrument || vst.Plugin.info<T>().takes_notes
+    let asked = read_args<T, P>(args, plays)?
+    if asked.files.len() > 0 || asked.side != "" { fail stop("`speed` plays noise, into the sidechain too, so it takes no sound files. It does take parameters, notes, preset, load and keep") }
+    let notes: Vec<u8> = if !plays || asked.quiet { [] } else if asked.notes.len() > 0 { asked.notes.clone() } else { [48u8, 55, 60, 63, 67, 70, 74, 79] }
+    let world = world_of<T, P>(asked)?
+    let what = if instrument { "${notes.len()} notes" } else if plays { "sound and ${notes.len()} notes" } else { "sound" }
+    for size in [64u64, 512] {
+        let (usual, worst) = timed<T, P>(size, asked, world, instrument, notes, true, true)
+        say("$what in blocks of $size: $usual % of one core, the slowest block $worst %")
+    }
+    let (open, closed) = (timed<T, P>(512, asked, world, instrument, notes, true, true).0, timed<T, P>(512, asked, world, instrument, notes, true, false).0)
+    if (std.num.parse_f64(closed) ?? 0.0) < (std.num.parse_f64(open) ?? 0.0) * 0.9 { say("the same with the window closed: $closed %") }
+    let (usual, _) = timed<T, P>(512, asked, world, instrument, notes, false, true)
+    say("silence: $usual % of one core")
+    say("drawing the window: ${drawing<P, F>(asked, world)} ms, up to 60 times a second while something in it moves")
+}
+priv fn drawing<P: vst.Params, F: panel.Panel>(asked: Asked, world: World) -> str needs { std.sys.Clock } {
+    let size = panel.Panel.size<F>()
+    let ui = panel.Ui.new(vst.Params.specs<P>(), size, size.width.to_u64(), size.height.to_u64())
+    for i in 0..asked.normal.len() { ui.sync(i, asked.normal[i]) }
+    ui.sync_kept(vst.Kept { count: world.kept.len() }, world.kept)
+    let slots = world.slots()
+    ui.sync_sounds(slots.len())
+    for i in 0..slots.len() { ui.sync_sound(i, slots[i].path, slots[i].state, slots[i].picture) }
+    let face = panel.Panel.new<F>()
+    let total: u64 = 0
+    for n in 0..110 {
+        let start = std.sys.Clock.now()
+        ui.beat()
+        panel.frame(mut face, mut ui)
+        let _ = ui.end_frame()
+        if n >= 10 { total += std.sys.Clock.now() - start }
+    }
+    vst.fixed(total.to_f64() / 100.0 / 1.0e6, 1)
+}
+/// The average and the slowest block over ten seconds, after a second of sound if it's silence
+/// that is being measured.
+priv fn timed<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(size: u64, asked: Asked, world: World, instrument: bool, notes: Vec<u8>, loud: bool, open: bool) -> (str, str) needs { std.sys.Clock } {
+    let d = deck_in<T, P>(vst.Setup { rate: 48000.0, max_frames: size, channels: 2 }, asked.normal, asked.tempo, world.clone())
+    d.stage.watch(open)
+    let blocks = 48000 * 10 / size
+    let lead = 48000 / size
+    let (total, worst) = (0u64, 0u64)
+    for n in notes { d.stage.push(0, .Event { event: .NoteOn { note: n, velocity: asked.velocity, channel: 0, id: -1 } }) }
+    for b in 0..blocks + lead {
+        let on = loud || b < lead
+        for ch in 0..2 {
+            let xs = d.stage.whole(ch, size)
+            for i in 0..size { xs[i] = if instrument || !on { 0.0 } else { vst.noise(b * size + i + ch * 7) } }
+        }
+        if b == lead && !loud { for n in notes { d.stage.push(0, .Event { event: .NoteOff { note: n, velocity: 0.5, channel: 0, id: -1 } }) } }
+        let start = std.sys.Clock.now()
+        d.play(size)
+        let took = std.sys.Clock.now() - start
+        // The first second warms up the caches.
+        if b >= lead { total += took; worst = std.num.max(worst, took) }
+    }
+    let budget = size.to_f64() / 48000.0 * 1.0e9
+    (vst.fixed(total.to_f64() / blocks.to_f64() / budget * 100.0, 3), vst.fixed(worst.to_f64() / budget * 100.0, 2))
+}
+
+/// `look out.png Drive="12 dB"` draws the panel to a file, twice as large as it opens, after a
+/// second of noise or a chord so that the meters show something. `look out.png song.wav` plays that
+/// instead, and `seconds=3.5` stops elsewhere.
+priv fn look<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let info = vst.Plugin.info<T>()
+    let instrument = info.role == .Instrument
+    let plays = instrument || info.takes_notes
+    let asked = read_args<T, P>(args, plays)?
+    // The picture is the one that ends in .png, first or last, so that no sound file is written over.
+    let pictures = [p.clone() for p in asked.files if p.ends_with(".png")]
+    let sounds = [p.clone() for p in asked.files if !p.ends_with(".png")]
+    let heard = sounds.len()
+    if pictures.len() != 1 || heard > (if instrument { 0 } else { 1 }) {
+        fail stop("usage: look OUT.png${if instrument { "" } else { " [IN.wav]" }}${if info.sidechain { " [side=KICK.wav]" } else { "" }}${if plays { " [notes=60,64,67 | midi=IN.mid]" } else { "" }} [\"Drive=12 dB\"] [seconds=1]")
+    }
+    let out = pictures[0].clone()
+    let sound = if heard == 0 { silence(asked.rate) } else { read_sound(sounds[0])? }
+    let side = if asked.side != "" { read_sound(asked.side)? } else { silence(sound.rate) }
+    if sound.channels > 2 || side.channels > 2 { fail stop("only mono and stereo files") }
+    if side.rate != sound.rate && !instrument { fail stop("the sidechain has another rate: ${side.rate} Hz, not ${sound.rate} Hz") }
+    let world = world_of<T, P>(asked)?
+    let d = deck_in<T, P>(vst.Setup { rate: (if instrument { side.rate } else { sound.rate }).to_f32(), max_frames: 512, channels: 2 }, asked.normal, asked.tempo, world.clone())
+    let score = if plays { score_of(asked, true)? } else { [] }
+    let next: u64 = 0
+    let blocks = ((if asked.seconds > 0.0 { asked.seconds } else { 1.0 }) * d.setup.rate.to_f64() / 512.0).to_u64() + 1
+    for b in 0..blocks {
+        next = d.feed(b * 512, 512, sound, side, asked, score, next)
+        // Whatever no file was given for gets noise.
+        for ch in 0..2 {
+            if heard == 0 && !instrument { let xs = d.stage.whole(ch, 512); for i in 0..512 { xs[i] = vst.noise(b * 512 + i + ch * 7) } }
+            if side.samples.is_empty() { let xs = d.stage.whole_side(ch, 512); for i in 0..512 { xs[i] = vst.noise(b * 512 + i + ch * 7 + 99) } }
+        }
+        d.play(512)
+    }
+    let sounds = [panel.Slot { path: world.paths[i].clone(), state: if world.files[i] is .Some(_) { .Ready } else { .None }, picture: vst.Plugin.picture<T>(i, d.stage.io.sound(i)) } for i in 0..world.files.len()]
+    let c = panel.picture<F>(vst.Params.specs<P>(), d.normal, info.keeps, d.stage.kept(), sounds, [r.name.clone() for r in vst.ready_presets<T, P>()], asked.preset, d.stage.meters(), d.stage.transport(), 2)
+    try { std.sys.Fs.write(out, std.bytes.Bytes.into_vec(c.png()))? } catch { std.sys.IoError { .. } => fail stop("can't write $out") }
+    say("$out: ${c.width} x ${c.height}")
+}

@@ -1,0 +1,35 @@
+/// Gain: the smallest plugin there is. One parameter, one line of sound, and the window comes free.
+namespace gain
+
+// The range is the type. Nothing can put a value outside it.
+pub type Level = f32 where self >= -60.0 && self <= 12.0
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    @vst.Params(default: "0 dB")
+    level: Level
+}
+
+@derive(vst.Prove)
+pub struct Gain { params: Params }
+
+impl vst.Plugin<Params> for Gain {
+    fn info() -> vst.Info { vst.Info { name: "Gain", vendor: "Examples" } }
+    fn new(setup: vst.Setup, params: Params) -> Self { Gain { params } }
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let g = dsp.gain(plugin.params.level)
+        io.map { _, x => x * g }
+    }
+}
+
+/// No `draw`, so the window is a knob for every parameter.
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face { fn new() -> Self { Face {} } }
+
+test "6 dB is about twice as loud" {
+    let r = vst.Rehearsal.new<Gain, Params>(48000.0, 2)
+    r.set(Params.Id.Level, 6.0)
+    let out = r.play(480) { _, _ => 0.25 }
+    assert (vst.peak(out[0]) - 0.499).abs() < 0.001
+}

@@ -1,0 +1,92 @@
+/// Enums whose values can be numbered, such as a plugin's meters or its parameters' names.
+namespace vst
+
+/// Settings for one value of a list: `@vst.Choice(name: "1/8 D") EighthDotted`.
+pub struct ChoiceAttrs {
+    /// What the host and the panel show. Without it, `LowPass` is shown as "Low Pass".
+    pub name: str = ""
+}
+
+/// `@derive(Copy, vst.Choice)` on an enum without payloads, for a parameter that is a list, or for a
+/// plugin's meters.
+@deriver(vst.derive_choice, attrs: vst.ChoiceAttrs, uses: [std.Option])
+pub trait Choice {
+    fn count() -> u64
+    /// Its place in the enum, from 0.
+    fn index(v: Self) -> u64
+    /// What each value is called. Meters don't need it.
+    fn labels() -> Vec<str> { [] }
+}
+
+/// The names `@derive(vst.Params)` gives a plugin's parameters: `Params.Id.Cutoff`. It's apart from
+/// [[Choice]] so that a meter can't be taken for a parameter.
+pub trait ParamId {
+    /// How many parameters there are, those in groups included.
+    fn count() -> u64
+    /// Its place among them. For a group, the place of its first.
+    fn index(v: Self) -> u64
+    /// How many copies there are of it: more than 1 for an array of groups.
+    fn copies(v: Self) -> u64 { 1 }
+    /// How many parameters one copy is.
+    fn size(v: Self) -> u64 { 1 }
+}
+
+/// A parameter inside a group. See [[at]].
+@derive(Copy)
+pub struct Inside { priv place: u64 }
+impl ParamId for Inside {
+    fn count() -> u64 { std.u64.MAX }
+    fn index(v: Self) -> u64 { v.place }
+}
+/// A parameter in copy `nth` of a group, from 0. For `ops: [Op; 4]` in `Params`:
+///
+/// ```blood
+/// ui.knob(cell, vst.at(Params.Id.Ops, 2, Op.Id.Ratio))
+/// ```
+///
+/// A group that isn't an array is [[within]] instead. Groups in groups nest the same way:
+/// `vst.within(Params.Id.Voice, vst.at(Voice.Id.Ops, 2, Op.Id.Ratio))`.
+pub fn at<G: ParamId, I: ParamId>(group: G, nth: u64, id: I) -> Inside requires nth < ParamId.copies(group) && ParamId.index(id) < ParamId.size(group) {
+    Inside { place: ParamId.index(group) + nth * ParamId.size(group) + ParamId.index(id) }
+}
+
+/// The same for a group that there is one of: `ui.knob(cell, vst.within(Params.Id.Filter, Filter.Id.Cutoff))`.
+pub fn within<G: ParamId, I: ParamId>(group: G, id: I) -> Inside requires ParamId.copies(group) == 1 && ParamId.index(id) < ParamId.size(group) { at(group, 0, id) }
+
+/// The two functions of a [[Choice]], for `target`'s variants.
+priv fn choice_fns(mut b: std.meta.Builder, target: std.meta.Def, variants: Vec<std.meta.Variant>) -> Vec<std.meta.ImplFn> {
+    let arms: Vec<std.meta.MatchArm> = []
+    for k in 0..variants.len() {
+        let pat = std.meta.push_pat(mut b, .Variant { ty: target, variant: variants[k].name.clone(), fields: [] })
+        let nth = std.meta.u64_lit(mut b, k)
+        arms.push(std.meta.arm(mut b, pat, nth))
+    }
+    let v = std.meta.param(mut b, 0)
+    let count = std.meta.u64_lit(mut b, variants.len())
+    let index = std.meta.match_expr(mut b, v, arms)
+    [
+        std.meta.ImplFn { name: "count", overflow: .Default, body: count },
+        std.meta.ImplFn { name: "index", overflow: .Default, body: index },
+    ]
+}
+
+@budget(max_steps: 5000000)
+pub fn derive_choice(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let .Enum { linear: false, variants } = std.meta.def_info(s, s.target).shape else {
+        return .Refuse { field: "", reason: "`vst.Choice` goes on an enum" }
+    }
+    if variants.len() == 0 { return .Refuse { field: "", reason: "`vst.Choice` needs at least one value" } }
+    for v in variants {
+        if v.fields.len() != 0 { return .Refuse { field: v.name.clone(), reason: "`vst.Choice` can't number a value that carries data" } }
+    }
+    let b = std.meta.builder(s)
+    let fns = choice_fns(mut b, s.target, variants)
+    let labels: Vec<std.meta.Expr> = []
+    for v in variants {
+        let shown: str = std.meta.attr_str(v.attrs, "name", title(v.name)) catch { std.meta.Refused { field, reason } => return .Refuse { field, reason } }
+        labels.push(std.meta.str_lit(mut b, shown))
+    }
+    let all = quote { [..$labels] }
+    fns.push(std.meta.ImplFn { name: "labels", overflow: .Default, body: all })
+    std.meta.emit(b, fns)
+}

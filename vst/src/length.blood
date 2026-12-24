@@ -1,0 +1,46 @@
+/// Times that follow the song.
+namespace vst
+
+/// A note's length, ready to be a parameter: `time: vst.Length = .Eighth`.
+@derive(Copy, Eq, vst.Choice)
+pub enum Length {
+    @vst.Choice(name: "1/32") ThirtySecond
+    @vst.Choice(name: "1/16 T") SixteenthTriplet
+    @vst.Choice(name: "1/16") Sixteenth
+    @vst.Choice(name: "1/8 T") EighthTriplet
+    @vst.Choice(name: "1/16 D") SixteenthDotted
+    @vst.Choice(name: "1/8") Eighth
+    @vst.Choice(name: "1/4 T") QuarterTriplet
+    @vst.Choice(name: "1/8 D") EighthDotted
+    @vst.Choice(name: "1/4") Quarter
+    @vst.Choice(name: "1/2 T") HalfTriplet
+    @vst.Choice(name: "1/4 D") QuarterDotted
+    @vst.Choice(name: "1/2") Half
+    @vst.Choice(name: "1/2 D") HalfDotted
+    @vst.Choice(name: "1/1") Whole
+}
+/// In quarter notes, the beats of [[Transport]]. A whole note is 4.
+pub fn Length.beats(l: Length) -> f64 {
+    match l {
+        .ThirtySecond => 0.125
+        .SixteenthTriplet => 1.0 / 6.0
+        .Sixteenth => 0.25
+        .EighthTriplet => 1.0 / 3.0
+        .SixteenthDotted => 0.375
+        .Eighth => 0.5
+        .QuarterTriplet => 2.0 / 3.0
+        .EighthDotted => 0.75
+        .Quarter => 1.0
+        .HalfTriplet => 4.0 / 3.0
+        .QuarterDotted => 1.5
+        .Half => 2.0
+        .HalfDotted => 3.0
+        .Whole => 4.0
+    }
+}
+/// How many quarter notes a bar has: 3 in 3/4 and 6/8, and 4 in 4/4. `vst.Length` is about notes, and
+/// `1/1` is always 4 of them. For a grid of whole bars, use this.
+pub fn Transport.bar_beats(t: Transport) -> f64 { t.beats_per_bar.to_f64() * 4.0 / t.beat_unit.to_f64().max(1.0) }
+/// How long `beats` take at the song's tempo: `io.transport().seconds(p.time.beats())`. Limit it to
+/// what your buffers hold, as a slow song makes it long.
+pub fn Transport.seconds(t: Transport, beats: f64) -> f32 { (beats * 60.0 / t.tempo.max(1.0)).to_f32() }

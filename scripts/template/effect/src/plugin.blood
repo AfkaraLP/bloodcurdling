@@ -1,0 +1,62 @@
+/// My Plugin: a filter that opens and closes.
+namespace my_plugin
+
+// A parameter's type is its range. Nothing can put a value outside it.
+pub type Cutoff = f32 where self >= 20.0 && self <= 20_000.0
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    @vst.Params(default: "2 kHz", curve: .Log)
+    cutoff: Cutoff
+    @vst.Params(default: "20 %")
+    resonance: Percent
+    @vst.Params(default: "100 %")
+    mix: Percent
+}
+
+@derive(vst.Prove)
+pub struct MyPlugin {
+    /// The framework keeps this up to date.
+    params: Params
+    /// One for each channel.
+    filters: [dsp.Filter; 2]
+    cutoff: dsp.Smooth
+}
+
+impl vst.Plugin<Params> for MyPlugin {
+    fn info() -> vst.Info { vst.Info { name: "My Plugin", vendor: "Me" } }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let filter = dsp.Filter.new(dsp.low_pass(params.cutoff, 0.7, setup.rate))
+        MyPlugin { params, filters: [filter, filter], cutoff: dsp.Smooth.new(setup.rate, 0.01, params.cutoff) }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        for i in 0..io.frames() {
+            let tone = dsp.low_pass(plugin.cutoff.next(p.cutoff), 0.7 + 9.0 * p.resonance, io.rate())
+            for ch in 0..io.channels() {
+                let x = io.get(ch, i)
+                plugin.filters[ch].set(tone)
+                io.set(ch, i, dsp.mix(x, plugin.filters[ch].next(x), p.mix))
+            }
+        }
+    }
+}
+
+/// The window. `draw` runs whenever something moved.
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 360, height: 160 } }
+    fn new() -> Self { Face {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        let area = ui.area().inset(12.0)
+        ui.card(area)
+        let cells = area.inset(12.0).columns(3)
+        ui.knob(cells[0], Params.Id.Cutoff)
+        ui.knob(cells[1], Params.Id.Resonance)
+        ui.knob(cells[2], Params.Id.Mix)
+    }
+}

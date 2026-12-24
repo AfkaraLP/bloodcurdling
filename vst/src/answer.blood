@@ -1,0 +1,129 @@
+/// How a plugin's own code and the host layer talk to each other.
+///
+/// A plugin package exports one function, and everything goes through it:
+///
+/// ```blood
+/// @export("vst_plugin")
+/// pub fn plugin(call: vst.Call) -> u64 { vst.answer(Gain_PROVEN, call) }
+/// ```
+///
+/// It is an export rather than a function pointer because Blood contains a trap at an export: the
+/// call returns 0, the host carries on, and the plugin passes its input through until restarted.
+namespace vst
+
+/// A question from the host layer. Hand it to [[answer]].
+@repr(C) @derive(Copy)
+pub struct Call {
+    /// Which plugin of the package is meant, from 0.
+    pub plugin: u32
+    priv op: u32
+    priv a: u64
+    priv b: u64
+    priv c: u64
+    priv rate: f32
+    priv flags: u32
+}
+
+priv const OP_DESCRIBE: u32 = 1
+priv const OP_START: u32 = 2
+priv const OP_RUN: u32 = 3
+priv const OP_DROP: u32 = 4
+priv const OP_PREPARE: u32 = 5
+
+/// A sound to be made: see [[Plugin.prepare]].
+pub struct Order { pub setup: Setup, pub slot: u64, pub normal: Vec<f64>, pub file: Option<Sound> }
+
+/// What came of it, and what the window sees of that: see [[Plugin.picture]].
+pub struct Made { pub sound: Sound, pub picture: Vec<f32> }
+
+/// Everything a format needs to know about a plugin that isn't running.
+pub struct Described {
+    pub info: Info
+    pub specs: Vec<ParamSpec>
+    /// What each meter says in silence.
+    pub rest: Vec<f32>
+    /// What it keeps at first.
+    pub first: Vec<f32>
+    pub presets: Vec<Ready>
+}
+/// A plugin that is running: `engine` is a handle for the calls below.
+@derive(Copy)
+pub struct Started { pub engine: u64, pub latency: u32, pub tail: Tail }
+
+pub fn Call.describe(plugin: u32) -> Call { Call { plugin, op: OP_DESCRIBE, a: 0, b: 0, c: 0, rate: 0.0, flags: 0 } }
+/// `normal` is a handle to the parameters' normalized values, which the call takes.
+pub fn Call.start(plugin: u32, setup: Setup, normal: u64) -> Call {
+    Call { plugin, op: OP_START, a: normal, b: setup.max_frames, c: setup.channels, rate: setup.rate, flags: if setup.offline { 1 } else { 0 } }
+}
+pub fn Call.run(plugin: u32, engine: u64, stage: u64, frames: u64) -> Call {
+    Call { plugin, op: OP_RUN, a: engine, b: stage, c: frames, rate: 0.0, flags: 0 }
+}
+pub fn Call.drop(plugin: u32, engine: u64) -> Call { Call { plugin, op: OP_DROP, a: engine, b: 0, c: 0, rate: 0.0, flags: 0 } }
+
+/// `order` is a handle to an [[Order]], which the call takes. The answer is a handle to a [[Made]].
+pub fn Call.prepare(plugin: u32, order: u64) -> Call { Call { plugin, op: OP_PREPARE, a: order, b: 0, c: 0, rate: 0.0, flags: 0 } }
+
+/// Answers any [[Call]] for the plugin that `proven` is about.
+///
+/// Several plugins in one package:
+///
+/// ```blood
+/// match call.plugin {
+///     0 => vst.answer(Comp_PROVEN, call)
+///     1 => vst.answer(Gate_PROVEN, call)
+///     _ => 0
+/// }
+/// ```
+pub fn answer<T: Plugin<P> + Prove + std.Portable + std.Storable, P: Params + std.Portable + std.Storable>(proven: Proven<T, P>, call: Call) -> u64 {
+    if call.op == OP_DESCRIBE {
+        return std.hot.box_new_shared<Described>(Described { info: Plugin.info<T>(), specs: Params.specs<P>(), rest: resting<T, P>(), first: first_kept<T, P>(), presets: ready_presets<T, P>() })
+    }
+    if call.op == OP_START {
+        let normal = std.hot.box_into_inner<Vec<f64>>(call.a)
+        let setup = Setup { rate: call.rate, max_frames: call.b, channels: call.c, offline: call.flags == 1 }
+        let e = Engine.start<T, P>(setup, normal)
+        let (latency, tail) = (e.latency(), e.tail())
+        let engine = std.hot.box_new_shared<Box<Engine<T, P>>>(Box.new(move e))
+        return std.hot.box_new_shared<Started>(Started { engine, latency, tail })
+    }
+    if call.op == OP_RUN { return run_boxed<T, P>(call.a, call.b, call.c) }
+    if call.op == OP_PREPARE {
+        let Order { setup, slot, normal, file } = std.hot.box_into_inner<Order>(call.a)
+        let sound = prepared<T, P>(setup, slot, normal, move file)
+        let picture = Plugin.picture<T>(slot, sound)
+        return std.hot.box_new_shared<Made>(Made { sound: move sound, picture })
+    }
+    if call.op == OP_DROP { return if std.hot.try_box_drop<Box<Engine<T, P>>>(call.a) { 1 } else { 0 } }
+    0
+}
+
+/// Plays a moment of silence, to see what the meters say. An editor can be open before the host
+/// plays anything, and a meter in decibels at 0 would look full.
+priv fn resting<T: Plugin<P> + Prove, P: Params>() -> Vec<f32> {
+    let setup = Setup { rate: 48000.0, max_frames: 64, channels: 2 }
+    let specs = Params.specs<P>()
+    let e = Engine.start<T, P>(setup, [s.normal(s.default) for s in specs])
+    let s = Stage.new(setup, e.latency().to_u64(), false).keeping(Plugin.info<T>().keeps, first_kept<T, P>()).sounding(first_sounds<T, P>(setup, [s.normal(s.default) for s in specs]))
+    e.run(mut s, 64)
+    [x for x in s.meters()]
+}
+
+priv fn run_boxed<T: Plugin<P> + Prove + std.Portable + std.Storable, P: Params + std.Portable + std.Storable>(engine: u64, stage: u64, frames: u64) -> u64 {
+    let .Claimed(pair) = move std.hot.try_box_lease<Box<Engine<T, P>>>(engine, std.hot.box_key<Box<Engine<T, P>>>()) else { return 0 }
+    let (el, e) = move pair
+    match move std.hot.try_box_lease<Box<Stage>>(stage, std.hot.box_key<Box<Stage>>()) {
+        .Claimed(held) => {
+            let (sl, s) = move held
+            let es = e.view_of_mut()
+            let ss = s.view_of_mut()
+            es[0].run(mut ss[0], frames)
+            std.hot.box_restore(move sl, move s)
+            std.hot.box_restore(move el, move e)
+            1
+        }
+        .Busy | .Invalid => {
+            std.hot.box_restore(move el, move e)
+            0
+        }
+    }
+}

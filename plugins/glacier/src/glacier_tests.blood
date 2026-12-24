@@ -1,0 +1,46 @@
+/// Freezing, which takes a knob that moves while it plays.
+namespace glacier
+
+priv fn wet() -> vst.Rehearsal<Glacier, Params> {
+    let r = vst.Rehearsal.new<Glacier, Params>(48000.0, 2)
+    r.set(Params.Id.Mix, 1.0)
+    r.set(Params.Id.Decay, 1.0)
+    r.set(Params.Id.Shimmer, 0.0)
+    r
+}
+priv fn hiss(i: u64, ch: u64) -> f32 { vst.noise(i * 2 + ch) * 0.3 }
+
+test "it fades at the speed it says" {
+    let r = wet()
+    let _ = r.play(48000) { i, ch => hiss(i, ch) }
+    let early = vst.loudness(r.play(4800, { _, _ => 0.0 })[0])
+    let _ = r.play(19200) { _, _ => 0.0 }
+    let late = vst.loudness(r.play(4800, { _, _ => 0.0 })[0])
+    // Half a second is half of the 60 dB, give or take the damping.
+    let lost = dsp.decibels(early / late)
+    assert lost > 27.0 && lost < 42.0
+}
+test "a frozen moment stays" {
+    let r = wet()
+    let _ = r.play(48000) { i, ch => hiss(i, ch) }
+    r.set(Params.Id.Freeze, 1.0)
+    let first = vst.loudness(r.play(48000, { _, _ => 0.0 })[0])
+    let _ = r.play(192000) { _, _ => 0.0 }
+    let last = vst.loudness(r.play(48000, { _, _ => 0.0 })[0])
+    assert dsp.decibels(last / first).abs() < 2.0
+    r.set(Params.Id.Freeze, 0.0)
+    let _ = r.play(144000) { _, _ => 0.0 }
+    assert vst.loudness(r.play(4800, { _, _ => 0.0 })[0]) < 0.001
+}
+test "the first reflections wait for the song" {
+    let r = wet()
+    r.set(Params.Id.Sync, 1.0)
+    r.set(Params.Id.Note, vst.Choice.index(vst.Length.Quarter).to_f32())
+    r.tempo(150.0)
+    let _ = r.play(48000) { _, _ => 0.0 }
+    let out = r.play(30000) { i, _ => if i == 0 { 0.9 } else { 0.0 } }
+    let at: u64 = 0
+    while at < 30000 && out[0][at].abs() < 0.001 { at += 1 }
+    // 0.4 seconds, and then the shortest line.
+    assert at > 19200 + 1300 && at < 19200 + 1700
+}

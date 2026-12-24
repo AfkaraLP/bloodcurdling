@@ -1,0 +1,47 @@
+namespace mallet
+
+/// How strong `hz` is in `xs`.
+priv fn strength(xs: [f32], hz: f32) -> f32 {
+    let (re, im): (f32, f32) = (0.0, 0.0)
+    for i in 0..xs.len() {
+        let at = i.to_f32() * hz / 48000.0
+        re += xs[i] * dsp.sine(at + 0.25)
+        im += xs[i] * dsp.sine(at)
+    }
+    2.0 * (re * re + im * im).sqrt() / xs.len().to_f32()
+}
+priv fn hit(note: u8, velocity: f32) -> vst.Rehearsal<Mallet, Params> {
+    let r = vst.Rehearsal.new<Mallet, Params>(48000.0, 2)
+    r.set(vst.at(Params.Id.Motor, 0, Motor.Id.On), 0.0)
+    r.press(note, velocity)
+    move r
+}
+test "A4 rings at 440 Hz" {
+    let r = hit(69, 0.8)
+    let out = r.play(24000) { _, _ => 0.0 }
+    assert strength(out[0], 440.0) > 10.0 * strength(out[0], 466.2)
+}
+test "harder is louder and brighter" {
+    let soft = hit(60, 0.3)
+    let hard = hit(60, 1.0)
+    let a = soft.play(12000) { _, _ => 0.0 }
+    let b = hard.play(12000) { _, _ => 0.0 }
+    let (low, high): (f32, f32) = (261.63, 721.0)
+    assert strength(b[0], low) > 3.0 * strength(a[0], low)
+    assert strength(b[0], high) / strength(b[0], low) > 1.5 * strength(a[0], high) / strength(a[0], low)
+}
+test "letting go muffles it" {
+    let r = hit(60, 0.8)
+    let _ = r.play(9600) { _, _ => 0.0 }
+    let loud = vst.loudness(r.play(4800) { _, _ => 0.0 }[0])
+    r.release(60)
+    let _ = r.play(24000) { _, _ => 0.0 }
+    assert vst.loudness(r.play(4800) { _, _ => 0.0 }[0]) < 0.1 * loud
+}
+test "a struck node stays quiet" {
+    let r = hit(60, 0.8)
+    r.set(Params.Id.Width, 0.0)
+    let _ = r.play(4800) { _, _ => 0.0 }
+    assert r.meter(Meter.Left) > 0.01
+    assert r.meter(Meter.Notes) == 1.0
+}

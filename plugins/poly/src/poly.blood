@@ -1,0 +1,184 @@
+/// Poly: two oscillators, a filter with its own envelope, sixteen notes.
+namespace poly
+
+pub type Cutoff = f32 where self >= 50.0 && self <= 16_000.0
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Detune = f32 where self >= 0.0 && self <= 50.0
+pub type Octaves = f32 where self >= 0.0 && self <= 6.0
+pub type Seconds = f32 where self >= 0.001 && self <= 5.0
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Wave { Saw, Square, Triangle, Sine }
+priv fn Wave.osc(w: Wave) -> dsp.Wave { match w { .Saw => .Saw, .Square => .Square, .Triangle => .Triangle, .Sine => .Sine } }
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    wave: Wave = .Saw
+    @vst.Params(default: "12 ct")
+    detune: Detune
+    @vst.Params(default: "900 Hz", curve: .Log)
+    cutoff: Cutoff
+    @vst.Params(default: "25 %")
+    resonance: Percent
+    @vst.Params(default: "3", name: "Env to Cutoff")
+    sweep: Octaves
+    @vst.Params(default: "5 ms", curve: .Log)
+    attack: Seconds
+    @vst.Params(default: "350 ms", curve: .Log)
+    decay: Seconds
+    @vst.Params(default: "50 %")
+    sustain: Percent
+    @vst.Params(default: "400 ms", curve: .Log)
+    release: Seconds
+}
+
+/// Eight notes, worked out side by side. Each has an oscillator to the left and one to the right.
+pub struct Group {
+    left: dsp.wide.Osc
+    right: dsp.wide.Osc
+    filters: [dsp.wide.Filter; 2]
+    env: dsp.wide.Envelope
+    note: simd<f32, 8>
+    /// How far each note is bent on its own, in semitones.
+    bend: simd<f32, 8>
+    velocity: simd<f32, 8>
+}
+impl vst.Voice for Group {
+    fn lanes() -> u64 { 8 }
+    fn press(mut voice: Self, key: vst.Key) {
+        if key.fresh {
+            voice.left.restart(key.lane, 0.0)
+            voice.right.restart(key.lane, 0.37)
+            for i in 0..2 { voice.filters[i].restart(key.lane) }
+        }
+        dsp.wide.put(mut voice.note, key.lane, key.note.to_f32())
+        dsp.wide.put(mut voice.bend, key.lane, 0.0)
+        dsp.wide.put(mut voice.velocity, key.lane, key.velocity)
+        voice.env.press(key.lane)
+    }
+    fn release(mut voice: Self, lane: u64) { voice.env.release(lane) }
+    fn bend(mut voice: Self, lane: u64, semitones: f32) { dsp.wide.put(mut voice.bend, lane, semitones) }
+    fn is_idle(voice: Self, lane: u64) -> bool { voice.env.is_idle(lane) }
+}
+priv fn Group.silent() -> Group {
+    Group {
+        left: dsp.wide.Osc.new(0.0), right: dsp.wide.Osc.new(0.37), filters: [dsp.wide.Filter.new(), dsp.wide.Filter.new()]
+        env: dsp.wide.Envelope.new(), note: dsp.wide.all(60.0), bend: dsp.wide.all(0.0), velocity: dsp.wide.all(0.0)
+    }
+}
+
+@derive(Copy, vst.Choice)
+pub enum Meter { Voices }
+
+@derive(vst.Prove)
+pub struct Poly {
+    params: Params
+    voices: vst.Voices<Group>
+    /// In semitones.
+    bend: f32
+    wheel: f32
+}
+
+impl vst.Plugin<Params> for Poly {
+    fn info() -> vst.Info { vst.Info { name: "Poly", vendor: "Blood VST", role: .Instrument, bends_notes: true } }
+
+    fn presets() -> Vec<vst.Preset> {
+        [
+            vst.Preset { name: "Glass", set: ["Wave=Triangle", "Cutoff=5 kHz", "Env to Cutoff=1", "Attack=2 ms", "Decay=1.2 s", "Sustain=0 %", "Release=1.5 s"] }
+            vst.Preset { name: "Slow Strings", set: ["Detune=22 ct", "Cutoff=700 Hz", "Env to Cutoff=2", "Attack=600 ms", "Decay=1 s", "Sustain=80 %", "Release=1.2 s"] }
+            vst.Preset { name: "Rubber Bass", set: ["Wave=Square", "Detune=4 ct", "Cutoff=180 Hz", "Resonance=50 %", "Env to Cutoff=3.5", "Attack=2 ms", "Decay=200 ms", "Sustain=20 %", "Release=100 ms"] }
+        ]
+    }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        Poly {
+            params, voices: vst.Voices.new([Group.silent() for _ in 0..2])
+            bend: 0.0, wheel: 0.0
+        }
+    }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        plugin.voices.event(event)
+        match event {
+            .Bend { amount } => plugin.bend = amount * 2.0
+            .Wheel { amount } => plugin.wheel = amount
+            _ => {}
+        }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let rate = io.rate()
+        let steps = dsp.Adsr { attack: p.attack, decay: p.decay, sustain: p.sustain, release: p.release }.steps(rate)
+        let wave = p.wave.osc()
+        let q = 0.7 + 8.0 * p.resonance * p.resonance
+        let open = p.sweep + plugin.wheel * 2.0
+        let spread = dsp.exp2(p.detune / 2400.0)
+        for v in mut plugin.voices.all {
+            if vst.is_silent(v) { continue }
+            // Everything here is eight numbers, one per note.
+            let step = dsp.wide.note_hz(v.note + v.bend + plugin.bend) * (1.0 / rate)
+            let (up, down) = (step * spread, step * (1.0 / spread))
+            let bright = (v.velocity * 0.7 + 0.3) * open
+            for i in 0..io.frames() {
+                let e = v.env.next(steps)
+                let tone = dsp.wide.low_pass(dsp.wide.exp2(bright * e) * (p.cutoff / rate), q)
+                let gain = e * v.velocity * 0.18
+                let l = dsp.wide.sum(v.filters[0].next(tone, v.left.next(wave, up)) * gain)
+                let r = dsp.wide.sum(v.filters[1].next(tone, v.right.next(wave, down)) * gain)
+                if io.channels() == 2 {
+                    io.add(0, i, l * 0.8 + r * 0.2)
+                    io.add(1, i, l * 0.2 + r * 0.8)
+                } else {
+                    io.add(0, i, (l + r) * 0.5)
+                }
+            }
+        }
+        io.meter(Meter.Voices, plugin.voices.sounding().to_f32())
+    }
+}
+
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 560, height: 280 } }
+    fn new() -> Self { Face {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0xB48CFF)
+        let area = ui.area().inset(12.0)
+        let head = area.cut_top(28.0)
+        ui.text(head, 15.0, .Left, ui.theme.text, "Poly")
+        ui.presets(head.middle(190.0, 26.0))
+        ui.meter(head.cut_right(90.0).middle(90.0, 6.0), Meter.Voices, 0.0, 16.0)
+        let rows = area.rows(2)
+        let top = rows[0]
+        let _ = top.cut_bottom(8.0)
+        ui.card(top)
+        let a = top.inset(8.0)
+        ui.control(a.cut_left(170.0).inset(8.0), Params.Id.Wave)
+        let knobs = a.columns(4)
+        ui.knob(knobs[0], Params.Id.Detune)
+        ui.knob(knobs[1], Params.Id.Cutoff)
+        ui.knob(knobs[2], Params.Id.Resonance)
+        ui.knob(knobs[3], Params.Id.Sweep)
+
+        ui.card(rows[1])
+        let b = rows[1].inset(8.0)
+        // The envelope as it's played: attack, decay, a held stretch, release.
+        let graph = b.cut_left(180.0).inset(8.0)
+        let (t0, t1, s, t2) = (ui.value(Params.Id.Attack), ui.value(Params.Id.Decay), ui.value(Params.Id.Sustain), ui.value(Params.Id.Release))
+        let hold = 0.25 * (t0 + t1 + t2)
+        let whole = t0 + t1 + hold + t2
+        ui.curve(graph, ui.theme.accent) { x =>
+            let t = x * whole
+            if t < t0 { t / t0 }
+            else if t < t0 + t1 + hold { s + (1.0 - s) * (-5.0 * (t - t0) / t1).exp() }
+            else { s * (-7.0 * (t - t0 - t1 - hold) / t2).exp() }
+        }
+        let env = b.columns(4)
+        ui.knob(env[0], Params.Id.Attack)
+        ui.knob(env[1], Params.Id.Decay)
+        ui.knob(env[2], Params.Id.Sustain)
+        ui.knob(env[3], Params.Id.Release)
+    }
+}

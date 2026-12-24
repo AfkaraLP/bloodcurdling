@@ -1,0 +1,119 @@
+/// The thread that makes a plugin's sounds: reads the files, and runs [[vst.Plugin.prepare]].
+///
+/// A plugin without [[vst.Info.sounds]] has none. It looks for work 50 times a second, rather than
+/// being woken, because waking a thread is a system call and the audio thread makes none.
+namespace vst.vst3
+
+pub extern service Threads {
+    @c_symbol("vst_w_main") fn entry() -> std.ffi.CFn<fn(u64) -> u64>
+    fn create(out: u64, how: u64, entry: u64, arg: u64) -> i32 = "pthread_create"
+    fn join(thread: u64, out: u64) -> i32 = "pthread_join"
+    fn rest(microseconds: u32) -> i32 = "usleep"
+    fn open(@ptr path: [u8], how: std.ffi.CStr) -> u64 = "fopen"
+    fn read(@ptr mut to: [u8], size: std.ffi.CSize, count: std.ffi.CSize, file: u64) -> std.ffi.CSize = "fread"
+    fn close(file: u64) -> i32 = "fclose"
+}
+
+pub linear struct Worker { board: std.sync.Shared<vst.Board>, plugin: u32 }
+
+/// A sample of half an hour is still less than this.
+priv const LARGEST_FILE: u64 = 1 << 30
+priv const PIECE: u64 = 1 << 20
+
+/// The sound in a file, or `None` if there's no file or it isn't one.
+priv fn read_sound(path: str) -> Option<vst.Sound> needs { Threads } {
+    let name = std.bytes.of_str(path)
+    if name.contains(0) { return .None }
+    name.push(0)
+    let file = Threads.open(name, c"rb")
+    if file == 0 { return .None }
+    let bytes: Vec<u8> = []
+    let piece: Vec<u8> = Vec.filled(PIECE, 0)
+    loop {
+        let n = Threads.read(mut piece, bytes_of(1), bytes_of(PIECE), file).to_u64()
+        for i in 0..n { bytes.push(piece[i]) }
+        // A device or a film isn't read to its end.
+        if bytes.len() >= 4 && !(bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F') { break }
+        if n < PIECE || bytes.len() > LARGEST_FILE { break }
+    }
+    let _ = Threads.close(file)
+    try { .Some(vst.read_wav(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Has the plugin make slot `slot`, from its file if it has one. `None` if the plugin trapped.
+pub fn make_sound(plugin: u32, board: std.sync.Shared<vst.Board>, setup: vst.Setup, slot: u64) -> Option<vst.Sound> needs { Threads, Code } {
+    let path = board.with { b => b.depot.path(slot) }
+    let file: Option<vst.Sound> = if path == "" { .None } else { read_sound(path) }
+    let state: vst.FileState = if path == "" { .None } else if file is .Some(_) { .Ready } else { .Failed }
+    let order = vst.Order { setup, slot, normal: board.with { b => b.all() }, file: move file }
+    let made = Code.ask(vst.Call.prepare(plugin, std.hot.box_new_shared<vst.Order>(move order)))
+    // It may have been given another file meanwhile, which comes next.
+    if board.with({ b => b.depot.path(slot) }) == path { board.with { b => b.depot.set_state(slot, state) } }
+    if made == 0 { say_trap(); return .None }
+    let .Some(both) = std.hot.try_box_into_inner<vst.Made>(made) else { return .None }
+    let vst.Made { sound, picture } = move both
+    show(board, slot, move picture)
+    .Some(move sound)
+}
+
+/// Starts the thread, and returns what [[stop_worker]] needs: 0 if there is no thread.
+pub fn start_worker(plugin: u32, move board: std.sync.Shared<vst.Board>, scratch: u64) -> (u64, u64) needs { std.Unsafe, Threads } {
+    match move std.hot.try_box_new_shared<Worker>(Worker { board: move board, plugin }) {
+        .Err(w) => { free_worker(move w); (0, 0) }
+        .Ok(h) => {
+            poke<u64>(scratch, 0)
+            if Threads.create(scratch, 0, Threads.entry().raw(), h) == 0 { return (peek<u64>(scratch), h) }
+            if move std.hot.try_box_into_inner<Worker>(h) is .Some(w) { free_worker(move w) }
+            (0, 0)
+        }
+    }
+}
+/// Waits for the thread to finish what it's doing.
+pub fn stop_worker(thread: u64, h: u64) needs { Threads } {
+    if h == 0 { return }
+    let _ = std.hot.try_with_box<Worker, ()>(h) { w => w.board.with { b => b.depot.quit() } }
+    let _ = Threads.join(thread, 0)
+    if move std.hot.try_box_into_inner<Worker>(h) is .Some(w) { free_worker(move w) }
+}
+priv fn deliver(board: std.sync.Shared<vst.Board>, slot: u64, epoch: u64, move sound: vst.Sound) {
+    let h = vst.wrap(epoch, move sound)
+    board.with { b => b.depot.deliver_wrapped(slot, h) }
+}
+priv fn show(board: std.sync.Shared<vst.Board>, slot: u64, move picture: Vec<f32>) {
+    let kept = move picture
+    board.with { b => b.depot.show(slot, kept.clone()) }
+}
+priv fn free_worker(move w: Worker) {
+    let Worker { board, .. } = move w
+    board.release()
+}
+
+@c_fn("vst_w_main") pub fn w_main(h: u64) -> u64 {
+    provide { Threads, Code } {
+        // Its own share of the board, so that the box is free for [[stop_worker]].
+        let .Some((board, plugin)) = move std.hot.try_with_box<Worker, (std.sync.Shared<vst.Board>, u32)>(h) { w => (w.board.share(), w.plugin) } else { return 0 }
+        // For each slot, how many more rests what was there before is kept for a fade.
+        let fades: [u64; 64] = [0; 64]
+        while !board.with({ b => b.depot.is_quitting() }) {
+            board.with { b => b.depot.sweep() }
+            let wanted = board.with { b => b.depot.take_wanted() }
+            let epoch = board.with { b => b.depot.epoch() }
+            if wanted == 0 {
+                let _ = Threads.rest(20_000)
+                for slot in 0..64 {
+                    if fades[slot] == 0 || board.with({ b => b.depot.is_waiting(slot) }) { continue }
+                    fades[slot] -= 1
+                    if fades[slot] == 0 { board.with { b => b.depot.retire(slot, epoch) } }
+                }
+                continue
+            }
+            let .Some(setup) = board.with { b => b.setup() } else { continue }
+            for slot in 0..64 {
+                if (wanted >> slot) & 1 == 0 { continue }
+                if move make_sound(plugin, board, setup, slot) is .Some(s) { deliver(board, slot, epoch, move s); fades[slot] = 100 }
+            }
+        }
+        board.release()
+    }
+    0
+}

@@ -1,0 +1,65 @@
+/// The proofs only listen to sound, and this plugin makes none. So its notes are checked here.
+namespace strider
+
+priv fn holding(notes: Vec<u8>) -> vst.Rehearsal<Strider, Params> {
+    let r = vst.Rehearsal.new<Strider, Params>(48000.0, 2)
+    for n in notes { r.press(n, 1.0) }
+    r
+}
+/// When notes started, and which.
+priv fn starts(sent: Vec<vst.Sent>) -> Vec<(u64, u8)> {
+    let out: Vec<(u64, u8)> = []
+    for s in sent { if s.event is .NoteOn { note, .. } { out.push((s.frame, note)) } }
+    out
+}
+
+test "sixteenths land every 6000 frames at 120, climbing two octaves" {
+    let r = holding([60, 67])
+    let _ = r.play(30000) { _, _ => 0.0 }
+    assert starts(r.sent()) == [(0, 60), (6000, 67), (12000, 72), (18000, 79), (24000, 60)]
+}
+test "swing makes every second step late" {
+    let r = holding([60])
+    r.set(Params.Id.Swing, 0.5)
+    r.set(Params.Id.Octaves, 1.0)
+    let _ = r.play(12000) { _, _ => 0.0 }
+    assert starts(r.sent()) == [(0, 60), (9000, 60)]
+}
+test "every note that starts also ends" {
+    let r = holding([60, 64, 67])
+    r.set(Params.Id.Gate, 1.5)
+    r.set(Params.Id.Order, 5.0)
+    r.set(vst.at(Params.Id.Steps, 3, Step.Id.Shift), 7.0)
+    let _ = r.play(96000) { _, _ => 0.0 }
+    let all = r.sent()
+    for n in [60u8, 64, 67] { r.release(n) }
+    let _ = r.play(48000) { _, _ => 0.0 }
+    for s in r.sent() { all.push(s) }
+    let (on, off) = (0u64, 0u64)
+    for s in all { match s.event { .NoteOn { .. } => on += 1, .NoteOff { .. } => off += 1, _ => {} } }
+    assert on > 40
+    assert on == off
+}
+/// `play` always cuts at 256 frames, so this drives the engine itself.
+priv fn walk(sizes: Vec<u64>) -> Vec<(u64, u8)> {
+    let setup = vst.Setup { rate: 44100.0, max_frames: 1024, channels: 2 }
+    let engine = vst.Engine.start<Strider, Params>(setup, [s.normal(s.default) for s in vst.Params.specs<Params>()])
+    let stage = vst.Stage.new(setup, 0, false)
+    for note in [50u8, 57] { stage.push(0, .Event { event: .NoteOn { note, velocity: 0.9, channel: 0, id: -1 } }) }
+    let out: Vec<(u64, u8)> = []
+    let (at, k) = (0u64, 0u64)
+    while at < 200000 {
+        let n = std.num.min(sizes[k % sizes.len()], 200000 - at)
+        stage.set_transport(vst.Transport { playing: true, tempo: 133.0, beat: at.to_f64() * 133.0 / (60.0 * 44100.0) })
+        engine.run(mut stage, n)
+        for s in stage.sent() { if s.event is .NoteOn { note, .. } { out.push((at + s.frame, note)) } }
+        at += n
+        k += 1
+    }
+    out
+}
+test "the notes don't depend on how blocks are cut" {
+    let whole = walk([1024])
+    assert whole.len() > 30
+    assert whole == walk([1, 31, 7, 480, 64])
+}

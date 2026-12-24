@@ -1,0 +1,57 @@
+/// The C structs VST3 passes around, with the sizes and offsets of the 64-bit ABI.
+namespace vst.vst3
+
+@repr(C) @derive(Copy)
+pub struct ProcessData {
+    mode: i32, sample_size: i32, frames: i32, num_inputs: i32, num_outputs: i32, pad: i32
+    inputs: u64, outputs: u64, params_in: u64, params_out: u64, events_in: u64, events_out: u64, context: u64
+}
+@repr(C) @derive(Copy)
+pub struct ProcessSetup { mode: i32, sample_size: i32, max_frames: i32, pad: i32, rate: f64 }
+@repr(C) @derive(Copy)
+pub struct AudioBus { channels: i32, pad: i32, silence: u64, samples: u64 }
+@repr(C) @derive(Copy)
+pub struct ViewRect { left: i32, top: i32, right: i32, bottom: i32 }
+
+/// A note event. The kinds differ after `kind`, so the last three words are read by offset.
+@repr(C) @derive(Copy)
+pub struct NoteEvent { bus: i32, frame: i32, beat: f64, flags: u16, kind: u16, pad: u32, a: u64, b: u64, c: u64 }
+
+pub const EVENT_ON: u16 = 0
+pub const EVENT_OFF: u16 = 1
+pub const EVENT_PRESSURE: u16 = 3
+/// A value of one note's own, such as its tuning.
+pub const EVENT_EXPRESSION: u16 = 4
+/// The tuning: 0 is ten octaves down, and 1 ten up.
+pub const TUNING: u32 = 2
+
+// Speaker arrangements.
+pub const MONO: u64 = 0x80000
+pub const STEREO: u64 = 3
+
+// Parameter flags.
+pub const AUTOMATABLE: i32 = 1
+pub const IS_LIST: i32 = 8
+pub const IS_HIDDEN: i32 = 16
+pub const IS_PROGRAM: i32 = 32768
+pub const IS_BYPASS: i32 = 65536
+
+/// The framework's own parameters. Their ids start above [[vst.param_id]]'s.
+pub const BYPASS_ID: u32 = 0x4000_0000
+/// MIDI controllers reach a VST3 plugin as hidden parameters: the controller's number is added to this.
+pub const CONTROLLER_ID: u32 = 0x4000_1000
+/// The controllers a plugin hears about: mod wheel, breath, expression, sustain, channel pressure, bend.
+pub const CONTROLLERS: [u32; 6] = [1, 2, 11, 64, 128, 129]
+
+/// The event a controller's move is, with `x` from 0 to 1.
+pub fn controller_event(number: u32, x: f64) -> vst.Event {
+    let amount = x.to_f32().clamp(0.0, 1.0)
+    match number {
+        1 => .Wheel { amount }
+        2 => .Breath { amount }
+        11 => .Expression { amount }
+        64 => .Sustain { down: x >= 0.5 }
+        128 => .Pressure { amount }
+        _ => .Bend { amount: ((x * 16383.0).round() / 8192.0 - 1.0).to_f32().clamp(-1.0, 1.0) }
+    }
+}

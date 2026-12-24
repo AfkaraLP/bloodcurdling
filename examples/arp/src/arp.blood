@@ -1,0 +1,94 @@
+/// Arp: plays the keys you hold one after the other, in time with the song.
+///
+/// Shows a plugin that sends notes: `grid` asks for steps, and each arrives on its exact frame.
+namespace arp
+
+pub type Gate = f32 where self >= 0.05 && self <= 1.0
+pub type Swing = f32 where self >= 0.0 && self <= 0.75
+pub type Octaves = u32 where self >= 1 && self <= 4
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Order { Up, Down, Random }
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    rate: vst.Length = .Sixteenth
+    order: Order = .Up
+    octaves: Octaves = Octaves(2)
+    @vst.Params(default: "60 %")
+    gate: Gate
+    @vst.Params(default: "0 %")
+    swing: Swing
+}
+
+/// How hard each of the 128 keys is held, and 0 for one that isn't.
+@derive(vst.Prove)
+pub struct Arp { params: Params, held: [f32; 128] }
+
+priv fn Arp.count(a: Arp) -> u64 {
+    let n: u64 = 0
+    for v in a.held { if v > 0.0 { n += 1 } }
+    n
+}
+/// The key that has `rank` held keys below it.
+priv fn Arp.key(a: Arp, rank: u64) -> u64 {
+    let left = rank
+    for k in 0..128 {
+        if a.held[k] <= 0.0 { continue }
+        if left == 0 { return k }
+        left -= 1
+    }
+    0
+}
+
+impl vst.Plugin<Params> for Arp {
+    fn info() -> vst.Info { vst.Info { name: "Arp", vendor: "Examples", takes_notes: true, sends_notes: true } }
+    fn new(setup: vst.Setup, params: Params) -> Self { Arp { params, held: [0.0; 128] } }
+
+    /// Steps only while a key is down, and even when the song is stopped.
+    fn grid(plugin: Self) -> Option<vst.Grid> {
+        if plugin.count() == 0 { return .None }
+        .Some(vst.Grid { beats: plugin.params.rate.beats(), swing: plugin.params.swing, always: true })
+    }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        match event {
+            .NoteOn { note, velocity, .. } => if note < 128 { plugin.held[note.to_u64()] = velocity.max(0.01) }
+            .NoteOff { note, .. } => if note < 128 { plugin.held[note.to_u64()] = 0.0 }
+            .Step { number, .. } => {
+                let p = plugin.params
+                let keys = plugin.count()
+                if keys == 0 { return }
+                let all = keys * p.octaves.to_u64()
+                let at = match p.order {
+                    .Up => vst.nth(number, all)
+                    .Down => all - 1 - vst.nth(number, all)
+                    // The same every time the song plays, so that a render is what was heard.
+                    .Random => ((vst.noise(vst.nth(number, 65536)) * 0.5 + 0.5) * all.to_f32()).to_u64() % all
+                }
+                let key = plugin.key(at % keys)
+                let note = key + 12 * (at / keys)
+                if note < 128 { io.play(0, vst.Note { note: note.to_u8(), velocity: plugin.held[key], lasts: io.frames_in(p.rate.beats() * p.gate.to_f64()) }) }
+            }
+            _ => {}
+        }
+    }
+
+    /// Notes only: sound goes through as it is.
+    fn process(mut plugin: Self, mut io: vst.Block) {}
+}
+
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face { fn new() -> Self { Face {} } }
+
+test "two keys over two octaves" {
+    let r = vst.Rehearsal.new<Arp, Params>(48000.0, 1)
+    r.press(60, 0.8)
+    r.press(64, 0.8)
+    // Sixteenths at 120 are 6000 frames apart.
+    let _ = r.play(23_000) { _, _ => 0.0 }
+    let notes: Vec<u8> = []
+    for s in r.sent() { if s.event is .NoteOn { note, .. } { notes.push(note) } }
+    assert notes == [60, 64, 72, 76]
+}

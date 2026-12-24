@@ -1,0 +1,57 @@
+namespace clave
+
+/// Only ring `k` plays, on `key`.
+priv fn alone(k: u64) -> vst.Rehearsal<Clave, Params> {
+    let r = vst.Rehearsal.new<Clave, Params>(48000.0, 2)
+    for i in 0..RINGS { if i != k { r.set(vst.at(Params.Id.Rings, i, Ring.Id.On), 0.0) } }
+    r.set(Params.Id.Loose, 0.0)
+    r
+}
+priv fn starts(sent: Vec<vst.Sent>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in sent { if s.event is .NoteOn { .. } { out.push(s.frame) } }
+    out
+}
+
+test "four in sixteen is every beat" {
+    let r = alone(0)
+    let _ = r.play(96000) { _, _ => 0.0 }
+    assert starts(r.sent()) == [0, 24000, 48000, 72000]
+}
+test "three in eight is the tresillo" {
+    let r = Ring { ..ring(Steps(8), Hits(3), Turn(0), Key(60)) }
+    assert [s for s in 0..8 if is_even(r, s)] == [0, 3, 6]
+}
+test "turning and too many hits are fine" {
+    for n in 1..=32 { for h in 0..=32 {
+        let r = ring(Steps(n.to_u32()), Hits(h.to_u32()), Turn(31), Key(60))
+        let count: u64 = 0
+        for s in 0..n { if is_even(r, s) { count += 1 } }
+        assert count == std.num.min(n, h)
+    } }
+}
+test "a hand on a dot adds and takes away" {
+    let r = alone(0)
+    r.keep(0, -1.0)
+    r.keep(1, 1.0)
+    let _ = r.play(24000) { _, _ => 0.0 }
+    assert starts(r.sent()) == [6000]
+}
+test "a roll fills its step, and every note ends" {
+    let r = alone(0)
+    r.set(vst.at(Params.Id.Rings, 0, Ring.Id.Repeat), 3.0)
+    let _ = r.play(23000) { _, _ => 0.0 }
+    assert starts(r.sent()) == [0, 2000, 4000]
+    let ends: u64 = 0
+    for s in r.sent() { if s.event is .NoteOff { .. } { ends += 1 } }
+    assert ends == 3
+}
+test "clicking the top dot of the outer ring silences it, and again gives it back" {
+    let w = panel.Rehearsal.new<Face, Clave, Params>()
+    let (left, _) = dial(w.ui.area().inset(12.0))
+    let at = dot(left.center(), 0, 0, 16)
+    w.click(at.x, at.y)
+    assert w.ui.kept(0) == -1.0
+    w.click(at.x, at.y)
+    assert w.ui.kept(0) == 0.0
+}

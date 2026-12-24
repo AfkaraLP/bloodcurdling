@@ -1,0 +1,168 @@
+/// Things that make sound, or move other things.
+namespace dsp
+
+@derive(Copy, Eq)
+pub enum Wave { Sine, Triangle, Saw, Square }
+
+/// An oscillator. Its corners are rounded just enough to keep them from folding back as noise, so
+/// it's clean over the whole keyboard.
+@derive(Copy)
+pub struct Osc {
+    priv phase: f32
+    /// Where the triangle is.
+    priv lag: f32
+}
+/// Starts at `phase`, from 0 to 1.
+pub fn Osc.new(phase: f32) -> Osc {
+    let p = phase - phase.floor()
+    Osc { phase: p, lag: if p < 0.5 { 4.0 * p - 1.0 } else { 3.0 - 4.0 * p } }
+}
+
+/// Where its triangle is, for [[dsp.wide]].
+pub fn Osc.triangle(o: Osc) -> f32 { o.lag }
+/// The next sample of `wave`, between about -1 and 1.
+@inline
+pub fn Osc.next(mut o: Osc, wave: Wave, hz: f32, rate: f32) -> f32 {
+    match wave {
+        .Sine => sine(o.step(hz, rate))
+        .Saw => {
+            let dt = step_for(hz, rate)
+            let p = o.step(hz, rate)
+            2.0 * p - 1.0 - corner(p, dt)
+        }
+        .Square => o.pulse(0.5, hz, rate)
+        .Triangle => {
+            let dt = step_for(hz, rate)
+            let p = o.step(hz, rate)
+            // The square, added up. The leak keeps it centered.
+            let q = if p < 0.5 { p + 0.5 } else { p - 0.5 }
+            let square = (if p < 0.5 { 1.0 } else { -1.0 }) + corner(p, dt) - corner(q, dt)
+            o.lag = o.lag * (1.0 - dt * 0.25) + square * dt * 4.0
+            o.lag
+        }
+    }
+}
+/// A square wave that is high for `width` of the time.
+@inline
+pub fn Osc.pulse(mut o: Osc, width: f32, hz: f32, rate: f32) -> f32 {
+    let dt = step_for(hz, rate)
+    let p = o.step(hz, rate)
+    let w = width.clamp(0.01, 0.99)
+    let q = p - w + (if p < w { 1.0 } else { 0.0 })
+    (if p < w { 1.0 } else { -1.0 }) + corner(p, dt) - corner(q, dt)
+}
+/// Where the oscillator is in its cycle, from 0 to 1, moving it on by one frame. For waves of your own.
+@inline
+pub fn Osc.step(mut o: Osc, hz: f32, rate: f32) -> f32 {
+    let p = o.phase
+    let next = p + step_for(hz, rate)
+    o.phase = if next >= 1.0 { next - 1.0 } else { next }
+    p
+}
+@inline priv fn step_for(hz: f32, rate: f32) -> f32 { (hz / rate).clamp(0.0, 0.49) }
+/// Rounds a jump from -1 to 1 at the start of a cycle, over one frame either side.
+@inline
+priv fn corner(p: f32, dt: f32) -> f32 {
+    if dt <= 0.0 { return 0.0 }
+    if p < dt { let t = p / dt; return t + t - t * t - 1.0 }
+    if p > 1.0 - dt { let t = (p - 1.0) / dt; return t * t + t + t + 1.0 }
+    0.0
+}
+
+/// Something slow that moves other things, from -1 to 1. Unlike an [[Osc]] its corners are sharp, and it
+/// costs next to nothing.
+///
+/// ```blood
+/// let sway = plugin.lfo.next(.Sine, p.speed, io.rate())
+/// ```
+@derive(Copy)
+pub struct Lfo { priv phase: f32, priv held: f32, priv noise: Noise }
+@derive(Copy, Eq)
+pub enum Sway { Sine, Triangle, Saw, Square
+    /// Jumps to another place every cycle.
+    Random }
+/// Starts at `phase`, from 0 to 1. Its random jumps are the same every time.
+pub fn Lfo.new(phase: f32) -> Lfo {
+    let noise = Noise.new(1)
+    let held = noise.next()
+    Lfo { phase: phase - phase.floor(), held, noise }
+}
+/// Goes back to `phase`, for one that starts with each note or follows the song.
+pub fn Lfo.restart(mut o: Lfo, phase: f32) { o.phase = phase - phase.floor() }
+@inline
+pub fn Lfo.next(mut o: Lfo, shape: Sway, hz: f32, rate: f32) -> f32 {
+    let p = o.phase
+    o.phase = p + (hz / rate).clamp(0.0, 1.0)
+    let here = match shape {
+        .Sine => sine(p)
+        .Triangle => 1.0 - 4.0 * ((p + 0.25) - (p + 0.25).floor() - 0.5).abs()
+        .Saw => 2.0 * p - 1.0
+        .Square => if p < 0.5 { 1.0 } else { -1.0 }
+        .Random => o.held
+    }
+    if o.phase >= 1.0 { o.phase -= 1.0; o.held = o.noise.next() }
+    here
+}
+
+/// White noise. The same seed always makes the same noise, so a song renders the same twice.
+@derive(Copy)
+pub struct Noise { priv state: u64 }
+pub fn Noise.new(seed: u64) -> Noise { Noise { state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1 } }
+/// Between -1 and 1.
+@inline
+pub fn Noise.next(mut n: Noise) -> f32 {
+    n.state = n.state ^ (n.state >> 12)
+    n.state = n.state ^ (n.state << 25)
+    n.state = n.state ^ (n.state >> 27)
+    (n.state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40).to_f32() / 8_388_608.0 - 1.0
+}
+
+/// The four settings of an [[Envelope]]: times in seconds, and the level a held note settles at.
+@derive(Copy)
+pub struct Adsr { pub attack: f32, pub decay: f32, pub sustain: f32, pub release: f32 }
+
+@derive(Copy, Eq) priv enum Stage { Idle, Attack, Decay, Release }
+
+/// How loud a note is from key down to silence.
+@derive(Copy)
+pub struct Envelope { priv stage: Stage = .Idle, priv level: f32 = 0.0 }
+pub fn Envelope.new() -> Envelope { Envelope {} }
+/// Starts from wherever it is, so a note played again doesn't click.
+pub fn Envelope.press(mut e: Envelope) { e.stage = .Attack }
+pub fn Envelope.release(mut e: Envelope) { if e.stage != .Idle { e.stage = .Release } }
+/// Whether it has faded out completely.
+@inline pub fn Envelope.is_idle(e: Envelope) -> bool { e.stage == .Idle }
+@inline pub fn Envelope.value(e: Envelope) -> f32 { e.level }
+@inline
+pub fn Envelope.next(mut e: Envelope, a: Adsr, rate: f32) -> f32 { e.move_on(a.steps(rate)) }
+/// The same with the settings worked out once per block, which saves three divisions per sample:
+/// `let steps = adsr.steps(io.rate())`.
+@inline
+pub fn Envelope.move_on(mut e: Envelope, a: Steps) -> f32 {
+    match e.stage {
+        .Idle => {}
+        .Attack => {
+            e.level += a.attack
+            if e.level >= 1.0 { e.level = 1.0; e.stage = .Decay }
+        }
+        // Falling curves: quick at first, like something that rings out.
+        .Decay => {
+            e.level += (a.sustain - e.level) * a.decay
+            if e.level < 0.000_1 { e.level = 0.0 }
+        }
+        .Release => {
+            e.level -= e.level * a.release
+            if e.level < 0.000_1 { e.level = 0.0; e.stage = .Idle }
+        }
+    }
+    e.level
+}
+/// An [[Adsr]] at some rate: how far each part moves per frame.
+@derive(Copy)
+pub struct Steps { pub attack: f32, pub decay: f32, pub sustain: f32, pub release: f32 }
+pub fn Adsr.steps(a: Adsr, rate: f32) -> Steps {
+    Steps {
+        attack: 1.0 / (a.attack * rate).max(1.0), decay: 5.0 / (a.decay * rate).max(5.0)
+        sustain: a.sustain, release: 7.0 / (a.release * rate).max(7.0)
+    }
+}

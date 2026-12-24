@@ -1,0 +1,89 @@
+/// What the render tool can't try: velocity, the mod wheel, and dragging in the panel.
+namespace fm_keys
+
+/// How loud a stretch is, and how much of it is high up: the size of its steps against its own size.
+priv struct Sound { loud: f32, edge: f32, low: f32, high: f32 }
+
+/// Holds A3 for a second. `low` and `high` are the shortest and longest cycle heard, in frames.
+priv fn hold(velocity: f32, wheel: f32, set: Vec<(Params.Id, f32)>) -> Sound {
+    let setup = vst.Setup { rate: 48000.0, max_frames: 480, channels: 1 }
+    let specs = vst.Params.specs<Params>()
+    let normal = [s.normal(s.default) for s in specs]
+    for (id, plain) in set { normal[id.index()] = specs[id.index()].normal(plain) }
+    let engine = vst.Engine.start<FmKeys, Params>(setup, normal)
+    let stage = vst.Stage.new(setup, 0, false)
+    stage.push(0, .Event { event: .Wheel { amount: wheel } })
+    stage.push(0, .Event { event: .NoteOn { note: 57, velocity, channel: 0, id: -1 } })
+    let (sum, steps, last, since) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let (low, high) = (1.0e9f32, 0.0f32)
+    let rises: u64 = 0
+    for _ in 0..100 {
+        engine.run(mut stage, 480)
+        let xs = stage.whole(0, 480)
+        for i in 0..480 {
+            let x = xs[i]
+            sum += x * x
+            steps += (x - last) * (x - last)
+            since += 1.0
+            if last < 0.0 && x >= 0.0 {
+                // Where between the two frames it crossed.
+                let past = x / (x - last)
+                rises += 1
+                if rises > 20 { low = low.min(since - past); high = high.max(since - past) }
+                since = past
+            }
+            last = x
+        }
+    }
+    Sound { loud: (sum / 48000.0).sqrt(), edge: (steps / sum).sqrt(), low, high }
+}
+/// One plain sine.
+priv fn sine() -> Vec<(Params.Id, f32)> { [(.Algorithm, 7.0), (.Level2, 0.0), (.Level3, 0.0), (.Level4, 0.0), (.Sustain1, 1.0)] }
+
+test "a harder touch is louder and brighter" {
+    let (soft, hard) = (hold(0.2, 0.0, []), hold(1.0, 0.0, []))
+    assert hard.loud > soft.loud * 1.8
+    assert hard.edge > soft.edge * 1.2
+}
+test "without velocity every touch is the same" {
+    assert hold(0.2, 0.0, [(.Velocity, 0.0)]).loud == hold(1.0, 0.0, [(.Velocity, 0.0)]).loud
+}
+test "the wheel shakes the pitch by as much as the knob says" {
+    let still = hold(0.8, 0.0, sine())
+    assert still.high - still.low < 0.05
+    let shaken = hold(0.8, 1.0, sine())
+    // 35 cents each way.
+    let cents = 1200.0 * std.f32.log2(shaken.high / shaken.low)
+    assert cents > 66.0 && cents < 72.0
+}
+
+/// Drags in the panel from one place to another, and lists what moved.
+priv fn drag(from: panel.Point, to: panel.Point) -> str {
+    let specs = vst.Params.specs<Params>()
+    let ui = panel.Ui.new(specs, panel.Panel.size<Face>(), 720, 420)
+    let face = panel.Panel.new<Face>()
+    panel.frame(mut face, mut ui)
+    let _ = ui.end_frame()
+    ui.mouse_at(from.x, from.y)
+    ui.press(false)
+    panel.frame(mut face, mut ui)
+    let edits = ui.end_frame()
+    ui.mouse_at(to.x, to.y)
+    ui.release()
+    panel.frame(mut face, mut ui)
+    let out: str = ""
+    for e in ui.end_frame() { edits.push(e) }
+    for e in edits {
+        if e is .Set { index, normal } { out.push("${specs[index].name}=${specs[index].show(specs[index].plain(normal))};") }
+    }
+    out
+}
+test "the corners of the envelope can be dragged" {
+    // From the end of the decay up and to the right.
+    let moved = drag(panel.Point { x: 178.0, y: 288.0 }, panel.Point { x: 190.0, y: 230.0 })
+    assert moved.starts_with("Decay 1=") && moved.contains("Sustain 1=")
+}
+test "clicking a wiring picks it" {
+    let moved = drag(panel.Point { x: 60.0, y: 80.0 }, panel.Point { x: 60.0, y: 80.0 })
+    assert moved == "Algorithm=Stack;"
+}

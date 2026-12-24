@@ -1,0 +1,65 @@
+/// Beep: one note at a time, sliding from key to key.
+///
+/// Shows an instrument in as little code as it takes. `vst.Voices` keeps track of the keys, the
+/// pedal and which note to go back to. For chords, `mise run new my_synth instrument` starts from
+/// eight voices at once, for the price of one.
+namespace beep
+
+pub type Seconds = f32 where self >= 0.001 && self <= 2.0
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    @vst.Params(default: "60 ms", curve: .Log)
+    slide: Seconds
+    @vst.Params(default: "200 ms", curve: .Log)
+    release: Seconds
+}
+
+@derive(Copy)
+pub struct Tone { osc: dsp.Osc, env: dsp.Envelope, key: f32, now: f32, velocity: f32 }
+impl vst.Voice for Tone {
+    fn press(mut voice: Self, key: vst.Key) {
+        voice.key = key.note.to_f32()
+        voice.velocity = key.velocity
+        // A key pressed while another is held slides there. Otherwise it starts right on the note.
+        if !key.legato { voice.now = voice.key; voice.env.press() }
+        if key.fresh { voice.osc = dsp.Osc.new(0.0) }
+    }
+    fn release(mut voice: Self, lane: u64) { voice.env.release() }
+    fn is_idle(voice: Self, lane: u64) -> bool { voice.env.is_idle() }
+}
+
+@derive(vst.Prove)
+pub struct Beep { params: Params, voices: vst.Voices<Tone> }
+
+impl vst.Plugin<Params> for Beep {
+    fn info() -> vst.Info { vst.Info { name: "Beep", vendor: "Examples", role: .Instrument } }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let tone = Tone { osc: dsp.Osc.new(0.0), env: dsp.Envelope.new(), key: 60.0, now: 60.0, velocity: 0.0 }
+        let voices = vst.Voices.new([tone for _ in 0..1])
+        voices.limit(1)
+        Beep { params, voices }
+    }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) { plugin.voices.event(event) }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let steps = dsp.Adsr { attack: 0.004, decay: 0.3, sustain: 0.7, release: p.release }.steps(io.rate())
+        // How much of the way to the key is left after one frame.
+        let left = dsp.exp2(-6.0 / (p.slide * io.rate()))
+        for v in mut plugin.voices.all {
+            if vst.is_silent(v) { continue }
+            for i in 0..io.frames() {
+                v.now = v.key + (v.now - v.key) * left
+                let y = v.osc.next(.Triangle, dsp.note_hz(v.now), io.rate()) * v.env.move_on(steps) * v.velocity * 0.4
+                for ch in 0..io.channels() { io.add(ch, i, y) }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face { fn new() -> Self { Face {} } }

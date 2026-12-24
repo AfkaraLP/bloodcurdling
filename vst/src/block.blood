@@ -1,0 +1,401 @@
+/// The sound a plugin works on, and what the host is playing around it.
+namespace vst
+
+/// Something that happens at a moment, rather than a value that holds.
+@derive(Copy, Eq)
+pub enum Event {
+    /// A key went down. `id` tells two notes on the same key apart, and is -1 if the host doesn't.
+    NoteOn { note: u8, velocity: f32, channel: u8, id: i32 }
+    NoteOff { note: u8, velocity: f32, channel: u8, id: i32 }
+    /// How hard a held key is pressed, from 0 to 1.
+    NotePressure { note: u8, amount: f32, channel: u8, id: i32 }
+    /// How far one held note is bent, whatever the wheel does: any number of semitones. Only with
+    /// [[Info.bends_notes]].
+    NoteBend { note: u8, semitones: f32, channel: u8, id: i32 }
+    /// The bend wheel, from -1 to 1.
+    Bend { amount: f32 }
+    /// The modulation wheel, from 0 to 1.
+    Wheel { amount: f32 }
+    /// How hard the whole keyboard is pressed, from 0 to 1.
+    Pressure { amount: f32 }
+    /// The sustain pedal.
+    Sustain { down: bool }
+    Expression { amount: f32 }
+    Breath { amount: f32 }
+    /// The song reached step `number` of the plugin's [[Plugin.grid]], counted from the start of the
+    /// song. [[nth]] turns it into a place in a pattern. `grid` tells several [[Plugin.grids]] apart.
+    Step { number: i64, grid: u64 }
+    /// What the plugin [[Info.keeps]] is there, or the window or a session changed some of it.
+    Kept
+    /// Another sound is in slot `slot`: see [[Info.sounds]].
+    Sound { slot: u64 }
+}
+
+/// Evenly spaced steps in the song: see [[Plugin.grid]].
+@derive(Copy, Eq)
+pub struct Grid {
+    /// How far apart they are, in quarter notes: `params.rate.beats()` for a [[Length]].
+    pub beats: f64
+    /// How late every other step is, as a part of a step: from 0 to 0.9.
+    pub swing: f32 = 0.0
+    /// Goes on at the song's tempo while the song is stopped, from step 0 at the moment the plugin
+    /// first asks. An arpeggiator that only asks while a key is down starts with the key.
+    pub always: bool = false
+}
+/// Where step `number` falls in a pattern of `count` that repeats. Songs can start before 0.
+pub fn nth(number: i64, count: u64) -> u64 requires count > 0 {
+    let n = count.to_i64()
+    (((number % n) + n) % n).to_u64()
+}
+
+/// A note that ends by itself: see [[Block.play]].
+@derive(Copy)
+pub struct Note {
+    pub note: u8
+    pub velocity: f32
+    pub channel: u8 = 0
+    /// How many frames it lasts. [[Block.frames_in]] works it out from beats.
+    pub lasts: u64
+    /// How many frames to wait before it starts, however many blocks that takes: for swing, a strum
+    /// or an echo of notes.
+    pub after: u64 = 0
+}
+
+/// The song around the plugin. What a host doesn't say keeps the value written here.
+@derive(Copy)
+pub struct Transport {
+    pub playing: bool = false
+    pub recording: bool = false
+    /// Beats (quarter notes) a minute.
+    pub tempo: f64 = 120.0
+    /// How many beats into the song the block starts.
+    pub beat: f64 = 0.0
+    /// The beat the current bar started on.
+    pub bar: f64 = 0.0
+    /// 3 and 4 in 3/4 time.
+    pub beats_per_bar: u32 = 4
+    pub beat_unit: u32 = 4
+    /// How many frames into the song the block starts.
+    pub frame: i64 = 0
+}
+
+/// How many meters a plugin can have.
+pub const METERS: u64 = 512
+/// How many notes a plugin can send in one call from the host.
+priv const SENDS: u64 = 512
+
+/// How many notes that end by themselves can sound at once, and how many can be waiting to start.
+priv const DUES: u64 = 512
+
+@derive(Copy)
+priv struct Due { from: u64, end: u64, note: u8, channel: u8
+    /// Whether it started in an earlier block of the host's.
+    old: bool = false }
+@derive(Copy)
+priv struct Later { at: u64, note: Note }
+
+@derive(Copy)
+pub struct Sent { pub frame: u64, pub event: Event }
+
+/// A stretch of sound, and everything a plugin may do to it.
+pub struct Block {
+    priv wave: Vec<f32>
+    priv sounds: Vec<Sound>
+    /// What was in each slot before.
+    priv before: Vec<Sound>
+    /// The slots to prepare again, a bit for each.
+    priv wanted: u64
+    priv side: Vec<f32>
+    priv channels: u64
+    priv capacity: u64
+    priv from: u64
+    priv frames: u64
+    priv rate: f32
+    priv transport: Transport
+    priv meters: Vec<f32>
+    /// One more than the highest meter used so far, so that the rest cost nothing.
+    priv metered: u64
+    /// Which meters hold a peak that the editor hasn't seen yet.
+    priv unseen: Vec<bool>
+    /// In time order, whatever order they were sent in.
+    priv sent: Vec<Sent>
+    priv due: Vec<Due>
+    /// Notes with an `after` that hasn't passed.
+    priv later: Vec<Later>
+    /// Whether the plugin's window is open.
+    priv watched: bool
+    /// The id of every note that was sent and hasn't ended, by channel and key, or [[SILENT]].
+    priv ringing: Vec<i32>
+    /// How many of `sent` are in `ringing` already.
+    priv settled: u64
+    /// A bypassed plugin sends nothing.
+    priv muted: bool
+    /// See [[Kept]].
+    priv limits: Kept
+    priv kept: Vec<f32>
+    /// A bit for each that the plugin wrote, and which words of them to look in.
+    priv written: Vec<u64>
+    priv first_written: u64
+    priv last_written: u64
+    /// Whether the next block already starts with [[Event]]`.Kept`.
+    priv told: bool
+}
+priv const SILENT: i32 = -2
+
+/// A silent block with room for `setup.max_frames`.
+pub fn Block.new(setup: Setup) -> Block {
+    Block {
+        sounds: [], before: []
+        wanted: 0
+        wave: Vec.filled(setup.channels * setup.max_frames, 0.0)
+        side: Vec.filled(2 * setup.max_frames, 0.0)
+        channels: setup.channels
+        capacity: setup.max_frames
+        from: 0
+        frames: 0
+        rate: setup.rate
+        transport: Transport {}
+        meters: Vec.filled(METERS, 0.0)
+        metered: 0
+        unseen: Vec.filled(METERS, false)
+        // With room for ending every note there is.
+        sent: Vec.with_capacity(2 * SENDS + 2048)
+        due: Vec.with_capacity(DUES)
+        later: Vec.with_capacity(DUES)
+        watched: true
+        settled: 0
+        ringing: Vec.filled(2048, SILENT)
+        muted: false
+        limits: keeps_nothing()
+        kept: []
+        written: []
+        first_written: std.u64.MAX
+        last_written: 0
+        told: false
+    }
+}
+
+/// How many frames to process in this call. It varies from call to call, and can be 1.
+@inline pub fn Block.frames(b: Block) -> u64 { b.frames }
+/// 1 or 2.
+@inline pub fn Block.channels(b: Block) -> u64 { b.channels }
+/// Frames a second.
+@inline pub fn Block.rate(b: Block) -> f32 { b.rate }
+/// The song's tempo and position at the first frame of this block.
+pub fn Block.transport(b: Block) -> Transport {
+    let t = b.transport
+    if t.playing {
+        t.beat += b.from.to_f64() * t.tempo / (60.0 * b.rate.to_f64())
+        t.frame += b.from.to_i64()
+    }
+    t
+}
+
+/// One channel's samples, to read and write.
+@inline
+pub fn Block.channel(mut b: Block, channel: u64) -> [f32] from { b } requires channel < b.channels {
+    let start = channel * b.capacity + b.from
+    b.wave.slice_mut(start, start + b.frames)
+}
+
+/// One channel (0 or 1) of the sidechain input. Silence if nothing feeds it.
+@inline
+pub fn Block.side(b: Block, channel: u64) -> [f32] from { b } requires channel < 2 {
+    let start = channel * b.capacity + b.from
+    b.side.view_of()[start..start + b.frames]
+}
+
+@inline priv fn Block.place(b: Block, channel: u64, frame: u64) -> u64 { channel * b.capacity + b.from + frame }
+
+/// One sample. `frame` counts from 0 in every call, and is less than [[Block.frames]].
+@inline
+pub fn Block.get(b: Block, channel: u64, frame: u64) -> f32 requires channel < b.channels && frame < b.frames { b.wave[b.place(channel, frame)] }
+@inline
+pub fn Block.set(mut b: Block, channel: u64, frame: u64, x: f32) requires channel < b.channels && frame < b.frames { b.wave[b.place(channel, frame)] = x }
+/// Adds `x` to one sample.
+@inline
+pub fn Block.add(mut b: Block, channel: u64, frame: u64, x: f32) requires channel < b.channels && frame < b.frames { b.wave[b.place(channel, frame)] += x }
+
+/// Puts every sample through `f`, which gets the channel and the sample.
+@inline
+pub fn Block.map(mut b: Block, f: (u64, f32) -> f32) {
+    for ch in 0..b.channels {
+        let xs = b.channel(ch)
+        for i in 0..xs.len() { xs[i] = f(ch, xs[i]) }
+    }
+}
+
+/// Shows `value` on a meter, until the next one. The editor looks 60 times a second, and this runs
+/// far more often: for something that jumps, use [[Block.peak]] or [[Block.dip]].
+///
+/// `M` is an enum with `@derive(Copy, vst.Choice)`: `io.meter(Meter.Reduction, db)`.
+@inline
+pub fn Block.meter<M: Choice>(mut b: Block, meter: M, value: f32) { b.meter_at(Choice.index(meter), value) }
+
+/// The same by number, for a row of them: a spectrum, say. There is room for [[METERS]].
+@inline
+pub fn Block.meter_at(mut b: Block, index: u64, value: f32) requires index < METERS {
+    b.meters[index] = value
+    b.metered = std.num.max(b.metered, index + 1)
+}
+
+/// Shows the largest value since the editor last looked: how loud it got.
+@inline
+pub fn Block.peak<M: Choice>(mut b: Block, meter: M, value: f32) { b.peak_at(Choice.index(meter), value) }
+@inline
+pub fn Block.peak_at(mut b: Block, index: u64, value: f32) requires index < METERS {
+    b.meters[index] = if b.unseen[index] { b.meters[index].max(value) } else { value }
+    b.metered = std.num.max(b.metered, index + 1)
+    b.unseen[index] = true
+}
+/// Shows the smallest value since the editor last looked: how far a compressor turned down.
+@inline
+pub fn Block.dip<M: Choice>(mut b: Block, meter: M, value: f32) { b.dip_at(Choice.index(meter), value) }
+@inline
+pub fn Block.dip_at(mut b: Block, index: u64, value: f32) requires index < METERS {
+    b.meters[index] = if b.unseen[index] { b.meters[index].min(value) } else { value }
+    b.metered = std.num.max(b.metered, index + 1)
+    b.unseen[index] = true
+}
+
+/// Whether the plugin's window is open. What only a window shows, such as a spectrum, needs no
+/// working out while it's closed. Change nothing that can be heard: nobody would know why.
+@inline pub fn Block.is_watched(b: Block) -> bool { b.watched }
+
+/// How many frames `beats` take at the song's tempo: at least 1.
+pub fn Block.frames_in(b: Block, beats: f64) -> u64 { (b.transport().seconds(beats) * b.rate).clamp(1.0, 1.0e9).to_u64() }
+
+/// Sends the host a note `frame` frames into this block, which is less than [[Block.frames]]. In
+/// [[Plugin.event]], frame 0 is the moment of the event. The host gets them in time order, whatever
+/// order they are sent in. [[Info.sends_notes]] turns this on. Past 512 in one call from the host,
+/// no more notes start.
+///
+/// [[Block.play]] is easier for a note whose length is known.
+pub fn Block.send(mut b: Block, frame: u64, event: Event) requires frame < b.frames {
+    if !b.muted { b.pass_on(b.from + frame, event) }
+}
+/// Sends a note and, when its time comes, its end. If the same key is played again before that, the
+/// first one ends there.
+///
+/// ```blood
+/// io.play(0, vst.Note { note: 60, velocity: 0.8, lasts: io.frames_in(0.25) })
+/// ```
+///
+/// With `after` it starts later, on time. At most 512 notes can be waiting.
+pub fn Block.play(mut b: Block, frame: u64, note: Note) requires frame < b.frames {
+    if b.muted || b.due.len() >= DUES || b.sent.len() >= SENDS { return }
+    let from = b.from + frame
+    if note.after == 0 { b.start(from, note); return }
+    if b.later.len() < DUES { b.later.push(Later { at: from + std.num.min(note.after, 1 << 40), note }) }
+}
+priv fn Block.start(mut b: Block, from: u64, note: Note) {
+    b.pass_on(from, .NoteOn { note: note.note, velocity: note.velocity, channel: note.channel, id: -1 })
+    let end = from + std.num.clamp(note.lasts, 1, 1 << 40)
+    // The same key may have been played already for a moment after this one.
+    for d in b.due { if d.note == note.note && d.channel == note.channel && d.from > from { end = std.num.min(end, d.from) } }
+    b.due.push(Due { from, end, note: note.note, channel: note.channel })
+}
+/// For [[Engine]]: starts the notes whose time comes before frame `until` of the host's block.
+pub fn Block.start_later(mut b: Block, until: u64) {
+    // The earliest first, and those of one frame in the order they were played: a note cuts off the
+    // one before it on its key.
+    while b.due.len() < DUES {
+        let first = b.later.len()
+        for i in 0..b.later.len() { if b.later[i].at < until && (first == b.later.len() || b.later[i].at < b.later[first].at) { first = i } }
+        if first == b.later.len() { return }
+        let l = b.later[first]
+        for i in first + 1..b.later.len() { b.later[i - 1] = b.later[i] }
+        let _ = b.later.pop() catch { std.NotFound { .. } => l }
+        b.start(l.at, l.note)
+    }
+}
+/// Whether a note rings that has no planned end, by channel and key.
+pub fn Block.hangs(mut b: Block, note: u8, channel: u8) -> bool {
+    b.settle()
+    if b.ringing[key_of(note, channel)] == SILENT { return false }
+    for d in b.due { if d.note == note && d.channel == channel { return false } }
+    true
+}
+/// For [[Engine]]: sends a note even when bypassed. `frame` counts from the start of the host's block.
+pub fn Block.pass_on(mut b: Block, frame: u64, event: Event) {
+    match event {
+        .NoteOn { note, channel, .. } => {
+            if b.sent.len() >= SENDS { return }
+            b.cut_short(frame, note, channel, true)
+        }
+        // Ends still fit when nothing else does, or the note would hang.
+        .NoteOff { note, channel, .. } => {
+            if b.sent.len() >= 2 * SENDS { return }
+            b.cut_short(frame, note, channel, false)
+        }
+        _ => if b.sent.len() >= SENDS { return }
+    }
+    b.put(Sent { frame, event }, false)
+}
+/// Keeps `sent` in time order. `first` puts it before what happens on the same frame.
+priv fn Block.put(mut b: Block, s: Sent, first: bool) {
+    let i = b.sent.len()
+    b.sent.push(s)
+    while i > b.settled && (b.sent[i - 1].frame > s.frame || (first && b.sent[i - 1].frame == s.frame)) {
+        b.sent[i] = b.sent[i - 1]
+        i -= 1
+    }
+    b.sent[i] = s
+}
+/// Forgets the planned end of a key that is played again or ended at `frame`, and ends it there if
+/// `now`.
+priv fn Block.cut_short(mut b: Block, frame: u64, note: u8, channel: u8, now: bool) {
+    let i: u64 = 0
+    while i < b.due.len() {
+        let d = b.due[i]
+        if d.note != note || d.channel != channel || d.from > frame { i += 1; continue }
+        b.drop_due(i)
+        if now { b.put(Sent { frame: std.num.min(d.end, frame), event: .NoteOff { note, velocity: 0.0, channel, id: -1 } }, d.old || d.from < frame) }
+    }
+}
+priv fn Block.drop_due(mut b: Block, i: u64) {
+    b.due[i] = b.due[b.due.len() - 1]
+    let _ = b.due.pop() catch { std.NotFound { .. } => Due { from: 0, end: 0, note: 0, channel: 0 } }
+}
+/// For [[Engine]]: sends the ends that come before frame `until` of the host's block.
+pub fn Block.end_due(mut b: Block, until: u64) {
+    let i: u64 = 0
+    while i < b.due.len() {
+        let d = b.due[i]
+        if d.end >= until || b.sent.len() >= 2 * SENDS { i += 1; continue }
+        b.drop_due(i)
+        b.put(Sent { frame: d.end, event: .NoteOff { note: d.note, velocity: 0.0, channel: d.channel, id: -1 } }, true)
+    }
+}
+/// For [[Engine]]: a block of the host's is over, and the next one counts from 0 again.
+pub fn Block.turn_page(mut b: Block, frames: u64) {
+    b.settle()
+    for d in mut b.due { d.from = d.from.saturating_sub(frames); d.old = true; d.end = d.end.saturating_sub(frames) }
+    for l in mut b.later { l.at = l.at.saturating_sub(frames) }
+}
+/// Works out which notes ring after everything sent so far.
+priv fn Block.settle(mut b: Block) {
+    for i in b.settled..b.sent.len() {
+        match b.sent[i].event {
+            .NoteOn { note, channel, id, .. } => b.ringing[key_of(note, channel)] = std.num.max(id, -1)
+            .NoteOff { note, channel, .. } => b.ringing[key_of(note, channel)] = SILENT
+            _ => {}
+        }
+    }
+    b.settled = b.sent.len()
+}
+priv fn key_of(note: u8, channel: u8) -> u64 { ((channel & 15).to_u64() << 7) | (note & 127).to_u64() }
+/// For [[Engine]]: ends every note that is still ringing, as nobody else will once a bypass is
+/// switched.
+pub fn Block.hush(mut b: Block, frame: u64) {
+    b.settle()
+    b.due.clear()
+    b.later.clear()
+    for i in 0..b.ringing.len() {
+        let id = b.ringing[i]
+        if id == SILENT || b.sent.len() >= 2 * SENDS + 2048 { continue }
+        b.ringing[i] = SILENT
+        b.sent.push(Sent { frame, event: .NoteOff { note: (i & 127).to_u8(), velocity: 0.0, channel: (i >> 7).to_u8(), id } })
+    }
+    b.settled = b.sent.len()
+}

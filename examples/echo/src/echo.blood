@@ -1,0 +1,95 @@
+/// Echo: repeats in time with the song, each one darker than the last.
+///
+/// Shows a delay, a filter in a feedback loop, and a `tail`, so that hosts let it ring out.
+namespace echo
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+// Below 1, or it would never end.
+pub type Feedback = f32 where self >= 0.0 && self <= 0.9
+pub type Tone = f32 where self >= 200.0 && self <= 16_000.0
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    time: vst.Length = .EighthDotted
+    @vst.Params(default: "45 %")
+    feedback: Feedback
+    @vst.Params(default: "4 kHz", curve: .Log)
+    tone: Tone
+    @vst.Params(default: "35 %")
+    mix: Percent
+}
+
+/// How much sound there's room for, in seconds. A slow song can ask for more, and gets this.
+priv const LONGEST: f32 = 2.0
+
+@derive(vst.Prove)
+@vst.Prove(heavy: true)
+pub struct Echo {
+    params: Params
+    past: [dsp.Delay; 2]
+    dark: [dsp.Filter; 2]
+    time: [dsp.Glide; 2]
+    /// The echo's length in seconds, for `tail`.
+    length: f32
+}
+
+impl vst.Plugin<Params> for Echo {
+    fn info() -> vst.Info { vst.Info { name: "Echo", vendor: "Examples" } }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let filter = dsp.Filter.new(dsp.low_pass(params.tone, 0.7, setup.rate))
+        let length = vst.Transport {}.seconds(params.time.beats()).min(LONGEST)
+        let time = dsp.Glide.new(setup.rate, 0.08, length * setup.rate)
+        Echo { params, past: [dsp.Delay.new(setup.rate, LONGEST), dsp.Delay.new(setup.rate, LONGEST)], dark: [filter, filter], time: [time, time], length }
+    }
+
+    /// Until the repeats are 60 dB down.
+    fn tail(plugin: Self) -> vst.Tail {
+        let each = dsp.decibels(plugin.params.feedback).min(-0.5)
+        .Seconds { length: plugin.length * (1.0 - 60.0 / each) }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        plugin.length = io.transport().seconds(p.time.beats()).min(LONGEST)
+        let frames = plugin.length * io.rate()
+        let tone = dsp.low_pass(p.tone, 0.7, io.rate())
+        for ch in 0..io.channels() {
+            plugin.dark[ch].set(tone)
+            for i in 0..io.frames() {
+                let x = io.get(ch, i)
+                let wet = plugin.past[ch].read_far(plugin.time[ch].next(frames))
+                let again = plugin.dark[ch].next(wet)
+                plugin.past[ch].push(x + again * p.feedback)
+                io.set(ch, i, x + wet * p.mix)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 420, height: 160 } }
+    fn new() -> Self { Face {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0xB79CFF)
+        let area = ui.area().inset(12.0)
+        ui.card(area)
+        let cells = area.inset(12.0).columns(4)
+        ui.menu(cells[0].middle(80.0, 28.0), Params.Id.Time)
+        ui.knob(cells[1], Params.Id.Feedback)
+        ui.knob(cells[2], Params.Id.Tone)
+        ui.knob(cells[3], Params.Id.Mix)
+    }
+}
+
+test "a click comes back a dotted eighth later" {
+    let r = vst.Rehearsal.new<Echo, Params>(48000.0, 1)
+    r.set(Params.Id.Mix, 1.0)
+    let out = r.play(24000) { frame, _ => if frame == 0 { 1.0 } else { 0.0 } }
+    // At 120, that's 0.375 s: 18000 frames.
+    let late = [out[0][i] for i in 17_950..18_050]
+    let early = [out[0][i] for i in 1..17_950]
+    assert vst.peak(late) > 0.9 && vst.peak(early) < 0.001
+}

@@ -1,0 +1,91 @@
+/// Tremolo: goes up and down in time with the song, one side after the other.
+///
+/// Shows `vst.Length`, the song's tempo, a list, a meter and presets.
+namespace tremolo
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Shape { Sine, Triangle, Square }
+pub fn Shape.sway(s: Shape) -> dsp.Sway { match s { .Sine => .Sine, .Triangle => .Triangle, .Square => .Square } }
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    rate: vst.Length = .Eighth
+    shape: Shape = .Sine
+    @vst.Params(default: "60 %")
+    depth: Percent
+    /// How far the right side is behind the left one.
+    @vst.Params(default: "0 %")
+    spread: Percent
+}
+@derive(Copy, vst.Choice)
+pub enum Meter { Left, Right }
+
+@derive(vst.Prove)
+pub struct Tremolo { params: Params, sways: [dsp.Lfo; 2], gains: [dsp.Smooth; 2] }
+
+impl vst.Plugin<Params> for Tremolo {
+    fn info() -> vst.Info { vst.Info { name: "Tremolo", vendor: "Examples" } }
+
+    fn presets() -> Vec<vst.Preset> {
+        [
+            vst.Preset { name: "Amp", set: ["Depth=40 %"] }
+            vst.Preset { name: "Ping Pong", set: ["Rate=1/4", "Depth=100 %", "Spread=100 %"] }
+            vst.Preset { name: "Chopper", set: ["Rate=1/16", "Shape=Square", "Depth=100 %"] }
+        ]
+    }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        // The smoothing takes the click out of the square.
+        let gain = dsp.Smooth.new(setup.rate, 0.002, 1.0)
+        Tremolo { params, sways: [dsp.Lfo.new(0.0), dsp.Lfo.new(params.spread * 0.5)], gains: [gain, gain] }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let hz = 1.0 / io.transport().seconds(p.rate.beats())
+        for ch in 0..io.channels() {
+            let gain: f32 = 1.0
+            for i in 0..io.frames() {
+                let sway = plugin.sways[ch].next(p.shape.sway(), hz, io.rate())
+                gain = plugin.gains[ch].next(1.0 - p.depth * (0.5 - 0.5 * sway))
+                io.set(ch, i, io.get(ch, i) * gain)
+            }
+            if ch == 0 { io.meter(Meter.Left, gain) } else { io.meter(Meter.Right, gain) }
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 440, height: 190 } }
+    fn new() -> Self { Face {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0x4CC9F0)
+        let area = ui.area().inset(12.0)
+        ui.presets(area.cut_top(28.0).middle(200.0, 26.0))
+        let _ = area.cut_top(8.0)
+        ui.card(area)
+        let cells = area.inset(10.0).columns(5)
+        ui.menu(cells[0].middle(74.0, 28.0), Params.Id.Rate)
+        ui.menu(cells[1].middle(78.0, 28.0), Params.Id.Shape)
+        ui.knob(cells[2], Params.Id.Depth)
+        ui.knob(cells[3], Params.Id.Spread)
+        // Two lamps that breathe with the sound.
+        let lamps = cells[4].columns(2)
+        ui.canvas.disc(lamps[0].center(), 12.0, ui.theme.accent.fade(ui.level(Meter.Left)))
+        ui.canvas.disc(lamps[1].center(), 12.0, ui.theme.accent.fade(ui.level(Meter.Right)))
+    }
+}
+
+test "it goes all the way down, and comes back" {
+    let r = vst.Rehearsal.new<Tremolo, Params>(48000.0, 1)
+    r.set(Params.Id.Depth, 1.0)
+    // An eighth at 120 is a quarter of a second.
+    let out = r.play(24000) { _, _ => 1.0 }
+    let (low, high): (f32, f32) = (1.0, 0.0)
+    for x in out[0] { low = low.min(x); high = high.max(x) }
+    assert low < 0.01 && high > 0.99
+}

@@ -1,0 +1,258 @@
+/// What the panel promises, worked out by the compiler.
+namespace panel.facts
+
+priv type Fact = bool where self
+priv type Amount = f32 where self >= 0.0 && self <= 1.0
+@derive(Copy, vst.Params)
+priv struct Params {
+    synced: bool = false
+    length: vst.Length = .Eighth
+    @vst.Params(default: "50 %")
+    level: Amount
+    @vst.Params(default: "50 %")
+    other: Amount
+}
+
+/// A menu that is only there when `synced`, a switch, a knob, and a small handle that moves over the
+/// bottom half.
+@derive(Copy)
+priv struct Face {}
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 300, height: 200 } }
+    fn new() -> Self { Face {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        let rows = ui.area().rows(2)
+        let cells = rows[0].columns(3)
+        if ui.value(Params.Id.Synced) > 0.5 { ui.menu(cells[0], Params.Id.Length) }
+        ui.toggle(cells[1], Params.Id.Synced)
+        ui.knob(cells[2], Params.Id.Level)
+        let x = rows[1].x + rows[1].width * ui.normal(Params.Id.Other)
+        if ui.drag_within("handle", panel.rect(x - 5.0, 145.0, 10.0, 10.0), rows[1]) is .Some(d) { ui.change(Params.Id.Other, d, d.x) }
+    }
+}
+/// Draws once, and returns the edits: `b`egin, `s`et and `e`nd, each with the parameter's place.
+priv fn frame(mut ui: panel.Ui) -> str { frame_of<Face>(mut ui) }
+priv fn frame_of<P: panel.Panel>(mut ui: panel.Ui) -> str {
+    let face = panel.Panel.new<P>()
+    ui.begin_frame()
+    panel.Panel.draw(mut face, mut ui)
+    ui.draw_menu()
+    heard(ui.end_frame())
+}
+priv fn heard(edits: Vec<panel.Edit>) -> str {
+    let out: str = ""
+    for e in edits { match e { .Begin { index } => out.push("b$index "), .Set { index, .. } => out.push("s$index "), .End { index } => out.push("e$index "), .Press { note, .. } => out.push("p$note "), .Release { note } => out.push("r$note "), .Keep { index, .. } => out.push("k$index ") } }
+    out
+}
+priv fn at(mut ui: panel.Ui, x: f32, y: f32) -> str { ui.mouse_at(x * 0.04, y * 0.04); frame(mut ui) }
+priv fn press(mut ui: panel.Ui, x: f32, y: f32) -> str { ui.mouse_at(x * 0.04, y * 0.04); ui.press(false); frame(mut ui) }
+priv fn release(mut ui: panel.Ui) -> str { ui.release(); frame(mut ui) }
+// So few pixels that the drawing itself costs the compiler nothing.
+priv fn start() -> panel.Ui { panel.Ui.new(vst.Params.specs<Params>(), panel.Size { width: 300, height: 200 }, 12, 8) }
+
+@budget(max_steps: 50000000)
+priv fn drags_stay_put() -> bool {
+    let ui = start()
+    if press(mut ui, 150.0, 50.0) != "b0 s0 e0 " { return false }
+    // The switch made the menu appear before it. The drag is still the switch's.
+    if at(mut ui, 150.0, 20.0) != "" || release(mut ui) != "" { return false }
+    // The menu unfolds, and picks one thing.
+    if press(mut ui, 50.0, 50.0) != "" || release(mut ui) != "" { return false }
+    if press(mut ui, 50.0, 25.0) != "b1 s1 e1 " || release(mut ui) != "" { return false }
+    if ui.value(Params.Id.Length) != 0.0 { return false }
+    press(mut ui, 250.0, 40.0) == "b2 " && at(mut ui, 250.0, 20.0) == "s2 " && release(mut ui) == "e2 " && ui.normal(Params.Id.Level) > 0.5
+}
+/// A drag belongs to the control it started on, whatever appears or disappears meanwhile, and every
+/// edit that begins also ends.
+priv const DRAGS_STAY_PUT: Fact = Fact(drags_stay_put())
+
+@budget(max_steps: 50000000)
+priv fn handles_reach() -> bool {
+    let ui = start()
+    if press(mut ui, 60.0, 150.0) != "" || release(mut ui) != "" { return false }
+    let _ = press(mut ui, 150.0, 150.0)
+    let _ = at(mut ui, 270.0, 150.0)
+    let _ = release(mut ui)
+    (ui.normal(Params.Id.Other) - 0.9).abs() < 0.001
+}
+/// A small handle can be dragged across the whole graph, and only from where it is.
+priv const HANDLES_REACH: Fact = Fact(handles_reach())
+
+/// Two knobs to paint over on the left, and on the right a pad that moves both and plays a note.
+@derive(Copy)
+priv struct Easel {}
+impl panel.Panel for Easel {
+    fn size() -> panel.Size { panel.Size { width: 300, height: 200 } }
+    fn new() -> Self { Easel {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        let halves = ui.area().columns(2)
+        if ui.drag("paint", halves[0]) is .Some(d) { ui.change_at(if d.x < 0.5 { 2 } else { 3 }, d, d.y) }
+        if ui.drag("pad", halves[1]) is .Some(d) {
+            ui.change(Params.Id.Level, d, d.x)
+            ui.change(Params.Id.Other, d, d.y)
+            ui.play(36, 1.0)
+        }
+    }
+}
+priv fn paint(mut ui: panel.Ui, x: f32, y: f32) -> str { ui.mouse_at(x * 0.04, y * 0.04); frame_of<Easel>(mut ui) }
+@budget(max_steps: 50000000)
+priv fn strokes_are_whole() -> bool {
+    let ui = start()
+    ui.mouse_at(1.0, 2.0)
+    ui.press(false)
+    if frame_of<Easel>(mut ui) != "b2 s2 " { return false }
+    // Over to the next one, and back.
+    if paint(mut ui, 100.0, 60.0) != "b3 s3 e2 " || paint(mut ui, 100.0, 80.0) != "s3 " { return false }
+    if paint(mut ui, 25.0, 90.0) != "b2 s2 e3 " { return false }
+    ui.release()
+    if frame_of<Easel>(mut ui) != "e2 " || frame_of<Easel>(mut ui) != "" { return false }
+    // Both at once are one move each, and the note lasts as long as the mouse is down.
+    ui.mouse_at(8.0, 2.0)
+    ui.press(false)
+    if frame_of<Easel>(mut ui) != "b2 s2 b3 s3 p36 " || paint(mut ui, 250.0, 120.0) != "s2 s3 " { return false }
+    ui.release()
+    frame_of<Easel>(mut ui) == "e2 e3 " && ui.is_moving() && frame_of<Easel>(mut ui) == "r36 "
+}
+/// The host hears the beginning and the end of every parameter's move, one of each, however many a
+/// stroke goes over.
+priv const STROKES_ARE_WHOLE: Fact = Fact(strokes_are_whole())
+
+@derive(Copy, vst.Params)
+priv struct Env {
+    @vst.Params(default: "50 %")
+    attack: Amount
+    @vst.Params(default: "50 %")
+    sustain: Amount
+}
+@derive(Copy, vst.Params)
+priv struct Grouped { amp: Env, synced: bool = true }
+
+@budget(max_steps: 50000000)
+priv fn wheels_turn_one_thing() -> bool {
+    let ui = start()
+    ui.mouse_at(1.0, 1.0)
+    ui.wheel(2.0)
+    let (near, far) = (panel.rect(0.0, 0.0, 50.0, 50.0), panel.rect(100.0, 100.0, 50.0, 50.0))
+    ui.scrolled(far) == 0.0 && ui.scrolled(near) == 2.0 && ui.scrolled(near) == 0.0
+}
+/// A turn of the wheel goes to what is under the mouse, once.
+priv const WHEELS_TURN_ONE_THING: Fact = Fact(wheels_turn_one_thing())
+
+@budget(max_steps: 50000000)
+priv fn panels_know_the_plugin() -> bool {
+    let ui = panel.Ui.new(vst.Params.specs<Grouped>(), panel.Size { width: 300, height: 200 }, 12, 8)
+    ui.set_at(1, 0.25)
+    let p = ui.params<Grouped>()
+    if p.amp.attack != 0.5 || p.amp.sustain != 0.25 || !p.synced { return false }
+    // "Amp Attack" fits here and "Amp Sustain" doesn't, so neither says "Amp".
+    let width = (panel.text_width("Amp Attack", 12.0) + panel.text_width("Amp Sustain", 12.0)) / 2.0
+    if ui.label_for(0, 12.0, 200.0) != "Amp Attack" { return false }
+    ui.label_for(0, 12.0, width) == "Attack" && ui.label_for(1, 12.0, width) == "Sustain" && ui.label_for(0, 12.0, 200.0) == "Attack" && ui.label_for(2, 12.0, 1.0) == "Synced"
+}
+/// A panel sees the settings as the plugin does, and names a group's knobs alike.
+priv const PANELS_KNOW_THE_PLUGIN: Fact = Fact(panels_know_the_plugin())
+
+/// A plugin for [[Dials]].
+@derive(vst.Prove)
+priv struct Quiet { params: Params }
+impl vst.Plugin<Params> for Quiet {
+    fn info() -> vst.Info { vst.Info { name: "Quiet", vendor: "" } }
+    fn presets() -> Vec<vst.Preset> { [vst.Preset { name: "High", set: ["Level=90 %", "Synced=On"] }] }
+    fn new(setup: vst.Setup, params: Params) -> Self { Quiet { params } }
+    fn process(mut plugin: Self, mut io: vst.Block) {}
+}
+/// A list of presets above two knobs.
+@derive(Copy)
+priv struct Dials {}
+impl panel.Panel for Dials {
+    fn size() -> panel.Size { panel.Size { width: 200, height: 140 } }
+    fn new() -> Self { Dials {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        let area = ui.area()
+        ui.presets(area.cut_top(40.0))
+        let cells = area.columns(2)
+        ui.knob(cells[0], Params.Id.Level)
+        ui.knob(cells[1], Params.Id.Other)
+    }
+}
+priv fn close(a: f32, b: f32) -> bool { (a - b).abs() < 0.001 }
+priv fn said(w: panel.Rehearsal<Dials, Quiet, Params>) -> str { heard([e for e in w.edits]) }
+
+test "a value can be typed, and a wrong one changes nothing" {
+    let w = panel.Rehearsal.new<Dials, Quiet, Params>()
+    // The value is the last line under the knob.
+    w.click(50.0, 128.0)
+    assert w.ui.is_typing()
+    w.write("72 %")
+    assert close(w.value(Params.Id.Level), 0.72) && !w.ui.is_typing()
+    // The click is a touch, and the typing one move with a beginning and an end.
+    assert said(w) == "b2 e2 b2 s2 e2 "
+    w.click(50.0, 128.0)
+    w.write("loud")
+    assert close(w.value(Params.Id.Level), 0.72) && w.ui.is_typing()
+    w.ui.key(.Escape)
+    assert !w.ui.is_typing() && said(w) == "b2 e2 b2 s2 e2 b2 e2 "
+}
+test "knobs drag, turn with the wheel and go back on a double click" {
+    let w = panel.Rehearsal.new<Dials, Quiet, Params>()
+    w.press(150.0, 80.0)
+    w.drag_to(150.0, 60.0)
+    w.release()
+    let up = w.value(Params.Id.Other)
+    assert up > 0.55 && close(w.value(Params.Id.Level), 0.5)
+    w.wheel(150.0, 80.0, -1.0)
+    assert w.value(Params.Id.Other) < up
+    w.double_click(150.0, 80.0)
+    assert close(w.value(Params.Id.Other), 0.5)
+    w.set(Params.Id.Other, 0.25)
+    assert close(w.value(Params.Id.Other), 0.25)
+}
+test "the arrows go through the presets" {
+    let w = panel.Rehearsal.new<Dials, Quiet, Params>()
+    let area = w.ui.area()
+    let bar = area.cut_top(40.0)
+    w.click(bar.x + bar.width - 8.0, bar.y + 20.0)
+    assert close(w.value(Params.Id.Level), 0.9) && w.value(Params.Id.Synced) == 1.0
+    w.click(bar.x + 8.0, bar.y + 20.0)
+    assert close(w.value(Params.Id.Level), 0.5) && w.value(Params.Id.Synced) == 0.0
+}
+
+/// Shows its sound above a stepped curve.
+@derive(vst.Prove)
+priv struct Holder { params: Params }
+impl vst.Plugin<Params> for Holder {
+    fn info() -> vst.Info { vst.Info { name: "Holder", vendor: "", sounds: 1 } }
+    fn new(setup: vst.Setup, params: Params) -> Self { Holder { params } }
+    fn prepare(setup: vst.Setup, slot: u64, params: Params, move file: Option<vst.Sound>) -> vst.Sound { move file ?? vst.Sound.of(setup.rate, [0.5]) }
+    fn picture(slot: u64, sound: vst.Sound) -> Vec<f32> { [sound.at(0, 0)] }
+    fn process(mut plugin: Self, mut io: vst.Block) {}
+}
+@derive(Copy)
+priv struct Shelf {}
+impl panel.Panel for Shelf {
+    fn size() -> panel.Size { panel.Size { width: 200, height: 140 } }
+    fn new() -> Self { Shelf {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) { ui.file(ui.area().inset(10.0), 0) }
+}
+test "a window with a file can be rehearsed" {
+    let w = panel.Rehearsal.new<Shelf, Holder, Params>()
+    assert w.ui.picture(0)[0] == 0.5 && w.ui.file_state(0) == .None
+    w.load(0, "/music/kick.wav", vst.Sound.of(48000.0, [0.25]))
+    assert w.ui.picture(0)[0] == 0.25 && w.ui.file_state(0) == .Ready && w.ui.file_name(0) == "kick"
+}
+test "a curve that jumps stays between its two heights" {
+    let c = panel.Canvas.new(60, 60, panel.Size { width: 60, height: 60 })
+    let (black, white) = (panel.hex(0), panel.hex(0xFFFFFF))
+    c.clear(black)
+    c.curve(panel.rect(0.0, 0.0, 60.0, 60.0), 2.0, white) { x => if x < 0.5 { 0.3 } else { 0.7 } }
+    // The heights are 42 and 18 from the top.
+    for y in 0..60 {
+        for x in 0..60 {
+            let lit = c.pixels[y * 60 + x] & 0xFF > 40
+            if y < 16 || y > 44 { assert !lit }
+            if x > 33 && y > 20 { assert !lit }
+            if x < 27 && y < 40 { assert !lit }
+            if x == 29 && y > 19 && y < 41 { assert lit }
+        }
+    }
+}

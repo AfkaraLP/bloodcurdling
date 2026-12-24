@@ -1,0 +1,139 @@
+/// How values are written on screen, and read back when somebody types one.
+namespace vst
+
+/// `x` with `decimals` digits after the point: `fixed(1.5, 2)` is `1.50`.
+pub fn fixed(x: f64, decimals: u32) -> str {
+    let scale: f64 = 1.0
+    for _ in 0..decimals { scale *= 10.0 }
+    if !x.is_finite() || x.abs() > 1.0e12 { return if x < 0.0 { "-inf" } else { "inf" } }
+    let whole = (x.abs() * scale + 0.5).floor()
+    let n = whole.to_u64()
+    let unit = scale.to_u64()
+    let out: str = if x < 0.0 && n > 0 { "-" } else { "" }
+    out.push("${n / unit}")
+    if decimals > 0 {
+        let rest: str = "${n % unit}"
+        out.push(".")
+        for _ in rest.len()..decimals.to_u64() { out.push("0") }
+        out.push(rest)
+    }
+    out
+}
+
+/// Three digits' worth of `x`: `0.25`, `4.2`, `118`.
+priv fn short(x: f64) -> str {
+    let a = x.abs()
+    fixed(x, if a < 9.995 { 2 } else if a < 99.95 { 1 } else { 0 })
+}
+
+/// `plain` as people write it: `-6.0 dB`, `1.50 kHz`, `50 %`, `On`, `Soft Clip`.
+pub fn ParamSpec.show(s: ParamSpec, plain: f32) -> str {
+    let x = plain.to_f64()
+    match s.kind {
+        .Toggle => return if plain > 0.5 { "On" } else { "Off" }
+        .Choice => return s.labels[(plain + 0.5).to_u64()].clone()
+        .Stepped if s.unit is .Note => return note_name((plain + 0.5).clamp(0.0, 127.0).to_u8())
+        .Stepped => return "${fixed(x, 0)}${match s.unit { .None => "", .Decibels => " dB", .Hertz => " Hz", .Seconds => " s", .Percent => " %", .Semitones => " st", .Cents => " ct", .Degrees => "°", .Ratio => ":1", .Beats => " beats", .Note => "" }}"
+        .Continuous => {}
+    }
+    match s.unit {
+        .None => short(x)
+        .Decibels => "${fixed(x, 1)} dB"
+        .Hertz => if x < 999.5 { "${short(x)} Hz" } else { "${short(x / 1000.0)} kHz" }
+        .Seconds => if x < 0.9995 { "${short(x * 1000.0)} ms" } else { "${short(x)} s" }
+        .Percent => "${fixed(x * 100.0, 0)} %"
+        .Semitones => "${short(x)} st"
+        .Cents => "${fixed(x, 0)} ct"
+        .Degrees => "${fixed(x, 0)}°"
+        .Ratio => "${short(x)}:1"
+        .Beats => "${short(x)} beats"
+        .Note => short(x)
+    }
+}
+
+priv const NOTES: [str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+/// A key by its name: 60 is `C3`, as in most hosts, and 61 `C#3`.
+pub fn note_name(note: u8) -> str { "${NOTES[(note % 12).to_u64()]}${(note / 12).to_i32() - 2}" }
+/// The key `text` names, such as `C3`, `f#2` or `Bb-1`.
+pub fn note_number(text: str) -> Option<u8> {
+    if text.len() < 2 { return .None }
+    let key: i32 = match text.byte(0) { 'C' | 'c' => 0, 'D' | 'd' => 2, 'E' | 'e' => 4, 'F' | 'f' => 5, 'G' | 'g' => 7, 'A' | 'a' => 9, 'B' | 'b' => 11, _ => return .None }
+    let at: u64 = 1
+    if text.byte(1) == '#' { key += 1; at = 2 } else if text.byte(1) == 'b' { key -= 1; at = 2 }
+    let low = at < text.len() && text.byte(at) == '-'
+    if low { at += 1 }
+    if at + 1 != text.len() || text.byte(at) < '0' || text.byte(at) > '9' { return .None }
+    let octave = (text.byte(at) - '0').to_i32()
+    let n = key + 12 * ((if low { -octave } else { octave }) + 2)
+    if n < 0 || n > 127 { .None } else { .Some(n.to_u8()) }
+}
+
+priv fn is_number_byte(c: u8) -> bool { (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' }
+
+priv fn lower(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+/// The value `text` stands for, or `None` if it means nothing. A number outside the range becomes
+/// the nearest end, as hosts expect when somebody types one. See [[ParamSpec.parse]] for a strict one.
+pub fn ParamSpec.read(s: ParamSpec, text: str) -> Option<f32> {
+    let x = match s.number_in(text) { .Ok(x) => x, .Err(_) => return .None }
+    let x = x.clamp(s.min, s.max)
+    .Some(if s.kind is .Continuous { x } else { (x + 0.5).floor().clamp(s.min, s.max) })
+}
+/// The value `text` stands for, or what's wrong with it. It understands everything
+/// [[ParamSpec.show]] writes, a bare number in the parameter's own unit, and a list's names in any
+/// case.
+pub fn ParamSpec.parse(s: ParamSpec, text: str) -> Result<f32, str> {
+    let x = match s.number_in(text) { .Ok(x) => x, .Err(why) => return .Err(why) }
+    // Half the last digit that is shown.
+    let slack = (s.max - s.min) * 0.000_01
+    if x < s.min - slack || x > s.max + slack { return .Err("${s.name} goes from ${s.show(s.min)} to ${s.show(s.max)}, so it can't be $text") }
+    .Ok(s.read(text) ?? s.default)
+}
+priv fn ParamSpec.number_in(s: ParamSpec, text: str) -> Result<f32, str> {
+    let said: str = lower(text.trim())
+    if s.kind is .Toggle {
+        if said == "on" || said == "yes" || said == "1" { return .Ok(1.0) }
+        if said == "off" || said == "no" || said == "0" { return .Ok(0.0) }
+        return .Err("${s.name} is On or Off, not $text")
+    }
+    if s.kind is .Choice {
+        for i in 0..s.labels.len() { if lower(s.labels[i]) == said { return .Ok(i.to_f32()) } }
+        return .Err("${s.name} is one of ${std.text.join(s.labels, ", ")}, not $text")
+    }
+    if s.unit is .Note { if note_number(text.trim()) is .Some(n) { return .Ok(n.to_f32()) } }
+    let cut: u64 = 0
+    while cut < said.len() && is_number_byte(said.byte(cut)) { cut += 1 }
+    let digits: str = if said.starts_with("+") { said[1..cut].clone() } else { said[..cut].clone() }
+    let number = std.num.parse_f64(digits) catch { std.Malformed { .. } => return .Err("$text isn't a value for ${s.name}, which looks like ${s.show(s.default)}") }
+    let suffix: str = said[cut..].trim()
+    if suffix == "" {
+        // A short time is shown in ms, so a bare 300 for something that ends at 5 s means 300 ms.
+        let scale: f64 = match s.unit {
+            .Percent => 0.01
+            .Seconds => if number > s.max.to_f64() { 0.001 } else { 1.0 }
+            _ => 1.0
+        }
+        return .Ok((number * scale).to_f32())
+    }
+    let scale: f64 = match s.unit {
+        .Decibels => if suffix == "db" { 1.0 } else { 0.0 }
+        .Hertz => if suffix == "hz" { 1.0 } else if suffix == "khz" || suffix == "k" { 1000.0 } else { 0.0 }
+        .Seconds => if suffix == "ms" { 0.001 } else if suffix == "s" { 1.0 } else { 0.0 }
+        .Percent => if suffix == "%" { 0.01 } else { 0.0 }
+        .Semitones => if suffix == "st" || suffix.starts_with("semitone") { 1.0 } else { 0.0 }
+        .Cents => if suffix == "ct" || suffix.starts_with("cent") { 1.0 } else { 0.0 }
+        .Degrees => if suffix == "°" || suffix == "deg" { 1.0 } else { 0.0 }
+        .Ratio => if suffix == ":1" { 1.0 } else { 0.0 }
+        .Beats => if suffix.starts_with("beat") { 1.0 } else { 0.0 }
+        .None | .Note => 0.0
+    }
+    if scale == 0.0 { return .Err("`$suffix` isn't a unit for ${s.name}, which looks like ${s.show(s.default)}") }
+    .Ok((number * scale).to_f32())
+}

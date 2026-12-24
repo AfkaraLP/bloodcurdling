@@ -1,0 +1,194 @@
+/// Playing many notes at once.
+namespace vst
+
+/// A key that went down, as a voice sees it.
+@derive(Copy)
+pub struct Key {
+    pub note: u8
+    pub velocity: f32
+    pub channel: u8
+    /// Tells notes on the same key apart, or -1.
+    pub id: i32
+    /// Which of its [[Voice.lanes]] should play it. 0 for a voice that plays one note.
+    pub lane: u64
+    /// Whether this lane was still holding another key, which only happens when
+    /// [[Voices.limit]] is 1. Glide there instead of starting over.
+    pub legato: bool
+    /// Whether the lane was silent. Restart its oscillators and filters then: they kept running for
+    /// however long the host's block was, so without that no two takes sound quite the same.
+    pub fresh: bool
+}
+
+/// What sounds: one note, or a group of eight that are worked out together.
+///
+/// Start with eight. A processor does eight voices in the time of one, so a synthesizer made from
+/// [[dsp.wide]] parts is several times faster, and reads the same.
+pub trait Voice {
+    /// How many notes one of these plays. A group of eight says `fn lanes() -> u64 { 8 }`.
+    fn lanes() -> u64 { 1 }
+    /// Starts a note. Unless `key.fresh`, the lane is still sounding: go on from where it is, so it
+    /// doesn't click.
+    fn press(mut voice: Self, key: Key)
+    /// The key came up, and the pedal isn't holding the note.
+    fn release(mut voice: Self, lane: u64)
+    /// Whether the lane is silent and free to play something else.
+    fn is_idle(voice: Self, lane: u64) -> bool
+    /// The held key is being pressed harder or softer, from 0 to 1.
+    fn pressure(mut voice: Self, lane: u64, amount: f32) {}
+    /// The note is bent this far from its key: see [[Event]]`.NoteBend`. A new note starts at 0, so set
+    /// yours back in `press`.
+    fn bend(mut voice: Self, lane: u64, semitones: f32) {}
+}
+
+/// Decides which voice plays what. It handles the sustain pedal, a note played twice, and running
+/// out of voices, where it takes the oldest, one that's already released if it can.
+///
+/// ```blood
+/// fn event(mut synth: Self, mut io: vst.Block, event: vst.Event) { synth.voices.event(event) }
+///
+/// fn process(mut synth: Self, mut io: vst.Block) {
+///     for v in mut synth.voices.all {
+///         if vst.is_silent(v) { continue }
+///         ...          // the rest of `synth` can be used here
+///     }
+/// }
+/// ```
+pub struct Voices<V> {
+    /// Every voice, silent or not.
+    pub all: Vec<V>
+    /// What each lane of each voice is doing.
+    priv notes: Vec<Playing>
+    priv pedal: bool
+    priv clock: u64
+    priv most: u64
+    /// Keys that are down, in order, for going back to one when playing one note at a time.
+    priv down: Vec<Key>
+}
+
+@derive(Copy, Eq) priv enum Hold { Off, Key, Pedal }
+@derive(Copy) priv struct Playing { note: u8 = 0, channel: u8 = 0, id: i32 = -1, hold: Hold = .Off, since: u64 = 0 }
+
+/// The voices to play with, all silent. For sixteen notes in groups of eight:
+/// `Voices.new([Group.new() for _ in 0..2])`.
+pub fn Voices.new<V: Voice>(move voices: Vec<V>) -> Voices<V> {
+    let n = voices.len() * Voice.lanes<V>()
+    Voices { all: move voices, notes: Vec.filled(n, Playing {}), pedal: false, clock: 0, most: n, down: Vec.with_capacity(128) }
+}
+/// Plays at most `notes` at once. 1 is a mono synthesizer: the last key wins, and letting go of it
+/// goes back to one that's still down. Fine to call for every block: notes that no longer fit are
+/// let go.
+pub fn Voices.limit<V: Voice>(mut v: Voices<V>, notes: u64) {
+    let most = std.num.clamp(notes, 1, v.notes.len())
+    let n = Voice.lanes<V>()
+    for i in most..std.num.max(v.most, most) {
+        if v.notes[i].hold == .Off { continue }
+        v.notes[i].hold = .Off
+        Voice.release(mut v.all[i / n], i % n)
+    }
+    v.most = most
+}
+
+/// Whether every lane of a voice is silent.
+@inline
+pub fn is_silent<V: Voice>(voice: V) -> bool {
+    for lane in 0..Voice.lanes<V>() { if !Voice.is_idle(voice, lane) { return false } }
+    true
+}
+/// Runs `f` on every voice that is sounding. Loop over [[Voices.all]] instead if `f` needs the rest
+/// of the plugin.
+pub fn Voices.each<V: Voice>(mut v: Voices<V>, f: (mut V) -> ()) {
+    for i in 0..v.all.len() { if !is_silent(v.all[i]) { f(mut v.all[i]) } }
+}
+/// How many notes are sounding.
+pub fn Voices.sounding<V: Voice>(v: Voices<V>) -> u64 {
+    let n: u64 = 0
+    for i in 0..v.notes.len() { if !v.idle(i) { n += 1 } }
+    n
+}
+
+/// Plays, holds and ends notes. Hand it every event: it ignores what isn't about notes.
+pub fn Voices.event<V: Voice>(mut v: Voices<V>, event: Event) {
+    match event {
+        .NoteOn { note, velocity, channel, id } => {
+            if v.notes.len() == 0 { return }
+            let key = Key { note, velocity, channel, id, lane: 0, legato: false, fresh: true }
+            v.forget(note, channel, id)
+            if v.down.len() < 128 { v.down.push(key) }
+            v.start(key)
+        }
+        .NoteOff { note, channel, id } => {
+            v.forget(note, channel, id)
+            for i in 0..v.notes.len() {
+                if v.notes[i].hold != .Key || !v.notes[i].is(note, channel, id) { continue }
+                if v.most == 1 && i == 0 && v.down.len() > 0 { v.start(v.down[v.down.len() - 1]) } else { v.let_go(i) }
+            }
+        }
+        .NotePressure { note, amount, channel, id } => {
+            for i in 0..v.notes.len() {
+                if v.notes[i].hold != .Off && v.notes[i].is(note, channel, id) {
+                    let n = Voice.lanes<V>()
+                    Voice.pressure(mut v.all[i / n], i % n, amount)
+                }
+            }
+        }
+        .NoteBend { note, semitones, channel, id } => {
+            for i in 0..v.notes.len() {
+                if v.notes[i].hold != .Off && v.notes[i].is(note, channel, id) {
+                    let n = Voice.lanes<V>()
+                    Voice.bend(mut v.all[i / n], i % n, semitones)
+                }
+            }
+        }
+        .Sustain { down } => {
+            v.pedal = down
+            if !down { for i in 0..v.notes.len() { if v.notes[i].hold == .Pedal { v.let_go(i) } } }
+        }
+        _ => {}
+    }
+}
+
+priv fn Playing.is(p: Playing, note: u8, channel: u8, id: i32) -> bool { if id >= 0 && p.id >= 0 { id == p.id } else { note == p.note && channel == p.channel } }
+priv fn Voices.idle<V: Voice>(v: Voices<V>, slot: u64) -> bool { Voice.is_idle(v.all[slot / Voice.lanes<V>()], slot % Voice.lanes<V>()) }
+
+priv fn Voices.start<V: Voice>(mut v: Voices<V>, key: Key) {
+    let n = Voice.lanes<V>()
+    let i = v.pick(key)
+    let fresh = v.idle(i)
+    let legato = v.most == 1 && v.notes[i].hold == .Key && !fresh
+    v.clock += 1
+    v.notes[i] = Playing { note: key.note, channel: key.channel, id: key.id, hold: .Key, since: v.clock }
+    Voice.press(mut v.all[i / n], Key { lane: i % n, legato, fresh, ..key })
+}
+priv fn Voices.let_go<V: Voice>(mut v: Voices<V>, i: u64) {
+    if v.pedal && v.notes[i].hold == .Key { v.notes[i].hold = .Pedal; return }
+    v.notes[i].hold = .Off
+    let n = Voice.lanes<V>()
+    Voice.release(mut v.all[i / n], i % n)
+}
+/// Takes a key off the list of those that are down.
+priv fn Voices.forget<V: Voice>(mut v: Voices<V>, note: u8, channel: u8, id: i32) {
+    let kept: u64 = 0
+    for i in 0..v.down.len() {
+        let k = v.down[i]
+        let gone = if id >= 0 && k.id >= 0 { id == k.id } else { note == k.note && channel == k.channel }
+        if !gone { v.down[kept] = k; kept += 1 }
+    }
+    while v.down.len() > kept { let _ = v.down.pop() ?? break }
+}
+/// The lane for a new note: the one that already plays this key, else the first silent one, which
+/// keeps notes together in as few groups as possible, else the oldest.
+priv fn Voices.pick<V: Voice>(v: Voices<V>, key: Key) -> u64 {
+    if v.most == 1 { return 0 }
+    let free: Option<u64> = .None
+    let best: u64 = 0
+    let worth = std.u64.MAX
+    for i in 0..v.most {
+        let p = v.notes[i]
+        if v.idle(i) { if free is .None { free = .Some(i) }; continue }
+        if p.note == key.note && p.channel == key.channel { return i }
+        // Released ones before held ones, each from the oldest.
+        let cost = p.since + (if p.hold == .Off { 0 } else { 1u64 << 60 })
+        if cost < worth { best = i; worth = cost }
+    }
+    free ?? best
+}

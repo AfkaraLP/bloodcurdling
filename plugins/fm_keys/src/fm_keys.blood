@@ -1,0 +1,414 @@
+/// Fm Keys: four sine waves that bend each other. Eight ways to wire them, an envelope each.
+namespace fm_keys
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Seconds = f32 where self >= 0.001 && self <= 8.0
+pub type Ratio = u32 where self >= 1 && self <= 16
+pub type Detune = f32 where self >= -50.0 && self <= 50.0
+pub type Vibrato = f32 where self >= 0.0 && self <= 100.0
+pub type Level = f32 where self >= -40.0 && self <= 6.0
+
+/// Who bends whom. Operators only bend ones with a lower number.
+@derive(Copy, Eq, vst.Choice)
+pub enum Algorithm { Stack, Fork, Branch, Trio, Pairs, Spray, Bell, Organ }
+
+/// One bit per operator: which ones are heard, and which ones bend each.
+@derive(Copy)
+priv struct Wiring { heard: u64, by: [u64; 4] }
+priv fn Algorithm.wiring(a: Algorithm) -> Wiring {
+    match a {
+        .Stack => Wiring { heard: 0b0001, by: [0b0010, 0b0100, 0b1000, 0] }
+        .Fork => Wiring { heard: 0b0001, by: [0b0010, 0b1100, 0, 0] }
+        .Branch => Wiring { heard: 0b0001, by: [0b0110, 0, 0b1000, 0] }
+        .Trio => Wiring { heard: 0b0001, by: [0b1110, 0, 0, 0] }
+        .Pairs => Wiring { heard: 0b0101, by: [0b0010, 0, 0b1000, 0] }
+        .Spray => Wiring { heard: 0b0111, by: [0b1000, 0b1000, 0b1000, 0] }
+        .Bell => Wiring { heard: 0b0111, by: [0, 0, 0b1000, 0] }
+        .Organ => Wiring { heard: 0b1111, by: [0, 0, 0, 0] }
+    }
+}
+/// The same as numbers to multiply by, which is quicker than asking for every sample. `b3` is how
+/// much operator 4 bends operator 2, and `h2` whether operator 3 is heard. Operator 1 always is.
+@derive(Copy)
+priv struct Weights { a1: f32, a2: f32, a3: f32, b2: f32, b3: f32, c3: f32, h1: f32, h2: f32, h3: f32 }
+priv fn Wiring.weights(w: Wiring) -> Weights {
+    Weights {
+        a1: one(w.by[0], 1), a2: one(w.by[0], 2), a3: one(w.by[0], 3), b2: one(w.by[1], 2), b3: one(w.by[1], 3)
+        c3: one(w.by[2], 3), h1: one(w.heard, 1), h2: one(w.heard, 2), h3: one(w.heard, 3)
+    }
+}
+priv fn one(bits: u64, i: u64) -> f32 { if has(bits, i) { 1.0 } else { 0.0 } }
+priv fn has(bits: u64, i: u64) -> bool { (bits >> i) & 1 == 1 }
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    algorithm: Algorithm = .Pairs
+    /// How much operator 4 bends itself.
+    @vst.Params(default: "10 %")
+    feedback: Percent
+    /// How much the operators bend each other, all at once.
+    @vst.Params(default: "60 %")
+    brightness: Percent
+    @vst.Params(default: "70 %")
+    velocity: Percent
+    /// How far the mod wheel shakes the pitch.
+    @vst.Params(default: "35 ct")
+    vibrato: Vibrato
+    @vst.Params(default: "-6 dB")
+    volume: Level
+    // Operator 1.
+    @vst.Params(name: "Ratio 1")
+    ratio1: Ratio = Ratio(1)
+    @vst.Params(default: "0 ct", name: "Detune 1")
+    detune1: Detune
+    @vst.Params(default: "80 %", name: "Level 1")
+    level1: Percent
+    @vst.Params(default: "3 ms", name: "Attack 1", curve: .Log)
+    attack1: Seconds
+    @vst.Params(default: "1.8 s", name: "Decay 1", curve: .Log)
+    decay1: Seconds
+    @vst.Params(default: "0 %", name: "Sustain 1")
+    sustain1: Percent
+    @vst.Params(default: "500 ms", name: "Release 1", curve: .Log)
+    release1: Seconds
+    // Operator 2.
+    @vst.Params(name: "Ratio 2")
+    ratio2: Ratio = Ratio(1)
+    @vst.Params(default: "0 ct", name: "Detune 2")
+    detune2: Detune
+    @vst.Params(default: "60 %", name: "Level 2")
+    level2: Percent
+    @vst.Params(default: "2 ms", name: "Attack 2", curve: .Log)
+    attack2: Seconds
+    @vst.Params(default: "900 ms", name: "Decay 2", curve: .Log)
+    decay2: Seconds
+    @vst.Params(default: "20 %", name: "Sustain 2")
+    sustain2: Percent
+    @vst.Params(default: "400 ms", name: "Release 2", curve: .Log)
+    release2: Seconds
+    // Operator 3.
+    @vst.Params(name: "Ratio 3")
+    ratio3: Ratio = Ratio(2)
+    @vst.Params(default: "4 ct", name: "Detune 3")
+    detune3: Detune
+    @vst.Params(default: "0 %", name: "Level 3")
+    level3: Percent
+    @vst.Params(default: "3 ms", name: "Attack 3", curve: .Log)
+    attack3: Seconds
+    @vst.Params(default: "1.5 s", name: "Decay 3", curve: .Log)
+    decay3: Seconds
+    @vst.Params(default: "0 %", name: "Sustain 3")
+    sustain3: Percent
+    @vst.Params(default: "400 ms", name: "Release 3", curve: .Log)
+    release3: Seconds
+    // Operator 4.
+    @vst.Params(name: "Ratio 4")
+    ratio4: Ratio = Ratio(14)
+    @vst.Params(default: "0 ct", name: "Detune 4")
+    detune4: Detune
+    @vst.Params(default: "45 %", name: "Level 4")
+    level4: Percent
+    @vst.Params(default: "1 ms", name: "Attack 4", curve: .Log)
+    attack4: Seconds
+    @vst.Params(default: "250 ms", name: "Decay 4", curve: .Log)
+    decay4: Seconds
+    @vst.Params(default: "0 %", name: "Sustain 4")
+    sustain4: Percent
+    @vst.Params(default: "150 ms", name: "Release 4", curve: .Log)
+    release4: Seconds
+}
+
+/// One operator's settings, out of the flat list the host sees.
+@derive(Copy)
+priv struct Op { ratio: f32, cents: f32, level: f32, adsr: dsp.Adsr }
+priv fn Params.ops(p: Params) -> [Op; 4] {
+    [
+        Op { ratio: p.ratio1.to_f32(), cents: p.detune1, level: p.level1, adsr: dsp.Adsr { attack: p.attack1, decay: p.decay1, sustain: p.sustain1, release: p.release1 } }
+        Op { ratio: p.ratio2.to_f32(), cents: p.detune2, level: p.level2, adsr: dsp.Adsr { attack: p.attack2, decay: p.decay2, sustain: p.sustain2, release: p.release2 } }
+        Op { ratio: p.ratio3.to_f32(), cents: p.detune3, level: p.level3, adsr: dsp.Adsr { attack: p.attack3, decay: p.decay3, sustain: p.sustain3, release: p.release3 } }
+        Op { ratio: p.ratio4.to_f32(), cents: p.detune4, level: p.level4, adsr: dsp.Adsr { attack: p.attack4, decay: p.decay4, sustain: p.sustain4, release: p.release4 } }
+    ]
+}
+
+/// The most an operator can push another's phase, in cycles.
+priv const DEPTH: f32 = 1.6
+
+/// Eight notes, side by side. An operator can't start before the one that bends it is done, so one
+/// note alone leaves the processor waiting most of the time.
+pub struct Group {
+    oscs: [dsp.wide.Osc; 4]
+    envs: [dsp.wide.Envelope; 4]
+    last: simd<f32, 8>
+    before: simd<f32, 8>
+    note: simd<f32, 8>
+    velocity: simd<f32, 8>
+    quiet: [bool; 8]
+}
+priv fn Group.silent() -> Group {
+    let none = dsp.wide.all(0.0)
+    Group { oscs: [dsp.wide.Osc.new(0.0); 4], envs: [dsp.wide.Envelope.new(); 4], last: none, before: none, note: none, velocity: none, quiet: [true; 8] }
+}
+impl vst.Voice for Group {
+    fn lanes() -> u64 { 8 }
+    fn press(mut voice: Self, key: vst.Key) {
+        for i in 0..4 {
+            // A note from silence always starts the same way. One that's still sounding goes on.
+            if voice.quiet[key.lane] { voice.oscs[i].restart(key.lane, 0.0); voice.envs[i].stop(key.lane) }
+            voice.envs[i].press(key.lane)
+        }
+        dsp.wide.put(mut voice.note, key.lane, key.note.to_f32())
+        dsp.wide.put(mut voice.velocity, key.lane, key.velocity)
+        voice.quiet[key.lane] = false
+    }
+    fn release(mut voice: Self, lane: u64) { for i in 0..4 { voice.envs[i].release(lane) } }
+    fn is_idle(voice: Self, lane: u64) -> bool { voice.quiet[lane] }
+}
+
+@derive(Copy, vst.Choice)
+pub enum Meter { Op1, Op2, Op3, Op4, Voices }
+
+@derive(vst.Prove)
+pub struct FmKeys {
+    params: Params
+    voices: vst.Voices<Group>
+    bend: f32
+    wheel: f32
+    lfo: dsp.Osc
+    bright: dsp.Smooth
+    volume: dsp.Smooth
+    shake: dsp.Smooth
+    /// Pitch and brightness for every frame, which all voices share.
+    pitch: Vec<f32>
+    depth: Vec<f32>
+    /// The voices at twice the rate.
+    sum: Vec<f32>
+    down: dsp.Twice
+}
+
+impl vst.Plugin<Params> for FmKeys {
+    fn info() -> vst.Info { vst.Info { name: "Fm Keys", vendor: "Blood VST", role: .Instrument } }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        FmKeys {
+            params, voices: vst.Voices.new([Group.silent() for _ in 0..2]), bend: 0.0, wheel: 0.0, lfo: dsp.Osc.new(0.0)
+            bright: dsp.Smooth.new(setup.rate, 0.01, params.brightness), volume: dsp.Smooth.new(setup.rate, 0.01, dsp.gain(params.volume))
+            shake: dsp.Smooth.new(setup.rate, 0.02, 0.0)
+            pitch: Vec.filled(setup.max_frames, 1.0), depth: Vec.filled(setup.max_frames, 0.0), sum: Vec.filled(setup.max_frames * 2, 0.0)
+            down: dsp.Twice.new()
+        }
+    }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        plugin.voices.event(event)
+        match event {
+            .Bend { amount } => plugin.bend = amount * 2.0
+            .Wheel { amount } => plugin.wheel = amount
+            _ => {}
+        }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let rate = io.rate() * 2.0
+        let ops = p.ops()
+        let wiring = p.algorithm.wiring()
+        let w = wiring.weights()
+        let slow = io.rate()
+        let frames = io.frames()
+        for i in 0..frames {
+            let shake = plugin.shake.next(plugin.wheel * p.vibrato) * plugin.lfo.next(.Sine, 5.6, io.rate())
+            plugin.pitch[i] = dsp.exp2((plugin.bend + shake / 100.0) / 12.0)
+            // The wheel opens the sound as well.
+            let b = plugin.bright.next((p.brightness + plugin.wheel * 0.25).min(1.0))
+            plugin.depth[i] = b * b * DEPTH
+            plugin.sum[2 * i] = 0.0
+            plugin.sum[2 * i + 1] = 0.0
+        }
+        let loud: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        let steps = [ops[0].adsr.steps(slow), ops[1].adsr.steps(slow), ops[2].adsr.steps(slow), ops[3].adsr.steps(slow)]
+        let ratio: [f32; 4] = [0.0; 4]
+        for k in 0..4 { ratio[k] = ops[k].ratio * dsp.exp2(ops[k].cents / 1200.0) * 440.0 / rate }
+        let own = 0.25 * p.feedback
+        for v in mut plugin.voices.all {
+            if vst.is_silent(v) { continue }
+            let hz = dsp.wide.exp2((v.note - 69.0) * (1.0 / 12.0))
+            let force = v.velocity * p.velocity + (1.0 - p.velocity)
+            for i in 0..frames {
+                let (bend, d) = (plugin.pitch[i], plugin.depth[i])
+                let a0 = v.envs[0].next(steps[0]) * force * ops[0].level
+                let a1 = v.envs[1].next(steps[1]) * force * ops[1].level
+                let a2 = v.envs[2].next(steps[2]) * force * ops[2].level
+                let a3 = v.envs[3].next(steps[3]) * force * ops[3].level
+                for j in 0..2 {
+                    let y3 = a3 * dsp.wide.sine(v.oscs[3].step(hz * (ratio[3] * bend)) + (v.last + v.before) * own)
+                    v.before = v.last
+                    v.last = y3
+                    let y2 = a2 * dsp.wide.sine(v.oscs[2].step(hz * (ratio[2] * bend)) + y3 * (d * w.c3))
+                    let y1 = a1 * dsp.wide.sine(v.oscs[1].step(hz * (ratio[1] * bend)) + (y2 * w.b2 + y3 * w.b3) * d)
+                    let y0 = a0 * dsp.wide.sine(v.oscs[0].step(hz * (ratio[0] * bend)) + (y1 * w.a1 + y2 * w.a2 + y3 * w.a3) * d)
+                    plugin.sum[2 * i + j] += dsp.wide.sum(y0 + y1 * w.h1 + y2 * w.h2 + y3 * w.h3)
+                }
+            }
+            v.quiet = [true; 8]
+            for k in 0..4 {
+                loud[k] = loud[k].max(v.envs[k].value().reduce_max() * ops[k].level)
+                for lane in 0..8 { if has(wiring.heard, k) && !v.envs[k].is_idle(lane) { v.quiet[lane] = false } }
+            }
+        }
+        for i in 0..frames {
+            let y = plugin.down.halve(plugin.sum[2 * i], plugin.sum[2 * i + 1])
+            y *= plugin.volume.next(dsp.gain(p.volume)) * 0.35
+            for ch in 0..io.channels() { io.set(ch, i, y) }
+        }
+        io.meter(Meter.Op1, loud[0])
+        io.meter(Meter.Op2, loud[1])
+        io.meter(Meter.Op3, loud[2])
+        io.meter(Meter.Op4, loud[3])
+        io.meter(Meter.Voices, plugin.voices.sounding().to_f32())
+    }
+}
+
+/// Which operator is shown, and which corner of its envelope is being dragged.
+@derive(Copy)
+pub struct Face { op: u64, corner: u64 }
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 720, height: 420 } }
+    fn new() -> Self { Face { op: 0, corner: 0 } }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0x5AD1B3)
+        let area = ui.area().inset(12.0)
+        let head = area.cut_top(24.0)
+        ui.text(head, 15.0, .Left, ui.theme.text, "Fm Keys")
+        ui.meter(head.cut_right(90.0).middle(90.0, 6.0), Meter.Voices, 0.0, 16.0)
+
+        // The wiring.
+        let strip = area.cut_top(104.0)
+        ui.card(strip)
+        let cells = strip.inset(6.0).columns(8)
+        let now = ui.value(Params.Id.Algorithm).to_u64()
+        for i in 0..8 {
+            let cell = cells[i].inset(3.0)
+            if ui.clicked_nth("wiring", i, cell) { ui.set(Params.Id.Algorithm, i.to_f32()) }
+            wires(mut ui, cell, ALL[i], NAMES[i], i == now)
+        }
+        let _ = area.cut_top(8.0)
+
+        // The whole sound.
+        let foot = area.cut_bottom(96.0)
+        let _ = area.cut_bottom(8.0)
+        ui.card(foot)
+        let k = foot.inset(6.0).columns(5)
+        ui.knob(k[0], Params.Id.Brightness)
+        ui.knob(k[1], Params.Id.Feedback)
+        ui.knob(k[2], Params.Id.Velocity)
+        ui.knob(k[3], Params.Id.Vibrato)
+        ui.knob(k[4], Params.Id.Volume)
+
+        // One operator: tabs, its envelope, and its knobs.
+        ui.card(area)
+        let body = area.inset(8.0)
+        let tabs = body.cut_left(34.0).rows(4)
+        for i in 0..4 {
+            let tab = tabs[i].inset(2.0)
+            if ui.clicked_nth("operator", i, tab) { face.op = i }
+            let on = face.op == i
+            ui.canvas.fill(tab, 5.0, if on { ui.theme.accent } else { ui.theme.track })
+            ui.text(tab, 12.0, .Center, if on { ui.theme.back } else { ui.theme.text }, "${i + 1}")
+        }
+        let _ = body.cut_left(8.0)
+        let base = OPS[face.op]
+        let knobs = body.cut_right(240.0).columns(3)
+        ui.knob_at(knobs[0], base)
+        ui.knob_at(knobs[1], base + 1)
+        ui.knob_at(knobs[2], base + 2)
+        envelope(mut face, mut ui, body.inset(6.0))
+    }
+}
+priv const NAMES: [str; 8] = ["Stack", "Fork", "Branch", "Trio", "Pairs", "Spray", "Bell", "Organ"]
+priv const ALL: [Algorithm; 8] = [.Stack, .Fork, .Branch, .Trio, .Pairs, .Spray, .Bell, .Organ]
+/// Each operator's first parameter: its ratio. The rest follow in order.
+priv const OPS: [u64; 4] = [6, 13, 20, 27]
+
+/// An algorithm as boxes and lines. Heard ones sit at the bottom.
+priv fn wires(mut ui: panel.Ui, r: panel.Rect, a: Algorithm, name: str, on: bool) {
+    let w = a.wiring()
+    if on { ui.canvas.fill(r, 6.0, ui.theme.track) } else if ui.hovered(r) { ui.canvas.fill(r, 6.0, ui.theme.track.fade(0.4)) }
+    let color = if on { ui.theme.accent } else { ui.theme.dim }
+    // How far above the bottom each one sits: one more than the ones it bends.
+    let high: [u64; 4] = [0, 0, 0, 0]
+    for k in 0..4 { for m in k + 1..4 { if has(w.by[k], m) { high[m] = std.num.max(high[m], high[k] + 1) } } }
+    let across: [u64; 4] = [0, 0, 0, 0]
+    let row: [u64; 4] = [0, 0, 0, 0]
+    for k in 0..4 { across[k] = row[high[k]]; row[high[k]] += 1 }
+    let spots: [panel.Point; 4] = [r.center(), r.center(), r.center(), r.center()]
+    let label = r.y + r.height - 16.0
+    for k in 0..4 {
+        let n = row[high[k]].to_f32()
+        spots[k] = panel.Point { x: r.x + r.width * (across[k].to_f32() + 0.5) / n, y: label - 14.0 - high[k].to_f32() * 17.0 }
+    }
+    ui.text(panel.rect(r.x, label, r.width, 14.0), 10.0, .Center, if on { ui.theme.text } else { ui.theme.dim }, name)
+    for k in 0..4 { for m in k + 1..4 { if has(w.by[k], m) { ui.canvas.line(spots[m], spots[k], 1.5, color.fade(0.6)) } } }
+    for k in 0..4 {
+        let box = panel.rect(spots[k].x - 6.0, spots[k].y - 6.0, 12.0, 12.0)
+        if has(w.heard, k) { ui.canvas.fill(box, 3.0, color) } else { ui.canvas.fill(box, 3.0, ui.theme.card); ui.canvas.stroke(box, 3.0, 1.2, color) }
+        ui.text(box, 8.0, .Center, if has(w.heard, k) { ui.theme.back } else { color }, "${k + 1}")
+    }
+}
+
+/// A parameter by its place. `ui.knob_at` takes one, but `ui.value` and `ui.change` want a name.
+@derive(Copy)
+priv struct Slot { index: u64 }
+impl vst.ParamId for Slot {
+    fn count() -> u64 { 34 }
+    fn index(v: Self) -> u64 { v.index }
+}
+
+/// How far a time reaches across its share of the graph. Even steps are even ratios, as on the knobs.
+priv fn reach(t: f32) -> f32 { (t / 0.001).ln() / 8000.0f32.ln() }
+priv fn unreach(x: f32) -> f32 { 0.001 * (x.clamp(0.0, 1.0) * 8000.0f32.ln()).exp() }
+
+/// The envelope of the operator shown. Its corners can be dragged.
+priv fn envelope(mut face: Face, mut ui: panel.Ui, r: panel.Rect) {
+    let base = OPS[face.op]
+    let (attack, decay) = (Slot { index: base + 3 }, Slot { index: base + 4 })
+    let (sustain, release) = (Slot { index: base + 5 }, Slot { index: base + 6 })
+    let area = r
+    let words = area.cut_top(20.0)
+    let _ = words.cut_bottom(6.0)
+    let r = area
+    let share = 0.3f32
+    let hold = 0.1f32
+    let x1 = share * reach(ui.value(attack))
+    let x2 = x1 + share * reach(ui.value(decay))
+    let x3 = x2 + hold
+    let x4 = x3 + share * reach(ui.value(release))
+    let s = ui.value(sustain)
+    if ui.drag("envelope", r) is .Some(d) {
+        if d.started {
+            // Whichever corner is nearest.
+            let near = [(d.x - x1).abs() + (d.y - 1.0).abs() * 0.3, (d.x - x2).abs() + (d.y - s).abs() * 0.3, (d.x - x4).abs() + d.y * 0.3]
+            face.corner = if near[0] <= near[1] && near[0] <= near[2] { 0 } else if near[1] <= near[2] { 1 } else { 2 }
+        }
+        if face.corner == 0 { ui.change(attack, d, unreach(d.x / share)) }
+        else if face.corner == 1 { ui.change(decay, d, unreach((d.x - x1) / share)); ui.change(sustain, d, d.y) }
+        else { ui.change(release, d, unreach((d.x - x3) / share)) }
+    }
+    let color = ui.theme.accent
+    ui.curve(r, color) { x =>
+        if x < x1 { x / x1.max(0.001) }
+        else if x < x2 { s + (1.0 - s) * (-4.0 * (x - x1) / (x2 - x1)).exp() }
+        else if x < x3 { s }
+        else if x < x4 { s * (-5.0 * (x - x3) / (x4 - x3)).exp() }
+        else { 0.0 }
+    }
+    let dots = [(x1, 1.0f32), (x2, s), (x4, 0.0f32)]
+    for (x, y) in dots { ui.canvas.disc(panel.Point { x: r.x + r.width * x, y: r.y + r.height * (1.0 - y) }, 4.0, ui.theme.text) }
+    let told = words.columns(4)
+    let slots = [attack, decay, sustain, release]
+    let names = ["A", "D", "S", "R"]
+    for i in 0..4 {
+        let v = ui.value(slots[i])
+        let shown: str = if i == 2 { "${vst.fixed((v * 100.0).to_f64(), 0)} %" } else if v < 1.0 { "${vst.fixed((v * 1000.0).to_f64(), 0)} ms" } else { "${vst.fixed(v.to_f64(), 2)} s" }
+        ui.text(told[i], 10.0, .Left, ui.theme.dim, "${names[i]}  $shown")
+    }
+}

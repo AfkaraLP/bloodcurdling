@@ -1,0 +1,116 @@
+/// Duck: a compressor that listens to another track. It hears a loud moment a little before it
+/// plays it, so it's already down when a kick arrives.
+namespace duck
+
+pub type Threshold = f32 where self >= -60.0 && self <= 0.0
+pub type Ratio = f32 where self >= 1.0 && self <= 20.0
+pub type Attack = f32 where self >= 0.0001 && self <= 0.1
+pub type Release = f32 where self >= 0.005 && self <= 2.0
+pub type Makeup = f32 where self >= 0.0 && self <= 24.0
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    @vst.Params(default: "-24 dB")
+    threshold: Threshold
+    @vst.Params(default: "4 :1", curve: .Log)
+    ratio: Ratio
+    @vst.Params(default: "2 ms", curve: .Log)
+    attack: Attack
+    @vst.Params(default: "150 ms", curve: .Log)
+    release: Release
+    @vst.Params(default: "0 dB")
+    makeup: Makeup
+    /// Listens to the sidechain rather than to the track itself.
+    sidechain: bool = true
+}
+
+@derive(Copy, vst.Choice)
+pub enum Meter { Level, Reduction }
+
+priv const AHEAD: f32 = 0.003
+
+@derive(vst.Prove)
+pub struct Duck { params: Params, level: dsp.Follower, late: [dsp.Delay; 2], ahead: u64 }
+
+/// How many decibels to turn down at `level`: nothing below the threshold, and bending in smoothly
+/// over 6 dB around it.
+priv fn reduction(level: f32, threshold: f32, ratio: f32) -> f32 {
+    let over = level - threshold
+    let slope = 1.0 - 1.0 / ratio
+    if over <= -3.0 { 0.0 } else if over >= 3.0 { over * slope } else { slope * (over + 3.0) * (over + 3.0) / 12.0 }
+}
+
+impl vst.Plugin<Params> for Duck {
+    fn info() -> vst.Info { vst.Info { name: "Duck", vendor: "Blood VST", category: "Fx|Dynamics", sidechain: true } }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        Duck {
+            params, level: dsp.Follower.new(setup.rate, params.attack, params.release)
+            late: [dsp.Delay.new(setup.rate, AHEAD), dsp.Delay.new(setup.rate, AHEAD)], ahead: (AHEAD * setup.rate).to_u64()
+        }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        plugin.level.set(io.rate(), p.attack, p.release)
+        let makeup = dsp.gain(p.makeup)
+        let (loudest, most) = (0.0f32, 0.0f32)
+        for i in 0..io.frames() {
+            let heard: f32 = 0.0
+            if p.sidechain { heard = io.side(0)[i].abs().max(io.side(1)[i].abs()) }
+            else { for ch in 0..io.channels() { heard = heard.max(io.get(ch, i).abs()) } }
+            let level = plugin.level.next(heard)
+            let down = reduction(dsp.decibels(level), p.threshold, p.ratio)
+            loudest = loudest.max(level)
+            most = most.max(down)
+            for ch in 0..io.channels() {
+                plugin.late[ch].push(io.get(ch, i))
+                io.set(ch, i, plugin.late[ch].ago(plugin.ahead) * dsp.gain(-down) * makeup)
+            }
+        }
+        io.peak(Meter.Level, dsp.decibels(loudest))
+        io.peak(Meter.Reduction, most)
+    }
+
+    fn latency(plugin: Self) -> u32 { plugin.ahead.to_u32() }
+}
+
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 520, height: 240 } }
+    fn new() -> Self { Face {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0x4CC2FF)
+        let area = ui.area().inset(12.0)
+        let left = area.cut_left(190.0)
+        let _ = area.cut_left(8.0)
+        ui.card(left)
+        let graph = left.inset(12.0)
+        let bar = graph.cut_right(10.0)
+        let _ = graph.cut_right(8.0)
+
+        // Level in to level out, from -60 to 0 dB, with a dot where the sound is.
+        let (threshold, ratio) = (ui.value(Params.Id.Threshold), ui.value(Params.Id.Ratio))
+        ui.curve(graph, ui.theme.track) { x => x }
+        ui.curve(graph, ui.theme.accent) { x => 1.0 + (x * 60.0 - 60.0 - reduction(x * 60.0 - 60.0, threshold, ratio)) / 60.0 }
+        let level = ui.level(Meter.Level).clamp(-60.0, 0.0)
+        let y = 1.0 + (level - reduction(level, threshold, ratio)) / 60.0
+        ui.canvas.disc(panel.Point { x: graph.x + graph.width * (1.0 + level / 60.0), y: graph.y + graph.height * (1.0 - y) }, 4.0, ui.theme.text)
+        ui.meter(bar, Meter.Reduction, 0.0, 24.0)
+
+        // The threshold can be dragged right on the graph.
+        if ui.drag("threshold", graph) is .Some(d) { ui.change(Params.Id.Threshold, d, d.x * 60.0 - 60.0) }
+
+        ui.card(area)
+        let rows = area.inset(8.0).rows(2)
+        let a = rows[0].columns(3)
+        ui.knob(a[0], Params.Id.Threshold)
+        ui.knob(a[1], Params.Id.Ratio)
+        ui.knob(a[2], Params.Id.Makeup)
+        let b = rows[1].columns(3)
+        ui.knob(b[0], Params.Id.Attack)
+        ui.knob(b[1], Params.Id.Release)
+        ui.toggle(b[2].inset(6.0), Params.Id.Sidechain)
+    }
+}

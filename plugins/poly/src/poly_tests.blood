@@ -1,0 +1,33 @@
+/// `mise run test poly` plays these.
+namespace poly
+
+/// How often the left channel goes up through zero in a second.
+priv fn hz(mut r: vst.Rehearsal<Poly, Params>) -> f32 {
+    let _ = r.play(2400) { _, _ => 0.0 }
+    let out = r.play(24000) { _, _ => 0.0 }
+    let (first, last, count): (u64, u64, u64) = (0, 0, 0)
+    for i in 1..24000 { if out[0][i - 1] < 0.0 && out[0][i] >= 0.0 { if count == 0 { first = i }; last = i; count += 1 } }
+    if count < 2 { 0.0 } else { (count - 1).to_f32() * 48000.0 / (last - first).to_f32() }
+}
+priv fn plain() -> vst.Rehearsal<Poly, Params> {
+    let r = vst.Rehearsal.new<Poly, Params>(48000.0, 2)
+    r.set(Params.Id.Wave, 3.0)
+    r.set(Params.Id.Detune, 0.0)
+    r.set(Params.Id.Sustain, 1.0)
+    r
+}
+
+test "a bend moves its own note, and no other" {
+    let r = plain()
+    r.press(69, 1.0)
+    assert (hz(mut r) - 440.0).abs() < 1.0
+    r.event(.NoteBend { note: 60, semitones: 5.0, channel: 0, id: -1 })
+    assert (hz(mut r) - 440.0).abs() < 1.0
+    r.event(.NoteBend { note: 69, semitones: 2.0, channel: 0, id: -1 })
+    assert (hz(mut r) - 493.9).abs() < 1.0
+    // The next note starts straight.
+    r.release(69)
+    let _ = r.play(48000) { _, _ => 0.0 }
+    r.press(69, 1.0)
+    assert (hz(mut r) - 440.0).abs() < 1.0
+}

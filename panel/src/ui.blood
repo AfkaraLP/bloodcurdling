@@ -1,0 +1,650 @@
+/// Widgets for the length of one frame.
+///
+/// A panel is a function that draws itself from scratch, every time something changed. There's no
+/// tree of widgets to keep in step with the plugin: `ui.knob(cell, Params.Id.Drive)` draws the knob
+/// where it is *now*, and turns it if the mouse is doing that.
+///
+/// All of this is pure. A [[Ui]] is given the mouse and the parameters' values, and leaves a picture
+/// and a list of edits behind. `x11.blood` connects it to a window.
+namespace panel
+
+/// How big a panel is, in points. The window opens at this size, and stretching it scales the drawing.
+@derive(Copy, Eq)
+pub struct Size { pub width: u32, pub height: u32 }
+
+/// The colors widgets use. Change `ui.theme` in `draw`, before drawing.
+@derive(Copy)
+pub struct Theme {
+    pub back: Color
+    /// Behind groups of controls.
+    pub card: Color
+    /// The part of a control that isn't lit.
+    pub track: Color
+    pub text: Color
+    pub dim: Color
+    /// The part that is.
+    pub accent: Color
+}
+pub fn dark(accent: u32) -> Theme {
+    Theme { back: hex(0x17181C), card: hex(0x202228), track: hex(0x363A44), text: hex(0xECEDF0), dim: hex(0x9297A3), accent: hex(accent) }
+}
+pub fn light(accent: u32) -> Theme {
+    Theme { back: hex(0xEEEFF2), card: hex(0xFFFFFF), track: hex(0xCDD0D8), text: hex(0x1C1E24), dim: hex(0x646A78), accent: hex(accent) }
+}
+
+/// Where in its rectangle text goes.
+@derive(Copy, Eq)
+pub enum Align { Left, Center, Right }
+
+/// A drag that is going on. `x` and `y` are where the mouse is in the rectangle, from 0 to 1, with
+/// `y` going up.
+@derive(Copy)
+pub struct Drag { pub x: f32, pub y: f32, pub started: bool, pub ended: bool }
+
+@derive(Copy)
+priv struct Mouse {
+    at: Point = Point { x: -1.0, y: -1.0 }
+    last: Point = Point { x: -1.0, y: -1.0 }
+    down: bool = false
+    pressed: bool = false
+    released: bool = false
+    twice: bool = false
+    fine: bool = false
+    wheel: f32 = 0.0
+    /// Where it was pressed, to tell a click from a drag.
+    press_at: Point = Point { x: -1.0, y: -1.0 }
+    /// The frame of the last press, to tell a double click.
+    press_frame: u64 = 0
+}
+
+/// A key, for typing a value.
+@derive(Copy, Eq)
+pub enum Key { Text { letter: u32 }, Backspace, Enter, Escape }
+priv struct Typing { index: u64, text: str }
+
+@derive(Copy)
+priv struct Menu { index: u64, from: Rect }
+
+pub struct Ui {
+    pub canvas: Canvas
+    pub theme: Theme
+    priv size: Size
+    priv mouse: Mouse
+    /// The control being dragged, or 0, and whether this frame has drawn it.
+    priv held: u64
+    priv held_drawn: bool
+    /// The parameters in the middle of a move, which the host is waiting to hear the end of, and
+    /// whether this frame moved them.
+    priv open: Vec<(u64, bool)>
+    /// The keys the panel holds down, and whether this frame did.
+    priv keys: Vec<(u8, bool)>
+    /// The list that is unfolded, and the button it hangs from.
+    priv menu: Option<Menu>
+    priv transport: vst.Transport
+    priv rate: f32
+    /// What this panel calls its parameters, where that isn't their name.
+    priv labels: Vec<Option<str>>
+    /// Which of them have been too long for their place, together with the rest of their group.
+    priv tight: Vec<bool>
+    /// What the held knob would be at if it had no steps.
+    priv travel: f64
+    priv frame: u64
+    priv moving: bool
+    priv specs: Vec<vst.ParamSpec>
+    priv normal: Vec<f64>
+    priv meters: Vec<f32>
+    /// What the plugin keeps.
+    priv limits: vst.Kept
+    priv kept: Vec<f32>
+    priv edits: Vec<Edit>
+    /// The plugin's sounds, the list of files if it's open, and what was picked from it.
+    priv slots: Vec<Slot>
+    priv browser: Option<Browser>
+    /// The parameter whose value is being typed, and what was typed so far.
+    priv typing: Option<Typing>
+    priv presets: Vec<str>
+    priv preset: u64
+    priv picked: Option<u64>
+    priv last_folder: str
+    priv chosen: Vec<(u64, str)>
+}
+/// An edit, by the parameter's place.
+@derive(Copy, Eq)
+pub enum Edit { Begin { index: u64 }, Set { index: u64, normal: f64 }, End { index: u64 }, Press { note: u8, velocity: f32 }, Release { note: u8 }, Keep { index: u64, value: f32 } }
+
+pub fn Ui.new(specs: [vst.ParamSpec], size: Size, width: u64, height: u64) -> Ui {
+    Ui {
+        canvas: Canvas.new(width, height, size), theme: dark(0xFF8A3D), size, mouse: Mouse {}
+        held: 0, held_drawn: false, open: [], keys: [], menu: .None, transport: vst.Transport {}, rate: 48000.0, labels: [.None for _ in 0..specs.len()], tight: [false for _ in 0..specs.len()], travel: 0.0, frame: 0, moving: false
+        specs: [s.clone() for s in specs]
+        normal: [s.normal(s.default) for s in specs]
+        meters: Vec.filled(vst.METERS, 0.0)
+        limits: vst.keeps_nothing(), kept: []
+        edits: [], slots: [], browser: .None, typing: .None, presets: [], preset: 0, picked: .None, last_folder: "", chosen: []
+    }
+}
+
+// What a window tells it.
+
+pub fn Ui.mouse_at(mut ui: Ui, x: f32, y: f32) { ui.mouse.at = ui.canvas.point_at(x, y) }
+pub fn Ui.press(mut ui: Ui, fine: bool) {
+    ui.mouse.twice = ui.frame - ui.mouse.press_frame < 20 && ui.mouse.press_frame > 0
+    ui.mouse.press_frame = if ui.mouse.twice { 0 } else { ui.frame }
+    ui.mouse.last = ui.mouse.at
+    ui.mouse.fine = fine
+    ui.mouse.down = true
+    ui.mouse.pressed = true
+    ui.mouse.press_at = ui.mouse.at
+    ui.typing = .None
+}
+pub fn Ui.release(mut ui: Ui) {
+    ui.mouse.down = false
+    ui.mouse.released = true
+}
+/// Whether a value is being typed, so that keys should come here instead of to the host.
+pub fn Ui.is_typing(ui: Ui) -> bool { ui.typing is .Some(_) }
+pub fn Ui.key(mut ui: Ui, key: Key) {
+    let .Some(t) = std.mem.take(mut ui.typing) else { return }
+    match key {
+        .Escape => return
+        .Enter => {
+            let said = ui.specs[t.index].parse(t.text)
+            if said is .Ok(plain) { ui.set_at(t.index, plain); return }
+        }
+        .Backspace => t.text = t.text[..t.text.floor_char_boundary(t.text.len().saturating_sub(1))].clone()
+        .Text { letter } => if t.text.len() < 20 && letter >= 32 && letter < 127 { t.text.push(std.text.from_utf8([letter.to_u8()]) ?? "") }
+    }
+    ui.typing = .Some(move t)
+}
+/// One step is 1.0, and away from the user is up.
+pub fn Ui.wheel(mut ui: Ui, steps: f32) { ui.mouse.wheel += steps }
+pub fn Ui.resize(mut ui: Ui, width: u64, height: u64) { ui.canvas = Canvas.new(width, height, ui.size) }
+pub fn Ui.sync(mut ui: Ui, index: u64, normal: f64) { ui.normal[index] = normal }
+pub fn Ui.sync_meter(mut ui: Ui, index: u64, value: f32) { ui.meters[index] = value }
+pub fn Ui.sync_rate(mut ui: Ui, rate: f32) { ui.rate = rate }
+pub fn Ui.sync_transport(mut ui: Ui, t: vst.Transport) { ui.transport = t }
+/// What the plugin keeps, and between which limits.
+pub fn Ui.sync_kept(mut ui: Ui, limits: vst.Kept, values: Vec<f32>) {
+    ui.limits = limits
+    ui.kept = values.clone()
+}
+/// Called when 1/60 s has passed, drawn or not.
+pub fn Ui.beat(mut ui: Ui) { ui.frame += 1 }
+pub fn Ui.begin_frame(mut ui: Ui) {
+    ui.held_drawn = false
+    ui.moving = false
+}
+/// Forgets the clicks this frame has seen, and returns the edits it made.
+pub fn Ui.end_frame(mut ui: Ui) -> Vec<Edit> {
+    // A control that disappears in the middle of its drag can't say that it's over.
+    if ui.held != 0 && !ui.held_drawn { ui.held = 0 }
+    if ui.mouse.released { ui.held = 0 }
+    // A stroke that has gone on to other parameters is done with these.
+    let open = std.mem.take(mut ui.open)
+    for (index, moved) in open { if moved && ui.held != 0 { ui.open.push((index, false)) } else { ui.edits.push(.End { index }) } }
+    let keys = std.mem.take(mut ui.keys)
+    for (note, down) in keys { if down { ui.keys.push((note, false)); ui.moving = true } else { ui.edits.push(.Release { note }) } }
+    ui.mouse.pressed = false
+    ui.mouse.released = false
+    ui.mouse.twice = false
+    ui.mouse.wheel = 0.0
+    ui.mouse.last = ui.mouse.at
+    std.mem.take(mut ui.edits)
+}
+/// Whether a drawing asked to be drawn again.
+pub fn Ui.is_moving(ui: Ui) -> bool { ui.moving }
+
+// What a panel uses.
+
+/// The whole panel.
+pub fn Ui.area(ui: Ui) -> Rect { rect(0.0, 0.0, ui.size.width.to_f32(), ui.size.height.to_f32()) }
+/// Seconds since the window opened. Call [[Ui.animate]] as well to see it move.
+pub fn Ui.time(ui: Ui) -> f32 { ui.frame.to_f32() / 60.0 }
+/// Draws the panel again next frame, even if nothing changed.
+pub fn Ui.animate(mut ui: Ui) { ui.moving = true }
+
+/// A parameter's value in its own unit. The functions ending in `_at` take a parameter's place
+/// instead of its name, for loops over many of them.
+pub fn Ui.value<I: vst.ParamId>(ui: Ui, id: I) -> f32 { ui.value_at(vst.ParamId.index(id)) }
+pub fn Ui.value_at(ui: Ui, index: u64) -> f32 { ui.specs[index].plain(ui.normal[index]) }
+/// All of them, as the plugin has them: for sharing its code. `P` is the plugin's own `Params`.
+///
+/// ```blood
+/// let p = ui.params<Params>()
+/// ui.curve(r, ui.theme.accent) { x => height(p.response(hertz(x), ui.rate())) }
+/// ```
+pub fn Ui.params<P: vst.Params>(ui: Ui) -> P { vst.Params.load<P>([ui.value_at(i) for i in 0..ui.count()]) }
+/// A parameter as it's written, such as `1.50 kHz`.
+pub fn Ui.shown<I: vst.ParamId>(ui: Ui, id: I) -> str { ui.shown_at(vst.ParamId.index(id)) }
+pub fn Ui.shown_at(ui: Ui, index: u64) -> str { ui.specs[index].show(ui.value_at(index)) }
+/// What the panel's controls call a parameter from here on, and `""` for nothing: the host's name for
+/// one in a group, "Bands 2 Threshold", is long for a knob.
+///
+/// ```blood
+/// ui.label(vst.at(Params.Id.Bands, 1, Band.Id.Threshold), "Threshold")
+/// ```
+pub fn Ui.label<I: vst.ParamId>(mut ui: Ui, id: I, text: str) { ui.label_at(vst.ParamId.index(id), text) }
+pub fn Ui.label_at(mut ui: Ui, index: u64, text: str) { ui.labels[index] = .Some(text.clone()) }
+/// The label to write in `width`: the one the panel gave, or the name, or the end of the name that
+/// says which one of a group it is if the whole doesn't fit. Once it hasn't fit somewhere, the whole
+/// group stays short, wherever it's shown.
+pub fn Ui.label_for(mut ui: Ui, index: u64, size: f32, width: f32) -> str {
+    if ui.labels[index] is .Some(text) { return text.clone() }
+    // All of a group or none of it, or a row of knobs reads "Amp Attack, Amp Decay, Sustain".
+    let name: str = ui.specs[index].name.clone()
+    let group = name.len() - std.num.min(ui.specs[index].short.len(), name.len())
+    if group == 0 { return name }
+    if ui.tight[index] { return ui.specs[index].short.clone() }
+    let mine = [s.name.len() - std.num.min(s.short.len(), s.name.len()) == group && s.name.starts_with(name[..group]) for s in ui.specs]
+    let fits = true
+    for i in 0..ui.specs.len() { if mine[i] && text_width(ui.specs[i].name, size) > width { fits = false } }
+    if fits { return name }
+    for i in 0..ui.specs.len() { if mine[i] { ui.tight[i] = true } }
+    // What was drawn before this one may still have the long name.
+    ui.moving = true
+    ui.specs[index].short.clone()
+}
+/// Its range, name and unit.
+pub fn Ui.spec_at(ui: Ui, index: u64) -> vst.ParamSpec { ui.specs[index].clone() }
+/// What `process` last wrote to a meter. Before it has run, what it writes in silence.
+pub fn Ui.level<M: vst.Choice>(ui: Ui, meter: M) -> f32 { ui.meters[vst.Choice.index(meter)] }
+pub fn Ui.level_at(ui: Ui, index: u64) -> f32 { ui.meters[index] }
+/// The sample rate the plugin plays at, for drawing what a filter does.
+pub fn Ui.rate(ui: Ui) -> f32 { ui.rate }
+/// The song's tempo and position.
+pub fn Ui.transport(ui: Ui) -> vst.Transport { ui.transport }
+/// One of the numbers the plugin keeps in the session: see [[vst.Kept]].
+pub fn Ui.kept(ui: Ui, index: u64) -> f32 requires index < ui.kept.len() { ui.kept[index] }
+/// Changes one, within its limits. The plugin gets it with the next block.
+///
+/// ```blood
+/// if ui.drag("curve", r) is .Some(d) { ui.keep((d.x * 255.0).to_u64(), d.y * 2.0 - 1.0) }
+/// ```
+pub fn Ui.keep(mut ui: Ui, index: u64, x: f32) requires index < ui.kept.len() {
+    let value = ui.limits.limit(x)
+    if value == ui.kept[index] { return }
+    ui.kept[index] = value
+    ui.edits.push(.Keep { index, value })
+}
+/// Holds a key of the plugin's down for as long as this is called every frame: for hearing a drum by
+/// clicking its name, or a keyboard on the panel. The plugin gets it as any other note.
+///
+/// ```blood
+/// if ui.drag("kick", name).is_some() { ui.play(36, 0.8) }
+/// ```
+pub fn Ui.play(mut ui: Ui, note: u8, velocity: f32) {
+    for i in 0..ui.keys.len() { if ui.keys[i].0 == note { ui.keys[i].1 = true; return } }
+    ui.keys.push((note, true))
+    ui.edits.push(.Press { note, velocity })
+}
+/// Moves a parameter, in its own unit, as one complete edit: for a click. For dragging, use
+/// [[Ui.change]].
+pub fn Ui.set<I: vst.ParamId>(mut ui: Ui, id: I, plain: f32) { ui.set_at(vst.ParamId.index(id), plain) }
+pub fn Ui.set_at(mut ui: Ui, index: u64, plain: f32) { ui.jump(index, ui.specs[index].normal(plain)) }
+/// Moves a parameter as part of `drag`, which tells the host where the move begins and ends.
+///
+/// One drag can move several: two at once, such as a frequency and a gain, or one after the other,
+/// for painting over a row of them. Each one's move ends when the drag does, or has left it.
+pub fn Ui.change<I: vst.ParamId>(mut ui: Ui, id: I, drag: Drag, plain: f32) { ui.change_at(vst.ParamId.index(id), drag, plain) }
+/// The same from 0 to 1, along the parameter's own curve, so that it stays under the mouse:
+/// `ui.follow(Params.Id.Cutoff, d, d.x)`.
+pub fn Ui.follow<I: vst.ParamId>(mut ui: Ui, id: I, drag: Drag, x: f32) {
+    let index = vst.ParamId.index(id)
+    ui.change_at(index, drag, ui.specs[index].plain(x.to_f64()))
+}
+pub fn Ui.change_at(mut ui: Ui, index: u64, drag: Drag, plain: f32) {
+    ui.start(index)
+    ui.move_to(index, ui.specs[index].normal(plain))
+    if drag.ended { ui.finish(index) }
+}
+priv fn Ui.start(mut ui: Ui, index: u64) {
+    for i in 0..ui.open.len() { if ui.open[i].0 == index { ui.open[i].1 = true; return } }
+    ui.open.push((index, true))
+    ui.edits.push(.Begin { index })
+}
+priv fn Ui.finish(mut ui: Ui, index: u64) {
+    let still = [o for o in ui.open if o.0 != index]
+    if still.len() == ui.open.len() { return }
+    ui.open = still
+    ui.edits.push(.End { index })
+}
+priv fn Ui.move_to(mut ui: Ui, index: u64, normal: f64) {
+    let x = ui.specs[index].normal(ui.specs[index].plain(normal))
+    if x == ui.normal[index] { return }
+    ui.normal[index] = x
+    ui.edits.push(.Set { index, normal: x })
+}
+
+/// Makes `r` behave like a knob, and draws nothing: drag up and down, Shift for fine steps, the
+/// wheel, and a double click to go back to the start. Returns whether to show it as active. With
+/// [[Ui.normal]] it's all it takes for a knob of your own.
+pub fn Ui.turn<I: vst.ParamId>(mut ui: Ui, r: Rect, id: I) -> bool { ui.turn_at(r, vst.ParamId.index(id)) }
+pub fn Ui.turn_at(mut ui: Ui, r: Rect, index: u64) -> bool { ui.travel_control(r, index) }
+/// How far a parameter is turned, from 0 to 1.
+pub fn Ui.normal<I: vst.ParamId>(ui: Ui, id: I) -> f32 { ui.normal_at(vst.ParamId.index(id)) }
+pub fn Ui.normal_at(ui: Ui, index: u64) -> f32 { ui.normal[index].to_f32() }
+
+/// Whether a list lies over the panel, which gets the mouse to itself.
+priv fn Ui.is_covered(ui: Ui) -> bool { ui.menu is .Some(_) || ui.browser is .Some(_) }
+/// Whether the mouse is over `r`, with nothing being dragged.
+pub fn Ui.hovered(ui: Ui, r: Rect) -> bool { ui.held == 0 && !ui.is_covered() && r.contains(ui.mouse.at) }
+/// How many notches the wheel turned over `r` since the last frame: up is above 0, and 0 is not at
+/// all. For what isn't a knob, such as the width of a point on a graph:
+///
+/// ```blood
+/// let turns = ui.scrolled(point)
+/// if turns != 0.0 { ui.set(Params.Id.Q, ui.value(Params.Id.Q) * dsp.exp2(turns * 0.25)) }
+/// ```
+///
+/// Whoever asks first gets it, so ask for what lies on top first.
+pub fn Ui.scrolled(mut ui: Ui, r: Rect) -> f32 {
+    if ui.is_covered() || !r.contains(ui.mouse.at) { return 0.0 }
+    std.mem.replace(mut ui.mouse.wheel, 0.0)
+}
+/// The drag going on in `r`, if one started there: the building block for controls of your own.
+///
+/// `name` is how the control is recognized from one frame to the next, so give each its own:
+///
+/// ```blood
+/// if ui.drag("threshold", graph) is .Some(d) { ui.change(Params.Id.Threshold, d, d.x * 60.0 - 60.0) }
+/// ```
+pub fn Ui.drag(mut ui: Ui, name: str, r: Rect) -> Option<Drag> { ui.drag_as(name_key(name), r) }
+/// The same for controls made in a loop: `ui.drag_nth("step", i, cell)`.
+pub fn Ui.drag_nth(mut ui: Ui, name: str, n: u64, r: Rect) -> Option<Drag> { ui.drag_as(name_key(name).wrapping_add(n), r) }
+/// A drag that starts on a small `handle`, and is measured across the whole of `area`: for a handle
+/// that moves over a graph.
+pub fn Ui.drag_within(mut ui: Ui, name: str, handle: Rect, area: Rect) -> Option<Drag> { ui.drag_over(name_key(name), handle, area) }
+pub fn Ui.drag_within_nth(mut ui: Ui, name: str, n: u64, handle: Rect, area: Rect) -> Option<Drag> { ui.drag_over(name_key(name).wrapping_add(n), handle, area) }
+/// Whether `r` was just clicked.
+pub fn Ui.clicked(mut ui: Ui, name: str, r: Rect) -> bool { if ui.drag(name, r) is .Some(d) { d.started } else { false } }
+pub fn Ui.clicked_nth(mut ui: Ui, name: str, n: u64, r: Rect) -> bool { if ui.drag_nth(name, n, r) is .Some(d) { d.started } else { false } }
+
+/// The mouse just let go where it was pressed: a click, and not the end of a drag.
+pub fn Ui.is_tap(ui: Ui) -> bool {
+    ui.mouse.released && !ui.mouse.twice && (ui.mouse.at.x - ui.mouse.press_at.x).abs() + (ui.mouse.at.y - ui.mouse.press_at.y).abs() < 2.0
+}
+/// Names are kept apart from parameters, whose keys are small.
+priv fn name_key(name: str) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    for i in 0..name.len() { h = (h ^ name.byte(i).to_u64()).wrapping_mul(0x100_0000_01B3) }
+    h | (1 << 63)
+}
+priv fn Ui.drag_as(mut ui: Ui, me: u64, r: Rect) -> Option<Drag> { ui.drag_over(me, r, r) }
+priv fn Ui.drag_over(mut ui: Ui, me: u64, handle: Rect, r: Rect) -> Option<Drag> {
+    let started = ui.mouse.pressed && ui.held == 0 && !ui.is_covered() && handle.contains(ui.mouse.at)
+    if started { ui.held = me }
+    if ui.held != me { return .None }
+    ui.held_drawn = true
+    let p = ui.mouse.at
+    .Some(Drag {
+        x: ((p.x - r.x) / r.width.max(1.0)).clamp(0.0, 1.0), y: (1.0 - (p.y - r.y) / r.height.max(1.0)).clamp(0.0, 1.0)
+        started, ended: ui.mouse.released
+    })
+}
+
+/// One line of text, centered up and down in `r`.
+pub fn Ui.text(mut ui: Ui, r: Rect, size: f32, align: Align, color: Color, text: str) {
+    let w = text_width(text, size)
+    let x = match align { .Left => r.x, .Center => r.x + (r.width - w) / 2.0, .Right => r.x + r.width - w }
+    ui.canvas.text(Point { x, y: r.y + r.height / 2.0 + size * 0.36 }, size, color, text)
+}
+/// A rounded background for a group of controls.
+pub fn Ui.card(mut ui: Ui, r: Rect) { ui.canvas.fill(r, 8.0, ui.theme.card) }
+
+/// A parameter's value, which a click turns into a field to type another one in.
+priv fn Ui.value_text(mut ui: Ui, r: Rect, size: f32, align: Align, color: Color, index: u64) {
+    if ui.typing is .Some(t) && t.index == index {
+        let text: str = "${t.text}|"
+        ui.canvas.fill(r, 3.0, ui.theme.track)
+        ui.text(r, size, align, ui.theme.text, text)
+        return
+    }
+    let shown = ui.specs[index].show(ui.specs[index].plain(ui.normal[index]))
+    ui.text(r, size, align, color, shown)
+    if ui.held == index + 1 && ui.mouse.press_frame > 0 && ui.is_tap() && r.contains(ui.mouse.at) {
+        ui.typing = .Some(Typing { index, text: "" })
+        ui.moving = true
+    }
+}
+
+/// Knobs and sliders move by dragging anywhere on them: 200 points up is the whole way, and ten
+/// times that with Shift. The wheel moves them too, and a double click takes them back to the start. A
+/// click on the value lets you type one: `440 Hz`, `-6 dB`, `C3`.
+priv fn Ui.travel_control(mut ui: Ui, r: Rect, index: u64) -> bool {
+    let hot = ui.hovered(r)
+    let drag = ui.drag_as(index + 1, r)
+    if drag is .Some(d) {
+        ui.start(index)
+        if d.started {
+            ui.travel = ui.normal[index]
+        }
+        if ui.mouse.twice {
+            ui.travel = ui.specs[index].normal(ui.specs[index].default)
+        } else {
+            let moved = (ui.mouse.last.y - ui.mouse.at.y) + (ui.mouse.at.x - ui.mouse.last.x)
+            ui.travel = (ui.travel + (moved / (if ui.mouse.fine { 2000.0 } else { 200.0 })).to_f64()).clamp(0.0, 1.0)
+        }
+        ui.move_to(index, ui.travel)
+        if d.ended { ui.finish(index) }
+        return true
+    }
+    if hot && ui.mouse.wheel != 0.0 {
+        let steps = ui.specs[index].steps()
+        let step: f64 = if steps == 0 { 0.02 } else { 1.0 / steps.to_f64() }
+        ui.start(index)
+        ui.move_to(index, (ui.normal[index] + ui.mouse.wheel.to_f64() * step).clamp(0.0, 1.0))
+        ui.finish(index)
+    }
+    hot
+}
+
+/// Where a parameter's lit part starts: at zero for one that goes both ways, else at the low end.
+priv fn rest(s: vst.ParamSpec) -> f32 { if s.min < 0.0 && s.max > 0.0 && s.unit != .Decibels { s.normal(0.0).to_f32() } else { 0.0 } }
+
+/// A knob with its name and value, as large as fits in `r`. 80 by 96 points is a comfortable cell.
+pub fn Ui.knob<I: vst.ParamId>(mut ui: Ui, r: Rect, id: I) { ui.knob_at(r, vst.ParamId.index(id)) }
+pub fn Ui.knob_at(mut ui: Ui, r: Rect, index: u64) {
+    let hot = ui.travel_control(r, index)
+    let area = r
+    let value = area.cut_bottom((r.height * 0.18).clamp(12.0, 18.0))
+    let name = area.cut_bottom((r.height * 0.18).clamp(12.0, 18.0))
+    let small = (name.height * 0.78).min(12.0)
+    let x = ui.normal[index].to_f32()
+    let zero = rest(ui.specs[index])
+    let theme = ui.theme
+    let radius = area.width.min(area.height) / 2.0 - 4.0
+    if radius > 4.0 {
+        let c = area.center()
+        let thick = (radius * 0.16).max(2.0)
+        ui.canvas.arc(c, radius, thick, turn_of(0.0), turn_of(1.0), theme.track)
+        if x != zero { ui.canvas.arc(c, radius, thick, turn_of(x.min(zero)), turn_of(x.max(zero)), theme.accent) }
+        ui.canvas.disc(c, radius - thick * 1.4, if hot { theme.track.mix(theme.text, 0.08) } else { theme.track.mix(theme.card, 0.35) })
+        let p = point_on(turn_of(x))
+        let (near, far) = (radius * 0.28, radius - thick * 2.4)
+        ui.canvas.line(Point { x: c.x + p.x * near, y: c.y + p.y * near }, Point { x: c.x + p.x * far, y: c.y + p.y * far }, thick * 0.8, theme.text)
+    }
+    let label = ui.label_for(index, small, name.width)
+    ui.text(name, small, .Center, theme.text, label)
+    ui.value_text(value, small, .Center, if hot { theme.accent } else { theme.dim }, index)
+}
+/// A knob's sweep: three quarters of a turn, open at the bottom.
+priv fn turn_of(x: f32) -> f32 { -0.375 + 0.75 * x }
+
+/// A horizontal slider with its name on the left and its value on the right.
+pub fn Ui.slider<I: vst.ParamId>(mut ui: Ui, r: Rect, id: I) { ui.slider_at(r, vst.ParamId.index(id)) }
+pub fn Ui.slider_at(mut ui: Ui, r: Rect, index: u64) {
+    let hot = ui.travel_control(r, index)
+    let area = r
+    let size = (r.height * 0.4).clamp(9.0, 12.0)
+    let words = area.cut_top(size * 1.6)
+    let theme = ui.theme
+    let shown = ui.specs[index].show(ui.specs[index].plain(ui.normal[index]))
+    let label = ui.label_for(index, size, words.width - text_width(shown, size) - 6.0)
+    ui.text(words, size, .Left, theme.text, label)
+    let right = words
+    ui.value_text(right.cut_right(text_width(shown, size).max(48.0)), size, .Right, if hot { theme.accent } else { theme.dim }, index)
+    let bar = area.middle(area.width, 4.0)
+    let x = ui.normal[index].to_f32()
+    let zero = rest(ui.specs[index])
+    ui.canvas.fill(bar, 2.0, theme.track)
+    ui.canvas.fill(Rect { x: bar.x + bar.width * x.min(zero), width: bar.width * (x - zero).abs(), ..bar }, 2.0, theme.accent)
+    ui.canvas.disc(Point { x: bar.x + bar.width * x, y: bar.y + 2.0 }, 6.0, theme.text)
+}
+
+/// An on/off button that shows its name, for a `bool`.
+pub fn Ui.toggle<I: vst.ParamId>(mut ui: Ui, r: Rect, id: I) { ui.toggle_at(r, vst.ParamId.index(id)) }
+pub fn Ui.toggle_at(mut ui: Ui, r: Rect, index: u64) {
+    let hot = ui.hovered(r)
+    if ui.pressed(index, r) { ui.jump(index, if ui.normal[index] > 0.5 { 0.0 } else { 1.0 }) }
+    let on = ui.normal[index] > 0.5
+    let theme = ui.theme
+    let face = r.middle(r.width, r.height.min(28.0))
+    ui.canvas.fill(face, 6.0, if on { theme.accent } else if hot { theme.track.mix(theme.text, 0.08) } else { theme.track })
+    let label = ui.label_for(index, 9.0, face.width - 12.0)
+    ui.text(face, fit(label, face.width - 12.0), .Center, if on { theme.back } else { theme.text }, label)
+}
+priv fn Ui.jump(mut ui: Ui, index: u64, normal: f64) {
+    // Picking what's already picked isn't an edit.
+    if ui.specs[index].normal(ui.specs[index].plain(normal)) == ui.normal[index] { return }
+    ui.start(index)
+    ui.move_to(index, normal)
+    ui.finish(index)
+}
+/// The largest comfortable size `text` fits in `width` at.
+priv fn fit(text: str, width: f32) -> f32 { (12.0 * width / text_width(text, 12.0).max(1.0)).clamp(7.0, 12.0) }
+
+/// Whether a control for a parameter was just clicked.
+priv fn Ui.pressed(mut ui: Ui, index: u64, r: Rect) -> bool { if ui.drag_as(index + 1, r) is .Some(d) { d.started } else { false } }
+
+/// A row of buttons, one per value, for an enum. If they don't fit it's a [[Ui.menu]].
+pub fn Ui.choice<I: vst.ParamId>(mut ui: Ui, r: Rect, id: I) { ui.choice_at(r, vst.ParamId.index(id)) }
+pub fn Ui.choice_at(mut ui: Ui, r: Rect, index: u64) {
+    let count = ui.specs[index].labels.len()
+    // The longest name sets the size for all of them.
+    let size: f32 = 12.0
+    for label in ui.specs[index].labels { size = size.min(12.0 * (r.width / count.to_f32() - 8.0) / text_width(label, 12.0).max(1.0)) }
+    if size < 8.0 { ui.menu_at(r, index); return }
+    let theme = ui.theme
+    let face = r.middle(r.width, r.height.min(28.0))
+    ui.canvas.fill(face, 6.0, theme.track)
+    let cells = face.columns(count)
+    if ui.pressed(index, face) { for i in 0..count { if cells[i].contains(ui.mouse.at) { ui.set_at(index, i.to_f32()) } } }
+    let now = ui.value_at(index).to_u64()
+    for i in 0..count {
+        let hot = ui.hovered(cells[i])
+        if i == now { ui.canvas.fill(cells[i].inset(2.0), 5.0, theme.accent) }
+        let label: str = ui.specs[index].labels[i].clone()
+        ui.text(cells[i], size, .Center, if i == now { theme.back } else if hot { theme.text } else { theme.dim }, label)
+    }
+}
+
+/// A button that shows the value, and unfolds a list of all of them. For an enum with many. If the
+/// panel gave it a [[Ui.label]], that goes in front.
+pub fn Ui.menu<I: vst.ParamId>(mut ui: Ui, r: Rect, id: I) { ui.menu_at(r, vst.ParamId.index(id)) }
+pub fn Ui.menu_at(mut ui: Ui, r: Rect, index: u64) {
+    let theme = ui.theme
+    let face = r.middle(r.width, r.height.min(28.0))
+    let hot = ui.hovered(face)
+    if ui.pressed(index, face) { ui.menu = .Some(Menu { index, from: face }); ui.mouse.pressed = false }
+    ui.canvas.fill(face, 6.0, if hot { theme.track.mix(theme.text, 0.08) } else { theme.track })
+    let inner = face.inset(8.0)
+    let arrow = inner.cut_right(10.0).center()
+    ui.canvas.line(Point { x: arrow.x - 4.0, y: arrow.y - 2.0 }, Point { x: arrow.x, y: arrow.y + 2.0 }, 1.5, theme.dim)
+    ui.canvas.line(Point { x: arrow.x, y: arrow.y + 2.0 }, Point { x: arrow.x + 4.0, y: arrow.y - 2.0 }, 1.5, theme.dim)
+    let shown = ui.shown_at(index)
+    let label: str = if ui.labels[index] is .Some(name) { if name == "" { shown } else { "$name: $shown" } } else { shown }
+    ui.text(inner, fit(label, inner.width - 4.0), .Left, theme.text, label)
+}
+/// The plugin's [[vst.Plugin.presets]]: the name of the one that was picked last, a list of them on a
+/// click, and an arrow to either side for the next one. Draws nothing if there are none.
+pub fn Ui.presets(mut ui: Ui, r: Rect) {
+    if ui.presets.is_empty() { return }
+    let theme = ui.theme
+    let face = r.middle(r.width, r.height.min(26.0))
+    let (all, count) = (face, ui.presets.len())
+    let (back, on) = (all.cut_left(24.0), all.cut_right(24.0))
+    ui.canvas.fill(face, 6.0, theme.track)
+    for (arrow, by, name) in [(back, count - 1, "panel.preset.back"), (on, 1u64, "panel.preset.on")] {
+        let (c, side) = (arrow.center(), if by == 1 { 1.0f32 } else { -1.0 })
+        let color = if ui.hovered(arrow) { theme.text } else { theme.dim }
+        ui.canvas.line(Point { x: c.x - 2.0 * side, y: c.y - 4.0 }, Point { x: c.x + 2.0 * side, y: c.y }, 1.5, color)
+        ui.canvas.line(Point { x: c.x + 2.0 * side, y: c.y }, Point { x: c.x - 2.0 * side, y: c.y + 4.0 }, 1.5, color)
+        if ui.clicked(name, arrow) { ui.pick_preset((ui.preset + by) % count) }
+    }
+    if ui.clicked("panel.preset", all) { ui.menu = .Some(Menu { index: PRESETS, from: face }); ui.mouse.pressed = false }
+    let name: str = ui.presets[ui.preset].clone()
+    ui.text(all, fit(name, all.width), .Center, theme.text, name)
+}
+/// The menu that isn't a parameter's.
+priv const PRESETS: u64 = std.u64.MAX
+priv fn Ui.pick_preset(mut ui: Ui, index: u64) { ui.preset = index; ui.picked = .Some(index) }
+pub fn Ui.sync_presets(mut ui: Ui, names: Vec<str>, now: u64) {
+    ui.presets = [n.clone() for n in names]
+    ui.preset = std.num.min(now, names.len().saturating_sub(1))
+}
+/// The preset that was picked since the last time, for whoever has the plugin to load.
+pub fn Ui.take_preset(mut ui: Ui) -> Option<u64> { std.mem.replace(mut ui.picked, .None) }
+
+/// Draws the list that is unfolded over everything else, and picks from it. [[frame]] ends with it.
+pub fn Ui.draw_menu(mut ui: Ui) {
+    let .Some(m) = ui.menu else { return }
+    let theme = ui.theme
+    let ours = m.index == PRESETS
+    let labels = [l.clone() for l in if ours { ui.presets } else { ui.specs[m.index].labels }]
+    let count = labels.len()
+    let area = ui.area()
+    // As many columns as it takes to fit between the top and the bottom.
+    let rows = std.num.max(((area.height - 16.0) / 22.0).to_u64(), 1)
+    let columns = (count + rows - 1) / rows
+    let deep = std.num.min(count, rows)
+    let (width, height) = ((m.from.width * columns.to_f32()).min(area.width - 8.0), deep.to_f32() * 22.0 + 8.0)
+    let below = m.from.y + m.from.height + 2.0
+    let box = rect(m.from.x.min(area.width - width - 4.0).max(4.0), if below + height <= area.height - 4.0 { below } else { (area.height - height - 4.0).max(4.0) }, width, height)
+    ui.canvas.fill(box, 6.0, theme.card.mix(theme.text, 0.06))
+    ui.canvas.stroke(box, 6.0, 1.0, theme.track)
+    let now = if ours { ui.preset } else { ui.value_at(m.index).to_u64() }
+    let cells = box.inset(4.0).columns(columns)
+    for i in 0..count {
+        let c = cells[i / deep]
+        let row = rect(c.x, c.y + (i % deep).to_f32() * 22.0, c.width, 22.0)
+        let hot = row.contains(ui.mouse.at)
+        if hot { ui.canvas.fill(row, 4.0, theme.track) }
+        let label: str = labels[i].clone()
+        ui.text(row.inset(6.0), fit(label, row.width - 12.0), .Left, if i == now { theme.accent } else { theme.text }, label)
+        if hot && ui.mouse.pressed { if ours { ui.pick_preset(i) } else { ui.set_at(m.index, i.to_f32()) } }
+    }
+    if ui.mouse.pressed { ui.menu = .None }
+}
+
+/// Whichever of the above suits the parameter.
+pub fn Ui.control<I: vst.ParamId>(mut ui: Ui, r: Rect, id: I) { ui.control_at(r, vst.ParamId.index(id)) }
+pub fn Ui.control_at(mut ui: Ui, r: Rect, index: u64) {
+    match ui.specs[index].kind {
+        .Continuous | .Stepped => ui.knob_at(r, index)
+        .Toggle => ui.toggle_at(r, index)
+        .Choice => {
+            let area = r.middle(r.width, 48.0)
+            let above = area.cut_top(18.0)
+            let label = ui.label_for(index, 12.0, above.width)
+            ui.text(above, 12.0, .Center, ui.theme.dim, label)
+            // The name is above it already.
+            let given = std.mem.replace(mut ui.labels[index], .None)
+            ui.choice_at(area.cut_bottom(28.0), index)
+            ui.labels[index] = given
+        }
+    }
+}
+
+/// A bar that fills from `low` to `high`: upwards if `r` is tall, to the right if it's wide.
+pub fn Ui.meter<M: vst.Choice>(mut ui: Ui, r: Rect, meter: M, low: f32, high: f32) {
+    let x = ((ui.level(meter) - low) / (high - low)).clamp(0.0, 1.0)
+    ui.canvas.fill(r, 3.0, ui.theme.track)
+    if !(x > 0.0) { return }
+    let lit = if r.height > r.width { Rect { y: r.y + r.height * (1.0 - x), height: r.height * x, ..r } } else { Rect { width: r.width * x, ..r } }
+    ui.canvas.fill(lit, 3.0, ui.theme.accent)
+}
+/// The curve `y = f(x)` in `r`, both from 0 to 1: a filter's response, or a saturator's shape.
+pub fn Ui.curve(mut ui: Ui, r: Rect, color: Color, f: (f32) -> f32) { ui.canvas.curve(r, 2.0, color, f) }
+
+/// How many parameters there are.
+pub fn Ui.count(ui: Ui) -> u64 { ui.specs.len() }

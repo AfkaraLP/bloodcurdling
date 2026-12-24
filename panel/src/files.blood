@@ -1,0 +1,183 @@
+/// Picking a sound file, for a plugin with [[vst.Info.sounds]].
+///
+/// ```blood
+/// ui.file(r, 0)
+/// ```
+///
+/// shows what is in the first slot, and a click on it opens a list of WAV files. The host saves the
+/// file's path with the song. This is pure like the rest: the list says which folder it wants to
+/// see with [[Ui.wants_folder]], and `x11.blood` looks.
+namespace panel
+
+/// Something in a folder.
+pub struct Entry { pub name: str, pub is_folder: bool }
+
+/// What a [[Ui]] knows of one of the plugin's sounds. `picture` is [[vst.Plugin.picture]].
+pub struct Slot { pub path: str, pub state: vst.FileState, pub picture: Vec<f32> }
+
+/// The list of files that lies over the panel.
+priv struct Browser {
+    slot: u64
+    folder: str
+    /// `None` until the window has looked.
+    entries: Option<Vec<Entry>>
+    /// How many rows are above the first one shown.
+    top: u64
+}
+
+/// The file's name without its folders and ending, and `""` for no file.
+pub fn Ui.file_name(ui: Ui, slot: u64) -> str requires slot < ui.slots.len() {
+    let name = last_part(ui.slots[slot].path)
+    if ends_with_wav(name) { name[..name.len() - 4].clone() } else { name }
+}
+/// Whether it's being read, ready, or couldn't be read.
+pub fn Ui.file_state(ui: Ui, slot: u64) -> vst.FileState requires slot < ui.slots.len() { ui.slots[slot].state }
+/// What the plugin shows of the sound in a slot: the numbers its [[vst.Plugin.picture]] worked out.
+/// Without one, how loud each of 256 pieces is.
+pub fn Ui.picture(ui: Ui, slot: u64) -> [f32] from { ui } requires slot < ui.slots.len() { ui.slots[slot].picture.view_of() }
+/// Puts a file in a slot without asking, and `""` for none.
+pub fn Ui.choose(mut ui: Ui, slot: u64, path: str) requires slot < ui.slots.len() {
+    ui.slots[slot].path = path.clone()
+    ui.slots[slot].state = if path == "" { .None } else { .Loading }
+    ui.chosen.push((slot, path.clone()))
+}
+/// Opens the list of files for a slot.
+pub fn Ui.browse(mut ui: Ui, slot: u64) requires slot < ui.slots.len() {
+    let there: str = folder_of(ui.slots[slot].path)
+    ui.browser = .Some(Browser { slot, folder: if there != "" { there } else { ui.last_folder.clone() }, entries: .None, top: 0 })
+    ui.moving = true
+}
+
+/// A slot's sound and its file's name. A click opens the list, and the cross takes the file away.
+pub fn Ui.file(mut ui: Ui, r: Rect, slot: u64) requires slot < ui.slots.len() {
+    let theme = ui.theme
+    let area = r
+    let words = area.cut_bottom(20.0)
+    let hot = ui.hovered(r)
+    ui.canvas.fill(r, 6.0, if hot { theme.track.mix(theme.text, 0.05) } else { theme.track.mix(theme.card, 0.4) })
+    let wave = area.inset(6.0)
+    let count = ui.slots[slot].picture.len()
+    if count > 0 && wave.height > 4.0 {
+        let wide = wave.width / count.to_f32()
+        for k in 0..count {
+            let h = (ui.slots[slot].picture[k].min(1.0) * wave.height).max(1.0)
+            ui.canvas.fill(rect(wave.x + k.to_f32() * wide, wave.y + (wave.height - h) / 2.0, wide + 0.4, h), 0.0, theme.accent)
+        }
+    }
+    let line = words.inset(0.0)
+    let _ = line.cut_left(8.0)
+    let _ = line.cut_right(4.0)
+    let has = ui.slots[slot].path != ""
+    if has {
+        let cross = line.cut_right(16.0)
+        if ui.clicked_nth("panel.file.clear", slot, cross) { ui.choose(slot, "") }
+        let (c, over) = (cross.center(), ui.hovered(cross))
+        ui.canvas.line(Point { x: c.x - 3.0, y: c.y - 3.0 }, Point { x: c.x + 3.0, y: c.y + 3.0 }, 1.5, if over { theme.text } else { theme.dim })
+        ui.canvas.line(Point { x: c.x + 3.0, y: c.y - 3.0 }, Point { x: c.x - 3.0, y: c.y + 3.0 }, 1.5, if over { theme.text } else { theme.dim })
+    }
+    let name = ui.file_name(slot)
+    let text: str = match ui.slots[slot].state {
+        .None => "Load a WAV file"
+        .Loading => "Loading $name"
+        .Ready => name
+        .Failed => "Can't read ${last_part(ui.slots[slot].path)}"
+    }
+    ui.text(line, 11.0, .Left, if has { theme.text } else { theme.dim }, shortened(text, line.width, 11.0))
+    if ui.drag_nth("panel.file", slot, r) is .Some(_) { if ui.is_tap() { ui.browse(slot) } }
+}
+
+/// Draws the list over everything else. [[frame]] does.
+pub fn Ui.draw_browser(mut ui: Ui) {
+    let .Some(b) = std.mem.take(mut ui.browser) else { return }
+    let theme = ui.theme
+    let area = ui.area()
+    let box = area.inset(8.0)
+    ui.canvas.fill(area, 0.0, theme.back.fade(0.6))
+    ui.canvas.fill(box, 8.0, theme.card.mix(theme.text, 0.04))
+    ui.canvas.stroke(box, 8.0, 1.0, theme.track)
+    let inner = box.inset(8.0)
+    let head = inner.cut_top(24.0)
+    let pressed = std.mem.replace(mut ui.mouse.pressed, false)
+    let at = ui.mouse.at
+    let cancel = head.cut_right(56.0)
+    let up = head.cut_right(40.0)
+    ui.text(cancel, 11.0, .Center, if cancel.contains(at) { theme.accent } else { theme.dim }, "Cancel")
+    ui.text(up, 11.0, .Center, if up.contains(at) { theme.accent } else { theme.dim }, "Up")
+    ui.text(head, 11.0, .Left, theme.text, shortened(b.folder, head.width - 8.0, 11.0))
+    if pressed && (cancel.contains(at) || !box.contains(at)) { return }
+    if pressed && up.contains(at) {
+        let above = folder_of(b.folder)
+        ui.browser = .Some(Browser { slot: b.slot, folder: if above == "" { "/" } else { above }, entries: .None, top: 0 })
+        return
+    }
+    let next: Option<str> = .None
+    if b.entries is .Some(entries) {
+        let rows = std.num.max((inner.height / 20.0).to_u64(), 1)
+        let most = entries.len().saturating_sub(rows)
+        let turned = ui.mouse.wheel * 3.0
+        ui.mouse.wheel = 0.0
+        b.top = if turned > 0.0 { b.top.saturating_sub(turned.to_u64()) } else { std.num.min(b.top + (-turned).to_u64(), most) }
+        if entries.is_empty() { ui.text(inner, 12.0, .Center, theme.dim, "No folders or WAV files here") }
+        for i in b.top..std.num.min(b.top + rows, entries.len()) {
+            let row = rect(inner.x, inner.y + (i - b.top).to_f32() * 20.0, inner.width, 20.0)
+            let hot = row.contains(at)
+            if hot { ui.canvas.fill(row, 4.0, theme.track) }
+            let name: str = if entries[i].is_folder { "${entries[i].name}/" } else { entries[i].name.clone() }
+            ui.text(row.inset(6.0), 11.0, .Left, if entries[i].is_folder { theme.dim } else { theme.text }, shortened(name, row.width - 12.0, 11.0))
+            if pressed && hot { next = .Some(joined(b.folder, entries[i].name)); if !entries[i].is_folder { ui.last_folder = b.folder.clone(); ui.choose(b.slot, next ?? ""); return } }
+        }
+        if most > 0 {
+            let part = rows.to_f32() / entries.len().to_f32()
+            let y = b.top.to_f32() / entries.len().to_f32()
+            ui.canvas.fill(rect(inner.x + inner.width - 3.0, inner.y + inner.height * y, 3.0, inner.height * part), 1.5, theme.dim.fade(0.6))
+        }
+    }
+    if next is .Some(folder) { ui.browser = .Some(Browser { slot: b.slot, folder: folder.clone(), entries: .None, top: 0 }); return }
+    ui.browser = .Some(move b)
+}
+
+// What a window tells it, and asks.
+
+pub fn Ui.sync_sounds(mut ui: Ui, count: u64) { while ui.slots.len() < count { ui.slots.push(Slot { path: "", state: .None, picture: [] }) } }
+pub fn Ui.sync_sound(mut ui: Ui, slot: u64, path: str, state: vst.FileState, picture: Vec<f32>) requires slot < ui.slots.len() {
+    ui.slots[slot] = Slot { path: path.clone(), state, picture: picture.clone() }
+}
+/// The folder whose contents the list is waiting for: `""` for wherever people keep their files.
+pub fn Ui.wants_folder(ui: Ui) -> Option<str> {
+    if ui.browser is .Some(b) { if b.entries is .None { return .Some(b.folder.clone()) } }
+    .None
+}
+/// Hands over what is in `folder`. Folders go first, each kind by name; what is neither a folder nor
+/// a WAV file is left out, and so is what is hidden.
+pub fn Ui.sync_folder(mut ui: Ui, folder: str, entries: Vec<Entry>) {
+    let kept = [Entry { name: e.name.clone(), is_folder: e.is_folder } for e in entries if !e.name.starts_with(".") && (e.is_folder || ends_with_wav(e.name))]
+    kept.sort_by { a, b => if a.is_folder != b.is_folder { if a.is_folder { .Less } else { .Greater } } else { std.text.cmp(a.name, b.name) } }
+    let .Some(b) = std.mem.take(mut ui.browser) else { return }
+    ui.browser = .Some(Browser { slot: b.slot, folder: folder.clone(), entries: .Some(kept), top: 0 })
+}
+/// The files that were picked since the last time.
+pub fn Ui.take_chosen(mut ui: Ui) -> Vec<(u64, str)> { std.mem.take(mut ui.chosen) }
+
+priv fn ends_with_wav(name: str) -> bool { [".wav", ".WAV", ".Wav"].any { e => name.ends_with(e) } }
+priv fn last_part(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0 { "" } else { parts[parts.len() - 1].clone() }
+}
+/// `/a` for `/a/b`, `/` for `/a`, and `""` for what is in no folder.
+priv fn folder_of(path: str) -> str {
+    let name = last_part(path)
+    let n = path.len() - name.len()
+    if n <= 1 { path[..n].clone() } else { path[..n - 1].clone() }
+}
+priv fn joined(folder: str, name: str) -> str { if folder.ends_with("/") { "$folder$name" } else { "$folder/$name" } }
+/// The end of `text` that fits in `width`, as the end of a path says the most.
+priv fn shortened(text: str, width: f32, size: f32) -> str {
+    if text_width(text, size) <= width { return text.clone() }
+    let from: u64 = 0
+    while from < text.len() {
+        from = text.floor_char_boundary(from) + 1
+        while from < text.len() && !text.is_char_boundary(from) { from += 1 }
+        if from >= text.len() || text_width(text[from..], size) + size <= width { break }
+    }
+    if from >= text.len() { "" } else { "..${text[from..]}" }
+}

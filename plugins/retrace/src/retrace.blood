@@ -1,0 +1,267 @@
+/// Retrace: plays back what just happened. On the beat, by chance or while a key is held, it repeats,
+/// reverses, slows or stops the last slice of the song, and then lets go on time.
+namespace retrace
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Speed = i32 where self >= -12 && self <= 12
+pub type Fade = f32 where self >= 0.0005 && self <= 0.05
+pub type Cutoff = f32 where self >= 200.0 && self <= 20_000.0
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Trick { Off, Repeat, Reverse, Half, Stop }
+
+/// What happens on one step of the pattern.
+@derive(Copy, vst.Params)
+pub struct Cell { @vst.Params(name: "") trick: Trick = .Off }
+
+priv fn first() -> [Cell; 16] {
+    let c = [Cell { trick: .Off }; 16]
+    c[6] = Cell { trick: .Repeat }
+    c[7] = Cell { trick: .Repeat }
+    c[12] = Cell { trick: .Reverse }
+    c[15] = Cell { trick: .Stop }
+    c
+}
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    grid: vst.Length = .Eighth
+    slice: vst.Length = .Sixteenth
+    @vst.Params(default: "100 %")
+    chance: Percent
+    /// What a repeat does to the pitch, in semitones.
+    @vst.Params(default: "0 st")
+    speed: Speed
+    /// How much quieter each repeat is.
+    @vst.Params(default: "0 %")
+    fall: Percent
+    /// What a key does, for as long as it's held.
+    key: Trick = .Repeat
+    @vst.Params(default: "4 ms", curve: .Log)
+    fade: Fade
+    @vst.Params(default: "20 kHz", curve: .Log)
+    tone: Cutoff
+    @vst.Params(default: "100 %")
+    mix: Percent
+    @vst.Params(name: "Step") steps: [Cell; 16] = first()
+}
+
+/// A place in the past that plays: so many frames back, moving at some speed. The dry sound is one
+/// too, at 0 back and speed 1.
+@derive(Copy)
+priv struct Head { ago: f64, speed: f64, gain: f32, slows: f64 }
+priv const LIVE: Head = Head { ago: 0.0, speed: 1.0, gain: 1.0, slows: 0.0 }
+priv fn Head.move_on(mut h: Head) {
+    h.ago = (h.ago + 1.0 - h.speed).max(0.0)
+    if h.slows > 0.0 { h.speed = (h.speed - h.slows).max(0.0); h.gain = h.speed.to_f32().min(0.25) * 4.0 }
+}
+
+/// The longest slice, and how long a trick can last.
+priv const SECONDS: f32 = 9.0
+pub const PICTURE: u64 = 200
+priv const PICTURE_AT: u64 = 8
+
+@derive(Copy, vst.Choice)
+pub enum Meter { Step, Trick, Ago }
+
+@derive(vst.Prove)
+@vst.Prove(huge: true)
+pub struct Retrace {
+    params: Params
+    past: Vec<dsp.Delay>
+    now: Head
+    /// The one that is fading out, and how much of it is left.
+    old: Head
+    left: f32
+    trick: Trick
+    /// Frames since the trick began, and until its slice starts over.
+    age: u64
+    until: u64
+    slice: u64
+    level: f32
+    keys: u64
+    tone: [dsp.Filter; 2]
+    /// A picture of the last moments, for the window.
+    peak: f32
+    count: u64
+    picture: Vec<f32>
+    drawn: u64
+}
+
+priv fn Retrace.switch(mut r: Retrace, to: Head) {
+    r.old = r.now
+    r.left = 1.0
+    r.now = to
+}
+/// Starts a trick, or goes back to the song with `.Off`.
+priv fn Retrace.begin(mut r: Retrace, io: vst.Block, trick: Trick) {
+    if trick == .Off && r.trick == .Off { return }
+    // A repeat over several steps is one long repeat.
+    if trick == r.trick && trick != .Reverse { return }
+    let slice = std.num.min(io.frames_in(r.params.slice.beats()), (io.rate() * 1.0).to_u64())
+    r.trick = trick
+    r.slice = std.num.max(slice, 32)
+    r.age = 0
+    r.level = 1.0
+    r.until = r.slice
+    r.switch(r.head())
+}
+/// Where the trick that is on starts its slice, `age` frames after it began.
+priv fn Retrace.head(r: Retrace) -> Head {
+    let (slice, age) = (r.slice.to_f64(), r.age.to_f64())
+    match r.trick {
+        .Off => LIVE
+        // Always the slice that ended when it began.
+        .Repeat => Head { ago: slice + age, speed: dsp.exp2(r.params.speed.to_f32() / 12.0).to_f64(), gain: r.level, slows: 0.0 }
+        .Reverse => Head { ago: age, speed: -1.0, gain: r.level, slows: 0.0 }
+        .Half => Head { ago: 0.0, speed: 0.5, gain: 1.0, slows: 0.0 }
+        .Stop => Head { ago: 0.0, speed: 1.0, gain: 1.0, slows: 1.0 / (slice * 2.0) }
+    }
+}
+
+impl vst.Plugin<Params> for Retrace {
+    fn info() -> vst.Info { vst.Info { name: "Retrace", vendor: "Kestrel Sound", takes_notes: true, category: "Fx|Delay" } }
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let filter = dsp.Filter.new(dsp.low_pass(params.tone, 0.7, setup.rate))
+        Retrace {
+            params, past: [dsp.Delay.new(setup.rate, SECONDS) for _ in 0..setup.channels], now: LIVE, old: LIVE, left: 0.0
+            trick: .Off, age: 0, until: 0, slice: 4800, level: 1.0, keys: 0, tone: [filter, filter]
+            peak: 0.0, count: 0, picture: Vec.filled(PICTURE, 0.0), drawn: 0
+        }
+    }
+    fn grid(plugin: Self) -> Option<vst.Grid> { .Some(vst.Grid { beats: plugin.params.grid.beats() }) }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        match event {
+            .Step { number, .. } => {
+                let at = vst.nth(number, 16)
+                io.meter(Meter.Step, at.to_f32())
+                if plugin.keys > 0 { return }
+                // The same for every pass over this place in the song.
+                let lucky = vst.noise((number + 1_000_000).to_u64()) * 0.5 + 0.5 < plugin.params.chance
+                plugin.begin(io, if lucky { plugin.params.steps[at].trick } else { .Off })
+            }
+            .NoteOn { .. } => { plugin.keys += 1; plugin.begin(io, plugin.params.key) }
+            .NoteOff { .. } => {
+                if plugin.keys > 0 { plugin.keys -= 1 }
+                if plugin.keys == 0 { plugin.begin(io, .Off) }
+            }
+            _ => {}
+        }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        if !io.transport().playing && plugin.keys == 0 && plugin.trick != .Off { plugin.begin(io, .Off) }
+        let step = 1.0 / (p.fade * io.rate()).max(1.0)
+        let tone = dsp.low_pass(p.tone, 0.7, io.rate())
+        for f in mut plugin.tone { f.set(tone) }
+        let room = (SECONDS * 0.95 * io.rate()).to_f64()
+        for i in 0..io.frames() {
+            if plugin.trick == .Repeat || plugin.trick == .Reverse {
+                if plugin.until == 0 {
+                    plugin.level *= 1.0 - p.fall * 0.7
+                    plugin.until = plugin.slice
+                    plugin.switch(plugin.head())
+                }
+                plugin.until -= 1
+            }
+            plugin.age += 1
+            let (now, old) = (plugin.now, plugin.old)
+            // Held longer than there is room for, it goes back to the song.
+            let wet: f32 = if plugin.trick == .Off && plugin.left <= 0.0 { 0.0 } else { 1.0 }
+            for ch in 0..io.channels() {
+                let x = io.get(ch, i)
+                plugin.past[ch].push(x)
+                let a = plugin.past[ch].read_far(now.ago) * now.gain
+                let y = if plugin.left > 0.0 { dsp.mix(a, plugin.past[ch].read_far(old.ago) * old.gain, plugin.left) } else { a }
+                let filtered = plugin.tone[ch].next(y)
+                io.set(ch, i, dsp.mix(x, dsp.mix(y, filtered, wet), p.mix))
+                plugin.peak = plugin.peak.max(x.abs())
+            }
+            plugin.now.move_on()
+            plugin.old.move_on()
+            plugin.left = (plugin.left - step).max(0.0)
+            if plugin.now.ago > room && plugin.trick != .Off { plugin.trick = .Off; plugin.switch(LIVE) }
+            plugin.count += 1
+            // Two seconds in all.
+            if plugin.count >= (io.rate() * 2.0).to_u64() / PICTURE {
+                plugin.picture[plugin.drawn] = plugin.peak
+                plugin.drawn = (plugin.drawn + 1) % PICTURE
+                plugin.peak = 0.0
+                plugin.count = 0
+            }
+        }
+        io.meter(Meter.Trick, vst.Choice.index(plugin.trick).to_f32())
+        io.meter(Meter.Ago, (plugin.now.ago / io.rate().to_f64()).to_f32())
+        if io.is_watched() { for k in 0..PICTURE { io.meter_at(PICTURE_AT + k, plugin.picture[(plugin.drawn + k) % PICTURE]) } }
+    }
+}
+
+priv const COLORS: [u32; 5] = [0x363A44, 0x57D9C7, 0xFF6FA5, 0x6FB7FF, 0xFFB84D]
+
+@derive(Copy)
+pub struct Face { brush: u64 }
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 720, height: 360 } }
+    fn new() -> Self { Face { brush: 1 } }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0x57D9C7)
+        let t = ui.theme
+        let area = ui.area().inset(12.0)
+        let trick = ui.level(Meter.Trick).to_u64()
+
+        let tape = area.cut_top(90.0)
+        ui.card(tape)
+        let r = tape.inset(8.0)
+        let w = r.width / PICTURE.to_f32()
+        for k in 0..PICTURE {
+            let h = (r.height * ui.level_at(PICTURE_AT + k).min(1.0)).max(1.0)
+            ui.canvas.fill(panel.rect(r.x + w * k.to_f32(), r.center().y - h / 2.0, w - 0.8, h), 1.0, t.dim.fade(0.7))
+        }
+        let x = r.x + r.width * (1.0 - ui.level(Meter.Ago) / 2.0).clamp(0.0, 1.0)
+        ui.canvas.line(panel.Point { x, y: r.y }, panel.Point { x, y: r.y + r.height }, 2.0, panel.hex(COLORS[std.num.min(trick, 4)]).mix(t.text, 0.3))
+
+        // Pick a trick, then paint it over the steps.
+        let _ = area.cut_top(8.0)
+        let brushes = area.cut_top(26.0).columns(5)
+        let names = ["Off", "Repeat", "Reverse", "Half", "Stop"]
+        for b in 0..5 {
+            let c = brushes[b].inset(2.0)
+            if ui.clicked_nth("brush", b, c) { face.brush = b }
+            ui.canvas.fill(c, 5.0, panel.hex(COLORS[b]).fade(if b == face.brush { 1.0 } else { 0.35 }))
+            ui.text(c, 11.0, .Center, if b == face.brush && b > 0 { t.back } else { t.text }, names[b])
+        }
+        let _ = area.cut_top(6.0)
+        let steps = area.cut_top(70.0)
+        if ui.drag("steps", steps) is .Some(d) {
+            let s = std.num.min((d.x * 16.0).to_u64(), 15)
+            ui.change(vst.at(Params.Id.Steps, s, Cell.Id.Trick), d, face.brush.to_f32())
+        }
+        let cells = steps.columns(16)
+        let now = ui.level(Meter.Step).to_u64()
+        for s in 0..16 {
+            let c = cells[s].inset(2.0)
+            let k = ui.value(vst.at(Params.Id.Steps, s, Cell.Id.Trick)).to_u64()
+            ui.canvas.fill(c, 5.0, panel.hex(COLORS[k]))
+            if s == now { ui.canvas.stroke(c, 5.0, 2.0, t.text) }
+        }
+        let _ = area.cut_top(8.0)
+        ui.card(area)
+        let row = area.inset(8.0)
+        let lists = row.cut_left(140.0).rows(3)
+        ui.label(Params.Id.Grid, "Grid")
+        ui.label(Params.Id.Slice, "Slice")
+        ui.label(Params.Id.Key, "Key")
+        ui.menu(lists[0], Params.Id.Grid)
+        ui.menu(lists[1], Params.Id.Slice)
+        ui.menu(lists[2], Params.Id.Key)
+        let k = row.columns(6)
+        ui.knob(k[0], Params.Id.Chance)
+        ui.knob(k[1], Params.Id.Speed)
+        ui.knob(k[2], Params.Id.Fall)
+        ui.knob(k[3], Params.Id.Fade)
+        ui.knob(k[4], Params.Id.Tone)
+        ui.knob(k[5], Params.Id.Mix)
+    }
+}

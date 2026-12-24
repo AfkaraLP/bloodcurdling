@@ -1,0 +1,65 @@
+/// What the render tool can't try: other tempos.
+namespace wow_echo
+
+/// When the first echo of a click arrives, in frames, with the song at `tempo`.
+priv fn first_echo(tempo: f64, note: Division) -> u64 {
+    let setup = vst.Setup { rate: 48000.0, max_frames: 480, channels: 2 }
+    let specs = vst.Params.specs<Params>()
+    let normal = [s.normal(s.default) for s in specs]
+    normal[Params.Id.Sync.index()] = 1.0
+    normal[Params.Id.Note.index()] = specs[Params.Id.Note.index()].normal(note.index().to_f32())
+    normal[Params.Id.Wow.index()] = 0.0
+    normal[Params.Id.Flutter.index()] = 0.0
+    normal[Params.Id.Mix.index()] = 1.0
+    let engine = vst.Engine.start<WowEcho, Params>(setup, normal)
+    let stage = vst.Stage.new(setup, 0, false)
+    let (loudest, found) = (0.0f32, 0u64)
+    // Two seconds for the tape to settle, and then the click.
+    for b in 0..400 {
+        for ch in 0..2 {
+            let xs = stage.whole(ch, 480)
+            for i in 0..480 { xs[i] = if b == 200 && i == 0 { 0.5 } else { 0.0 } }
+        }
+        stage.set_transport(vst.Transport { playing: true, tempo })
+        engine.run(mut stage, 480)
+        for i in 0..480 {
+            let y = stage.whole(0, 480)[i].abs()
+            if b >= 200 && y > loudest { loudest = y; found = (b - 200) * 480 + i }
+        }
+    }
+    found
+}
+
+test "an eighth at 90 beats a minute takes a third of a second" {
+    let at = first_echo(90.0, .Eighth)
+    assert at >= 16000 && at < 16025
+}
+test "a quarter at 150 takes 0.4 seconds" {
+    let at = first_echo(150.0, .Quarter)
+    assert at >= 19200 && at < 19225
+}
+
+/// Presses the Sync button in a panel, then drags away before letting go. Nothing but Sync may move.
+priv fn others_moved(synced: bool) -> str {
+    let specs = vst.Params.specs<Params>()
+    let ui = panel.Ui.new(specs, panel.Panel.size<Face>(), 640, 400)
+    if synced { ui.sync(Params.Id.Sync.index(), 1.0) }
+    let face = panel.Panel.new<Face>()
+    panel.frame(mut face, mut ui)
+    let _ = ui.end_frame()
+    ui.mouse_at(169.0, 225.0)
+    ui.press(false)
+    panel.frame(mut face, mut ui)
+    let _ = ui.end_frame()
+    ui.mouse_at(169.0, 145.0)
+    panel.frame(mut face, mut ui)
+    let out: str = ""
+    for e in ui.end_frame() {
+        if e is .Set { index, normal } { out.push("${specs[index].name} to ${std.text.show(normal.to_f32())} ") }
+    }
+    out
+}
+test "pressing Sync moves nothing else" {
+    assert others_moved(false) == ""
+    assert others_moved(true) == ""
+}

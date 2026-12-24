@@ -1,0 +1,77 @@
+/// XY Filter: drag a dot around. Left and right is the frequency, up and down the resonance.
+///
+/// Shows a control of your own: `ui.drag` and `ui.canvas` are all it takes. The curve is drawn with
+/// the very function that filters.
+namespace xy_filter
+
+pub type Cutoff = f32 where self >= 40.0 && self <= 16_000.0
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    @vst.Params(default: "1 kHz", curve: .Log)
+    cutoff: Cutoff
+    @vst.Params(default: "30 %")
+    resonance: Percent
+}
+priv fn tone(cutoff: f32, resonance: f32, rate: f32) -> dsp.Tone { dsp.low_pass(cutoff, 0.7 + 7.0 * resonance * resonance, rate) }
+
+@derive(vst.Prove)
+pub struct XyFilter { params: Params, filters: [dsp.Filter; 2], cutoff: dsp.Smooth, resonance: dsp.Smooth }
+
+impl vst.Plugin<Params> for XyFilter {
+    fn info() -> vst.Info { vst.Info { name: "XY Filter", vendor: "Examples" } }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let filter = dsp.Filter.new(tone(params.cutoff, params.resonance, setup.rate))
+        XyFilter { params, filters: [filter, filter], cutoff: dsp.Smooth.new(setup.rate, 0.01, params.cutoff), resonance: dsp.Smooth.new(setup.rate, 0.01, params.resonance) }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        for i in 0..io.frames() {
+            let now = tone(plugin.cutoff.next(p.cutoff), plugin.resonance.next(p.resonance), io.rate())
+            for ch in 0..io.channels() {
+                plugin.filters[ch].set(now)
+                io.set(ch, i, plugin.filters[ch].next(io.get(ch, i)))
+            }
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 420, height: 300 } }
+    fn new() -> Self { Face {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0x7CF5B0)
+        let pad = ui.area().inset(12.0)
+        ui.card(pad)
+
+        // One drag, two parameters. The host hears one move of each.
+        if ui.drag("pad", pad) is .Some(d) {
+            ui.follow(Params.Id.Cutoff, d, d.x)
+            ui.follow(Params.Id.Resonance, d, d.y)
+        }
+
+        let p = ui.params<Params>()
+        let filter = tone(p.cutoff, p.resonance, ui.rate())
+        let (accent, rate) = (ui.theme.accent, ui.rate())
+        // From 40 Hz to 16 kHz, and from -36 to +24 dB.
+        ui.canvas.curve(pad.inset(2.0), 2.0, accent.fade(0.5)) { x => (dsp.decibels(filter.at(40.0 * dsp.exp2(x * 8.644), rate)) + 36.0) / 60.0 }
+
+        let dot = panel.Point { x: pad.x + pad.width * ui.normal(Params.Id.Cutoff), y: pad.y + pad.height * (1.0 - p.resonance) }
+        ui.canvas.disc(dot, 9.0, accent)
+        let label = panel.rect(pad.x + 10.0, pad.y + 8.0, 200.0, 16.0)
+        ui.text(label, 12.0, .Left, ui.theme.dim, "${ui.shown(Params.Id.Cutoff)}   ${ui.shown(Params.Id.Resonance)}")
+    }
+}
+
+test "the dot follows the mouse" {
+    let w = panel.Rehearsal.new<Face, XyFilter, Params>()
+    w.press(210.0, 150.0)
+    w.drag_to(408.0, 12.0)
+    w.release()
+    assert w.value(Params.Id.Cutoff) > 15_000.0 && w.value(Params.Id.Resonance) > 0.99
+}

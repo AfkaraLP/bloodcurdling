@@ -1,0 +1,377 @@
+/// The window itself. The only file here that touches anything outside the program.
+namespace panel
+
+/// The X server, through libxcb. Provide it where the plugin answers its editor's calls.
+///
+/// Every `xcb` function is called by the address [[load]] found for it.
+pub extern service X11 {
+    fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn read(@ptr mut to: [u32], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
+    fn free(p: u64) = "free"
+    fn getenv(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "getenv"
+    fn opendir(@ptr path: [u8]) -> u64 = "opendir"
+    fn readdir(folder: u64) -> u64 = "readdir"
+    fn closedir(folder: u64) -> i32 = "closedir"
+    @indirect fn connect(f: u64, name: u64, mut screen: i32) -> u64
+    @indirect fn connection_has_error(f: u64, c: u64) -> i32
+    @indirect fn disconnect(f: u64, c: u64)
+    @indirect fn get_setup(f: u64, c: u64) -> u64
+    @indirect fn setup_roots_iterator(f: u64, setup: u64) -> Screens
+    @indirect fn generate_id(f: u64, c: u64) -> u32
+    @indirect fn create_window(f: u64, c: u64, depth: u8, id: u32, parent: u32, x: i16, y: i16, width: u16, height: u16, border: u16, class: u16, visual: u32, mask: u32, @ptr values: [u32]) -> u32
+    @indirect fn map_window(f: u64, c: u64, id: u32) -> u32
+    @indirect fn destroy_window(f: u64, c: u64, id: u32) -> u32
+    @indirect fn configure_window(f: u64, c: u64, id: u32, mask: u16, @ptr values: [u32]) -> u32
+    @indirect fn create_gc(f: u64, c: u64, gc: u32, drawable: u32, mask: u32, values: u64) -> u32
+    @indirect fn put_image(f: u64, c: u64, format: u8, drawable: u32, gc: u32, width: u16, height: u16, x: i16, y: i16, pad: u8, depth: u8, bytes: u32, @ptr data: [u32]) -> u32
+    @indirect fn poll_for_event(f: u64, c: u64) -> u64
+    @indirect fn flush(f: u64, c: u64) -> i32
+    @indirect fn change_attributes(f: u64, c: u64, id: u32, mask: u32, @ptr values: [u32]) -> u32
+    @indirect fn set_focus(f: u64, c: u64, revert: u8, id: u32, time: u32) -> u32
+    @indirect fn ask_keys(f: u64, c: u64, first: u8, count: u8) -> u32
+    @indirect fn get_keys(f: u64, c: u64, cookie: u32, error: u64) -> u64
+}
+/// Where libxcb's functions are.
+@derive(Copy)
+priv struct Xcb {
+    connect: u64
+    connection_has_error: u64
+    disconnect: u64
+    get_setup: u64
+    setup_roots_iterator: u64
+    generate_id: u64
+    create_window: u64
+    map_window: u64
+    destroy_window: u64
+    configure_window: u64
+    create_gc: u64
+    put_image: u64
+    poll_for_event: u64
+    flush: u64
+    change_attributes: u64
+    set_focus: u64
+    ask_keys: u64
+    get_keys: u64
+}
+priv fn load() -> Option<Xcb> needs { X11 } {
+    let lib = X11.dlopen(c"libxcb.so.1", 2)
+    if lib == 0 { return .None }
+    .Some(Xcb {
+        connect: X11.dlsym(lib, c"xcb_connect")
+        connection_has_error: X11.dlsym(lib, c"xcb_connection_has_error")
+        disconnect: X11.dlsym(lib, c"xcb_disconnect")
+        get_setup: X11.dlsym(lib, c"xcb_get_setup")
+        setup_roots_iterator: X11.dlsym(lib, c"xcb_setup_roots_iterator")
+        generate_id: X11.dlsym(lib, c"xcb_generate_id")
+        create_window: X11.dlsym(lib, c"xcb_create_window")
+        map_window: X11.dlsym(lib, c"xcb_map_window")
+        destroy_window: X11.dlsym(lib, c"xcb_destroy_window")
+        configure_window: X11.dlsym(lib, c"xcb_configure_window")
+        create_gc: X11.dlsym(lib, c"xcb_create_gc")
+        put_image: X11.dlsym(lib, c"xcb_put_image")
+        poll_for_event: X11.dlsym(lib, c"xcb_poll_for_event")
+        flush: X11.dlsym(lib, c"xcb_flush")
+        change_attributes: X11.dlsym(lib, c"xcb_change_window_attributes")
+        set_focus: X11.dlsym(lib, c"xcb_set_input_focus")
+        ask_keys: X11.dlsym(lib, c"xcb_get_keyboard_mapping")
+        get_keys: X11.dlsym(lib, c"xcb_get_keyboard_mapping_reply")
+    })
+}
+
+@repr(C) @derive(Copy)
+pub struct Screens { screen: u64, rest: i32, index: i32 }
+
+/// An open window with a panel in it.
+pub struct Window<P> {
+    priv xcb: Xcb
+    priv conn: u64
+    priv id: u32
+    priv gc: u32
+    priv depth: u8
+    priv link: vst.Link
+    priv face: P
+    priv ui: Ui
+    /// What the window shows now, to send only the rows that differ.
+    priv shown: Vec<u32>
+    priv dirty: bool
+    /// Which of the kept numbers' versions is shown.
+    priv version: u64
+    priv exposed: bool
+    /// Which of the sounds' versions is shown.
+    priv heard: u64
+    priv parent: u32
+    /// Whether the keyboard is ours for the moment.
+    priv keys: bool
+}
+
+/// Answers an editor's [[vst.Ask]] with the panel `P`.
+pub fn answer<P: Panel + std.Storable>(ask: vst.Ask) -> u64 needs { X11 } {
+    match ask {
+        .Size => {
+            let s = Panel.size<P>()
+            vst.resizable_window(s.width, s.height)
+        }
+        .Open { parent, link, width, height } => {
+            let .X11 { window } = parent
+            open<P>(window, link, width, height)
+        }
+        .Tick { view } => { on<P>(view, .Tick); 0 }
+        .Resize { view, width, height } => { on<P>(view, .Resize { width, height }); 0 }
+        .Close { view } => { on<P>(view, .Close); 0 }
+    }
+}
+
+@derive(Copy) priv enum Step { Tick, Resize { width: u32, height: u32 }, Close }
+
+priv fn on<P: Panel + std.Storable>(view: u64, step: Step) needs { X11 } {
+    let boxed = std.hot.box_take<Box<Window<P>>>(view)
+    let slot = boxed.view_of_mut()
+    match step {
+        .Tick => slot[0].tick()
+        .Resize { width, height } => slot[0].resize(width, height)
+        .Close => {
+            let _ = X11.destroy_window(slot[0].xcb.destroy_window, slot[0].conn, slot[0].id)
+            let _ = X11.flush(slot[0].xcb.flush, slot[0].conn)
+            X11.disconnect(slot[0].xcb.disconnect, slot[0].conn)
+        }
+    }
+    std.hot.box_put<Box<Window<P>>>(view, move boxed)
+    if step is .Close { std.hot.box_drop<Box<Window<P>>>(view) }
+}
+
+// Exposure, button press and release, pointer motion, and the pointer leaving.
+priv const EVENTS: u32 = 0x8000 | 4 | 8 | 0x40 | 0x20
+
+priv fn open<P: Panel + std.Storable>(parent: u32, link: vst.Link, width: u32, height: u32) -> u64 needs { X11 } {
+    let .Some(x) = load() else { return 0 }
+    let number: i32 = 0
+    let conn = X11.connect(x.connect, 0, mut number)
+    if X11.connection_has_error(x.connection_has_error, conn) != 0 { X11.disconnect(x.disconnect, conn); return 0 }
+    // The root window, visual and depth of the first screen.
+    let screen = [0u32; 10]
+    let _ = X11.read(mut screen, X11.setup_roots_iterator(x.setup_roots_iterator, X11.get_setup(x.get_setup, conn)).screen, std.ffi.CSize.from_u64(40))
+    let depth = ((screen[9] >> 16) & 255).to_u8()
+    let id = X11.generate_id(x.generate_id, conn)
+    // Everything is said outright, so that a parent with another depth doesn't matter: the
+    // background (2), the border (8), the events (2048) and the colormap (8192).
+    let _ = X11.create_window(x.create_window, conn, depth, id, parent, 0, 0, width.to_u16(), height.to_u16(), 0, 1, screen[8], 2 | 8 | 2048 | 8192, [0, 0, EVENTS, screen[1]])
+    let gc = X11.generate_id(x.generate_id, conn)
+    let _ = X11.create_gc(x.create_gc, conn, gc, id, 0, 0)
+    let _ = X11.map_window(x.map_window, conn, id)
+    let _ = X11.flush(x.flush, conn)
+
+    let specs = [link.spec_at(i) for i in 0..link.count()]
+    let ui = Ui.new(specs, Panel.size<P>(), width.to_u64(), height.to_u64())
+    let w = Window<P> { xcb: x, conn, id, gc, depth, link, face: Panel.new<P>(), ui, shown: [], version: std.u64.MAX, heard: std.u64.MAX, parent, keys: false, dirty: true, exposed: true }
+    w.ui.sync_presets(link.presets(), link.preset())
+    w.tick()
+    std.hot.box_new<Box<Window<P>>>(Box.new(move w))
+}
+
+pub fn Window.resize<P: Panel>(mut w: Window<P>, width: u32, height: u32) needs { X11 } {
+    let _ = X11.configure_window(w.xcb.configure_window, w.conn, w.id, 4 | 8, [width, height])
+    w.ui.resize(width.to_u64(), height.to_u64())
+    w.shown = []
+    w.dirty = true
+    w.tick()
+}
+
+/// Handles what the user did, and draws if anything changed.
+pub fn Window.tick<P: Panel>(mut w: Window<P>) needs { X11 } {
+    w.ui.beat()
+    w.sync()
+    // A press and its release can arrive together. Drawing between them lets a click be seen.
+    loop {
+        let more = w.read_events()
+        if w.dirty || w.ui.is_moving() {
+            w.dirty = false
+            frame(mut w.face, mut w.ui)
+            for e in w.ui.end_frame() {
+                match e {
+                    .Begin { index } => w.link.begin_at(index)
+                    .Set { index, normal } => w.link.set_normal_at(index, normal)
+                    .End { index } => w.link.end_at(index)
+                    .Press { note, velocity } => w.link.press(note, velocity)
+                    .Release { note } => w.link.release(note)
+                    .Keep { index, value } => w.link.keep(index, value)
+                }
+                // Something else on the panel may show the same value.
+                w.dirty = true
+            }
+            if w.ui.take_preset() is .Some(k) { w.link.load_preset(k); w.sync(); w.dirty = true }
+            w.take_keys()
+            for (slot, path) in w.ui.take_chosen() { w.link.choose(slot, path); w.dirty = true }
+            if w.ui.wants_folder() is .Some(folder) {
+                let at: str = if folder == "" { home() } else { folder.clone() }
+                w.ui.sync_folder(at, list_folder(at))
+                w.dirty = true
+            }
+        }
+        if !more { break }
+    }
+    w.present()
+}
+
+/// Picks up what moved in the plugin.
+priv fn Window.sync<P: Panel>(mut w: Window<P>) {
+    for i in 0..w.ui.normal.len() {
+        let x = w.link.normal_at(i)
+        if x != w.ui.normal[i] { w.ui.normal[i] = x; w.dirty = true }
+    }
+    for i in 0..w.ui.meters.len() {
+        let x = w.link.meter_at(i)
+        if x != w.ui.meters[i] { w.ui.meters[i] = x; w.dirty = true }
+    }
+    let version = w.link.kept_version()
+    if version != w.version {
+        w.version = version
+        let limits = w.link.keeps()
+        w.ui.sync_kept(limits, [w.link.kept(i) for i in 0..limits.count])
+        w.dirty = true
+    }
+    if w.link.preset() != w.ui.preset { w.ui.sync_presets(w.link.presets(), w.link.preset()); w.dirty = true }
+    let heard = w.link.sounds_version()
+    if heard != w.heard {
+        w.heard = heard
+        let count = w.link.sounds()
+        w.ui.sync_sounds(count)
+        for slot in 0..count { w.ui.sync_sound(slot, w.link.path(slot), w.link.file_state(slot), w.link.picture(slot)) }
+        w.dirty = true
+    }
+    let rate = w.link.rate()
+    if rate != w.ui.rate() { w.ui.sync_rate(rate); w.dirty = true }
+    let t = w.link.transport()
+    if t.tempo != w.ui.transport.tempo || t.playing != w.ui.transport.playing || t.beat != w.ui.transport.beat {
+        w.ui.sync_transport(t)
+        w.dirty = true
+    }
+}
+
+/// Reads events until there are none, or a button went up or down. Returns whether there may be more.
+priv fn Window.read_events<P: Panel>(mut w: Window<P>) -> bool needs { X11 } {
+    for _ in 0..1000 {
+        let p = X11.poll_for_event(w.xcb.poll_for_event, w.conn)
+        if p == 0 { return false }
+        let e = [0u32; 8]
+        let _ = X11.read(mut e, p, std.ffi.CSize.from_u64(32))
+        X11.free(p)
+        let kind = e[0] & 127
+        let detail = (e[0] >> 8) & 255
+        if kind == 12 { w.exposed = true; continue }
+        if kind == 7 || kind == 8 {
+            if kind == 8 && !w.ui.mouse.down { w.ui.mouse_at(-1.0, -1.0); w.dirty = true }
+            continue
+        }
+        if kind == 2 {
+            if w.key_of(detail, e[7]) is .Some(key) { w.ui.key(key); w.dirty = true }
+            continue
+        }
+        if kind < 4 || kind > 6 { continue }
+        w.dirty = true
+        w.ui.mouse_at(half(e[6]), half(e[6] >> 16))
+        if kind == 4 && detail == 1 { w.ui.press(e[7] & 1 == 1); return true }
+        if kind == 5 && detail == 1 { w.ui.release(); return true }
+        if kind == 4 && detail == 4 { w.ui.wheel(1.0) }
+        if kind == 4 && detail == 5 { w.ui.wheel(-1.0) }
+    }
+    true
+}
+/// Takes the keyboard while a value is being typed, and gives it back. At any other time keys belong
+/// to the host, whose shortcuts have to work with the mouse over the plugin.
+priv fn Window.take_keys<P: Panel>(mut w: Window<P>) needs { X11 } {
+    let want = w.ui.is_typing()
+    if want == w.keys { return }
+    w.keys = want
+    let _ = X11.change_attributes(w.xcb.change_attributes, w.conn, w.id, 2048, [if want { EVENTS | 1 } else { EVENTS }])
+    let _ = X11.set_focus(w.xcb.set_focus, w.conn, 2, if want { w.id } else { w.parent }, 0)
+    let _ = X11.flush(w.xcb.flush, w.conn)
+}
+/// What a key means on the user's keyboard.
+priv fn Window.key_of<P: Panel>(w: Window<P>, code: u32, state: u32) -> Option<Key> needs { X11 } {
+    let p = X11.get_keys(w.xcb.get_keys, w.conn, X11.ask_keys(w.xcb.ask_keys, w.conn, code.to_u8(), 1), 0)
+    if p == 0 { return .None }
+    let words = [0u32; 10]
+    let _ = X11.read(mut words, p, std.ffi.CSize.from_u64(32))
+    // Two meanings follow: without Shift, and with it.
+    let each = (words[0] >> 8) & 255
+    if each >= 2 { let _ = X11.read(mut words, p + 32, std.ffi.CSize.from_u64(8)) }
+    X11.free(p)
+    if each < 2 { return .None }
+    let digits = words[1] >= 0xFFAA && words[1] <= 0xFFB9
+    let symbol = if state & 1 == 1 || (digits && state & 16 != 0) { words[1] } else { words[0] }
+    if symbol == 0xFF0D || symbol == 0xFF8D { return .Some(.Enter) }
+    if symbol == 0xFF1B { return .Some(.Escape) }
+    if symbol == 0xFF08 { return .Some(.Backspace) }
+    // The keys of a number pad are their letters, moved up.
+    if symbol >= 0xFFAA && symbol <= 0xFFB9 { return .Some(.Text { letter: if symbol == 0xFFAC { 46 } else { symbol - 0xFF80 } }) }
+    if symbol >= 32 && symbol < 127 { .Some(.Text { letter: symbol }) } else { .None }
+}
+priv fn home() -> str needs { X11 } {
+    if X11.getenv(c"HOME") is .Some(h) { h.to_str() catch { std.Malformed { .. } => "/" } } else { "/" }
+}
+/// What is in a folder, and nothing if it can't be read.
+priv fn list_folder(path: str) -> Vec<Entry> needs { X11 } {
+    let name = std.bytes.of_str(path)
+    if name.contains(0) { return [] }
+    name.push(0)
+    let folder = X11.opendir(name)
+    if folder == 0 { return [] }
+    let out: Vec<Entry> = []
+    loop {
+        // A `struct dirent`: its length at 16, its kind at 18, and then its name.
+        let e = X11.readdir(folder)
+        if e == 0 || out.len() >= 5000 { break }
+        let words = [0u32; 70]
+        let _ = X11.read(mut words, e, std.ffi.CSize.from_u64(20))
+        let size = std.num.min((words[4] & 0xFFFF).to_u64(), 280)
+        let _ = X11.read(mut words, e, std.ffi.CSize.from_u64(size))
+        let kind = (words[4] >> 16) & 255
+        let text: Vec<u8> = []
+        for i in 19..size {
+            let c = ((words[i / 4] >> (8 * (i % 4)).to_u32()) & 255).to_u8()
+            if c == 0 { break }
+            text.push(c)
+        }
+        let name = std.text.from_utf8(text) catch { std.Malformed { .. } => continue }
+        // What a link or an unknown kind leads to is a guess: a folder, unless it ends like a file.
+        out.push(Entry { is_folder: kind == 4 || ((kind == 0 || kind == 10) && !ends_with_wav(name)), name })
+    }
+    let _ = X11.closedir(folder)
+    out
+}
+/// The low 16 bits as a signed number.
+priv fn half(x: u32) -> f32 {
+    let n = (x & 0xFFFF).to_f32()
+    if n >= 32768.0 { n - 65536.0 } else { n }
+}
+
+/// Sends the rows that changed, in pieces the server accepts.
+priv fn Window.present<P: Panel>(mut w: Window<P>) needs { X11 } {
+    let c = w.ui.canvas.width
+    let all = w.exposed || w.shown.len() != w.ui.canvas.pixels.len()
+    let first: u64 = 0
+    let last = w.ui.canvas.height
+    if !all {
+        while first < last && w.same_row(first) { first += 1 }
+        while last > first && w.same_row(last - 1) { last -= 1 }
+        if first == last { return }
+    }
+    let at_once = std.num.max(60000 / c, 1)
+    let y = first
+    while y < last {
+        let n = std.num.min(at_once, last - y)
+        let _ = X11.put_image(w.xcb.put_image, w.conn, 2, w.id, w.gc, c.to_u16(), n.to_u16(), 0, y.to_i16(), 0, w.depth, (n * c * 4).to_u32(), w.ui.canvas.pixels.view_of()[y * c..(y + n) * c])
+        y += n
+    }
+    let _ = X11.flush(w.xcb.flush, w.conn)
+    w.exposed = false
+    w.shown = w.ui.canvas.pixels.clone()
+}
+priv fn Window.same_row<P: Panel>(w: Window<P>, y: u64) -> bool {
+    let c = w.ui.canvas.width
+    let a = w.ui.canvas.pixels.view_of()[y * c..(y + 1) * c]
+    let b = w.shown.view_of()[y * c..(y + 1) * c]
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}

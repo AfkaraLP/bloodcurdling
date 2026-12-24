@@ -1,0 +1,276 @@
+/// The same parts, eight at a time.
+///
+/// A processor works on eight numbers as quickly as on one, but only if they don't wait for each
+/// other. Samples do: a filter needs its last output for the next. *Voices* don't, so a synthesizer
+/// that runs eight voices side by side gets seven of them almost for free.
+///
+/// `simd<f32, 8>` holds one number per voice, and is used like an ordinary one: `a * b + 0.5` works
+/// on all eight. Parts here have the names and the shapes of their twins in `dsp`:
+///
+/// ```blood
+/// let y = v.filter.next(v.osc.next(.Saw, step)) * v.env.next(adsr)   // eight voices
+/// io.add(0, i, dsp.wide.sum(y))
+/// ```
+///
+/// Instead of `if`, pick per voice with `dsp.wide.pick(a < b, a, b)`. [[vst.Voices]] says which voice
+/// plays what.
+namespace dsp.wide
+
+/// The same number eight times. Only needed on the left of an operator: `x * 2.0` works as it is.
+@inline
+pub fn all(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+/// The eight added up.
+@inline
+pub fn sum(x: simd<f32, 8>) -> f32 { x.reduce_add() }
+/// `yes` where `where_` holds, and `no` elsewhere.
+@inline
+pub fn pick(where_: simd<bool, 8>, yes: simd<f32, 8>, no: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(where_, yes, no) }
+/// Changes one of the eight.
+pub fn put(mut x: simd<f32, 8>, lane: u64, value: f32) {
+    let a = x.to_array()
+    a[lane] = value
+    x = std.simd.f32x8.from_array(a)
+}
+
+/// See [[dsp.sine]].
+@inline
+pub fn sine(phase: simd<f32, 8>) -> simd<f32, 8> {
+    let t = phase - 0.25
+    quarter((all(0.25) - (t - ((t + dsp.ROUND) - dsp.ROUND)).abs()) * 6.283_185_3)
+}
+@inline
+priv fn quarter(x: simd<f32, 8>) -> simd<f32, 8> {
+    let q = x * x
+    let y = q.fma(all(0.000_002_601_916_4), all(-0.000_198_074_26))
+    let y = y.fma(q, all(0.008_333_025))
+    let y = y.fma(q, all(-0.166_666_57))
+    x * y.fma(q, all(1.0))
+}
+/// See [[dsp.exp2]].
+@inline
+pub fn exp2(x: simd<f32, 8>) -> simd<f32, 8> {
+    let v = x.max(all(-64.0)).min(all(64.0)) * 0.015_625
+    let y = v.fma(all(0.000_154_035_3), all(0.001_333_355_8))
+    let y = y.fma(v, all(0.009_618_129))
+    let y = y.fma(v, all(0.055_504_11))
+    let y = y.fma(v, all(0.240_226_51))
+    let y = y.fma(v, all(0.693_147_2))
+    let y = y.fma(v, all(1.0))
+    let y = y * y
+    let y = y * y
+    let y = y * y
+    let y = y * y
+    let y = y * y
+    y * y
+}
+/// See [[dsp.gain]].
+@inline
+pub fn gain(db: simd<f32, 8>) -> simd<f32, 8> { exp2(db * 0.166_096_4) }
+/// See [[dsp.soft_clip]].
+@inline
+pub fn soft_clip(x: simd<f32, 8>) -> simd<f32, 8> {
+    let v = x.max(all(-3.0)).min(all(3.0))
+    let q = v * v
+    v * (q + 27.0) / (q * 9.0 + 27.0)
+}
+
+/// See [[dsp.note_hz]]. Divided by the rate, it's what [[Osc.next]] takes.
+@inline
+pub fn note_hz(note: simd<f32, 8>) -> simd<f32, 8> { exp2((note - 69.0) * 0.083_333_336) * 440.0 }
+
+/// See [[dsp.Noise]]. Each of the eight has its own.
+@derive(Copy)
+pub struct Noise { priv state: simd<u32, 8> }
+pub fn Noise.new(seed: u64) -> Noise {
+    let a = [0u32; 8]
+    for i in 0..8 { a[i] = (((seed.wrapping_add(i).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 32) & 0xFFFF_FFFF).to_u32() | 1 }
+    Noise { state: std.simd.u32x8.from_array(a) }
+}
+/// Between -1 and 1.
+@inline
+pub fn Noise.next(mut n: Noise) -> simd<f32, 8> {
+    let x = n.state
+    let x = x ^ (x << 13)
+    let x = x ^ (x >> 17)
+    let x = x ^ (x << 5)
+    n.state = x
+    std.simd.u32x8.to_f32(x >> 9) * 0.000_000_238_418_58 - 1.0
+}
+
+/// See [[dsp.Osc]]. Instead of a frequency and the rate, it takes how many cycles to move per frame,
+/// `hz / rate`, so that a note's division is done once.
+@derive(Copy)
+pub struct Osc { priv phase: simd<f32, 8>, priv lag: simd<f32, 8> }
+pub fn Osc.new(phase: f32) -> Osc {
+    Osc { phase: all(phase - phase.floor()), lag: all(dsp.Osc.new(phase).triangle()) }
+}
+/// Starts one of them again at `phase`, for a note that should always begin the same way.
+pub fn Osc.restart(mut o: Osc, lane: u64, phase: f32) {
+    put(mut o.phase, lane, phase - phase.floor())
+    put(mut o.lag, lane, dsp.Osc.new(phase).triangle())
+}
+/// Where each oscillator is in its cycle, from 0 to 1, moving it on. `step` is below 0.5.
+@inline
+pub fn Osc.step(mut o: Osc, step: simd<f32, 8>) -> simd<f32, 8> {
+    let p = o.phase
+    let next = p + step
+    o.phase = pick(next >= 1.0, next - 1.0, next)
+    p
+}
+@inline
+pub fn Osc.next(mut o: Osc, wave: dsp.Wave, step: simd<f32, 8>) -> simd<f32, 8> {
+    let dt = step.min(all(0.49)).max(all(0.000_001))
+    let p = o.step(dt)
+    match wave {
+        .Sine => sine(p)
+        .Saw => p * 2.0 - 1.0 - corner(p, dt)
+        .Square => square(p, dt)
+        .Triangle => {
+            o.lag = o.lag * (all(1.0) - dt * 0.25) + square(p, dt) * dt * 4.0
+            o.lag
+        }
+    }
+}
+@inline
+priv fn square(p: simd<f32, 8>, dt: simd<f32, 8>) -> simd<f32, 8> {
+    let low = p < 0.5
+    pick(low, all(1.0), all(-1.0)) + corner(p, dt) - corner(pick(low, p + 0.5, p - 0.5), dt)
+}
+@inline
+priv fn corner(p: simd<f32, 8>, dt: simd<f32, 8>) -> simd<f32, 8> {
+    let a = p / dt
+    let b = (p - 1.0) / dt
+    let start = a * 2.0 - a * a - 1.0
+    let end = b * b + b * 2.0 + 1.0
+    pick(p < dt, start, pick(p > all(1.0) - dt, end, all(0.0)))
+}
+
+/// Filter settings for eight voices. Any [[dsp.Tone]] becomes one with [[dsp.Tone.wide]]:
+/// `dsp.bell(hz, 1.0, 6.0, rate).wide()`.
+@derive(Copy)
+pub struct Tone {
+    pub a1: simd<f32, 8>
+    pub a2: simd<f32, 8>
+    pub a3: simd<f32, 8>
+    pub direct: simd<f32, 8>
+    pub band: simd<f32, 8>
+    pub low: simd<f32, 8>
+}
+/// A low-pass with its own frequency per voice, given as `hz / rate`.
+@inline
+pub fn low_pass(turn: simd<f32, 8>, q: f32) -> Tone { Tone { low: all(1.0), ..tone(turn, q).0 } }
+@inline
+pub fn high_pass(turn: simd<f32, 8>, q: f32) -> Tone {
+    let (t, k) = tone(turn, q)
+    Tone { direct: all(1.0), band: all(-k), low: all(-1.0), ..t }
+}
+/// Peaks at 0 dB, whatever `q` is.
+@inline
+pub fn band_pass(turn: simd<f32, 8>, q: f32) -> Tone {
+    let (t, k) = tone(turn, q)
+    Tone { band: all(k), ..t }
+}
+@inline
+pub fn notch(turn: simd<f32, 8>, q: f32) -> Tone {
+    let (t, k) = tone(turn, q)
+    Tone { direct: all(1.0), band: all(-k), ..t }
+}
+@inline
+priv fn tone(turn: simd<f32, 8>, q: f32) -> (Tone, f32) {
+    let x = turn.max(all(0.000_01)).min(all(0.49))
+    let g = quarter(x * std.f32.PI) / quarter((all(0.5) - x) * std.f32.PI)
+    let k = 1.0 / q.max(0.05)
+    let a1 = all(1.0) / (g * (g + k) + 1.0)
+    let a2 = g * a1
+    (Tone { a1, a2, a3: g * a2, direct: all(0.0), band: all(0.0), low: all(0.0) }, k)
+}
+/// See [[dsp.Filter]].
+@derive(Copy)
+pub struct Filter { priv s1: simd<f32, 8>, priv s2: simd<f32, 8> }
+pub fn Filter.new() -> Filter { Filter { s1: all(0.0), s2: all(0.0) } }
+/// Empties one of them, for a note that starts from silence.
+pub fn Filter.restart(mut f: Filter, lane: u64) {
+    put(mut f.s1, lane, 0.0)
+    put(mut f.s2, lane, 0.0)
+}
+@inline
+pub fn Filter.next(mut f: Filter, t: Tone, x: simd<f32, 8>) -> simd<f32, 8> {
+    let v3 = x - f.s2
+    let v1 = t.a1 * f.s1 + t.a2 * v3
+    let v2 = f.s2 + t.a2 * f.s1 + t.a3 * v3
+    f.s1 = v1 * 2.0 - f.s1
+    f.s2 = v2 * 2.0 - f.s2
+    t.direct * x + t.band * v1 + t.low * v2
+}
+
+/// See [[dsp.Envelope]].
+@derive(Copy)
+pub struct Envelope { priv level: simd<f32, 8>, priv rising: simd<f32, 8>, priv held: simd<f32, 8> }
+pub fn Envelope.new() -> Envelope { Envelope { level: all(0.0), rising: all(0.0), held: all(0.0) } }
+pub fn Envelope.press(mut e: Envelope, lane: u64) {
+    put(mut e.rising, lane, 1.0)
+    put(mut e.held, lane, 1.0)
+}
+/// Silences one at once.
+pub fn Envelope.stop(mut e: Envelope, lane: u64) {
+    e.release(lane)
+    put(mut e.level, lane, 0.0)
+}
+pub fn Envelope.release(mut e: Envelope, lane: u64) {
+    put(mut e.rising, lane, 0.0)
+    put(mut e.held, lane, 0.0)
+}
+pub fn Envelope.is_idle(e: Envelope, lane: u64) -> bool { e.level.lane(lane) == 0.0 && e.held.lane(lane) == 0.0 }
+@inline pub fn Envelope.value(e: Envelope) -> simd<f32, 8> { e.level }
+/// Takes [[dsp.Adsr.steps]], worked out once per block.
+@inline
+pub fn Envelope.next(mut e: Envelope, a: dsp.Steps) -> simd<f32, 8> {
+    let held = e.held > 0.5
+    let up = e.level + a.attack
+    let goal = pick(held, all(a.sustain), all(0.0))
+    let down = e.level + (goal - e.level) * pick(held, all(a.decay), all(a.release))
+    let level = pick(e.rising > 0.5, up.min(all(1.0)), down)
+    e.rising = pick(level >= 1.0, all(0.0), e.rising)
+    // Falls silent for good, rather than fading forever.
+    e.level = pick((level < 0.000_1) & (e.rising < 0.5), all(0.0), level)
+    e.level
+}
+
+/// Eight of [[dsp.Delay]], each read at its own distance: strings and combs, one per note.
+pub struct Delay { priv past: Vec<simd<f32, 8>>, priv at: u64, priv mask: u64 }
+/// Room for `seconds`, silent at first.
+pub fn Delay.new(rate: f32, seconds: f32) -> Delay {
+    let want = (rate * seconds).max(1.0).ceil().to_u64() + 4
+    let size: u64 = 4
+    while size < want { size *= 2 }
+    Delay { past: Vec.filled(size, all(0.0)), at: 0, mask: size - 1 }
+}
+@inline
+pub fn Delay.push(mut d: Delay, x: simd<f32, 8>) {
+    d.at = (d.at + 1) & d.mask
+    d.past[d.at] = x
+}
+/// Forgets what one of them heard, for a note that starts from silence.
+pub fn Delay.restart(mut d: Delay, lane: u64) { for i in 0..d.past.len() { put(mut d.past[i], lane, 0.0) } }
+/// The sample pushed `frames` ago in each, between samples as well. From 1 up to the room there is.
+@inline
+pub fn Delay.read(d: Delay, frames: simd<f32, 8>) -> simd<f32, 8> {
+    let ts = frames.max(all(1.0)).min(all((d.mask - 3).to_f32())).to_array()
+    let none: [f32; 8] = [0.0; 8]
+    let (a, b, c, e, f) = (none, none, none, none, none)
+    for lane in 0..8 {
+        let i = ts[lane].to_u64()
+        f[lane] = ts[lane] - i.to_f32()
+        let from = d.at + d.mask + 1 - i
+        a[lane] = d.past[(from + 1) & d.mask].lane(lane)
+        b[lane] = d.past[from & d.mask].lane(lane)
+        c[lane] = d.past[(from - 1) & d.mask].lane(lane)
+        e[lane] = d.past[(from - 2) & d.mask].lane(lane)
+    }
+    let (a, b, c) = (std.simd.f32x8.from_array(a), std.simd.f32x8.from_array(b), std.simd.f32x8.from_array(c))
+    let (e, f) = (std.simd.f32x8.from_array(e), std.simd.f32x8.from_array(f))
+    let slope = (c - a) * 0.5
+    let bend = a - b * 2.5 + c * 2.0 - e * 0.5
+    let twist = (e - a) * 0.5 + (b - c) * 1.5
+    ((twist * f + bend) * f + slope) * f + b
+}

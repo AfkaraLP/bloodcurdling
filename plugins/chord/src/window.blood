@@ -1,0 +1,93 @@
+/// A window made from nothing but the X server: a colored square per chord, and a click picks one.
+///
+/// Any toolkit fits here the same way. The framework sends five questions ([[vst.Ask]]), hands over
+/// the host's window, and gives you a [[vst.Link]] to the parameters. The rest is yours, including
+/// which C libraries to call.
+namespace chord
+
+extern service X {
+    fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn read(@ptr mut to: [u32], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
+    fn free(p: u64) = "free"
+    @indirect fn connect(f: u64, name: u64, screen: u64) -> u64
+    @indirect fn of(f: u64, conn: u64) -> i32
+    @indirect fn id(f: u64, conn: u64) -> u32
+    @indirect fn next(f: u64, conn: u64) -> u64
+    @indirect fn window(f: u64, conn: u64, depth: u8, id: u32, parent: u32, x: i16, y: i16, width: u16, height: u16, border: u16, class: u16, visual: u32, mask: u32, @ptr values: [u32]) -> u32
+    @indirect fn color(f: u64, conn: u64, id: u32, mask: u32, @ptr values: [u32]) -> u32
+    @indirect fn clear(f: u64, conn: u64, exposures: u8, id: u32, x: i16, y: i16, width: u16, height: u16) -> u32
+    @indirect fn show(f: u64, conn: u64, id: u32) -> u32
+}
+
+/// What the window remembers. The framework keeps the handle that `Open` returns.
+@derive(Copy)
+priv struct Window { lib: u64, conn: u64, link: vst.Link, first: u32, shown: u64 }
+
+priv const SIDE: u32 = 60
+priv const LIT: u32 = 0xFFC857
+priv const DARK: u32 = 0x3A3D47
+
+/// Answers every question the framework has about the window.
+pub fn answer(ask: vst.Ask) -> u64 needs { X } {
+    match ask {
+        .Size => vst.window(SIDE * 6, SIDE)
+        .Open { parent, link, .. } => {
+            let .X11 { window } = parent
+            open(window, link)
+        }
+        .Tick { view } => { std.hot.with_box_mut<Window, ()>(view) { w => w.tick() }; 0 }
+        .Resize { .. } => 0
+        .Close { view } => {
+            let w = std.hot.with_box<Window, Window>(view) { w => w }
+            // Closing the connection takes its windows with it.
+            let _ = X.of(X.dlsym(w.lib, c"xcb_disconnect"), w.conn)
+            std.hot.box_drop<Window>(view)
+            0
+        }
+    }
+}
+
+priv fn open(parent: u32, link: vst.Link) -> u64 needs { X } {
+    let lib = X.dlopen(c"libxcb.so.1", 2)
+    if lib == 0 { return 0 }
+    let conn = X.connect(X.dlsym(lib, c"xcb_connect"), 0, 0)
+    if X.of(X.dlsym(lib, c"xcb_connection_has_error"), conn) != 0 { return 0 }
+    let first: u32 = 0
+    for i in 0..6 {
+        let id = X.id(X.dlsym(lib, c"xcb_generate_id"), conn)
+        if i == 0 { first = id }
+        // A window with a background color (2) that hears clicks (2048).
+        let _ = X.window(X.dlsym(lib, c"xcb_create_window"), conn, 0, id, parent, (i * SIDE.to_u64()).to_i16() + 3, 3, SIDE.to_u16() - 6, SIDE.to_u16() - 6, 0, 1, 0, 2 | 2048, [DARK, 4])
+        let _ = X.show(X.dlsym(lib, c"xcb_map_window"), conn, id)
+    }
+    let w = Window { lib, conn, link, first, shown: 99 }
+    w.tick()
+    std.hot.box_new_shared<Window>(w)
+}
+
+/// Runs about 60 times a second.
+priv fn Window.tick(mut w: Window) needs { X } {
+    loop {
+        let p = X.next(X.dlsym(w.lib, c"xcb_poll_for_event"), w.conn)
+        if p == 0 { break }
+        let e = [0u32; 8]
+        let _ = X.read(mut e, p, std.ffi.CSize.from_u64(32))
+        X.free(p)
+        // A press, and the window it was in. Ids come one after the other.
+        if e[0] & 127 == 4 && e[3] >= w.first && e[3] < w.first + 6 {
+            w.link.begin(Params.Id.Kind)
+            w.link.set(Params.Id.Kind, (e[3] - w.first).to_f32())
+            w.link.end(Params.Id.Kind)
+        }
+    }
+    let now = w.link.get(Params.Id.Kind).to_u64()
+    if now == w.shown { return }
+    w.shown = now
+    for i in 0..6 {
+        let id = w.first + i.to_u32()
+        let _ = X.color(X.dlsym(w.lib, c"xcb_change_window_attributes"), w.conn, id, 2, [if i == now { LIT } else { DARK }])
+        let _ = X.clear(X.dlsym(w.lib, c"xcb_clear_area"), w.conn, 0, id, 0, 0, 0, 0)
+    }
+    let _ = X.of(X.dlsym(w.lib, c"xcb_flush"), w.conn)
+}

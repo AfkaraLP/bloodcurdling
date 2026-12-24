@@ -1,0 +1,106 @@
+/// Settings that come with a plugin.
+namespace vst
+
+/// One of [[Plugin.presets]]: a name, and what is different from the start, written as `mise run
+/// render` takes it. The constant `Gain_PRESETS_CAN_BE_READ` says that every one of them names a
+/// parameter and gives it a value that it can have.
+///
+/// ```blood
+/// fn presets() -> Vec<vst.Preset> {
+///     [
+///         vst.Preset { name: "Warm", set: ["Drive=12 dB", "Tone=2 kHz"] }
+///         vst.Preset { name: "Broken", set: ["Drive=40 dB", "Shape=Fold"] }
+///     ]
+/// }
+/// ```
+pub struct Preset {
+    pub name: str
+    pub set: Vec<str>
+    /// The first of the numbers it [[Info.keeps]]. The rest are as at first.
+    pub keeps: Vec<f32> = []
+}
+/// The parameters from 0 to 1, or what is wrong with it.
+pub fn Preset.values(p: Preset, specs: [ParamSpec]) -> Result<Vec<f64>, str> {
+    let out = [s.normal(s.default) for s in specs]
+    for line in p.set {
+        let at = line.find("=") catch { std.NotFound { .. } => return .Err("the preset `${p.name}` says `$line`, which should look like `Drive=12 dB`") }
+        let name: str = line[..at].trim()
+        let index: Option<u64> = for i in 0..specs.len() { if specs[i].name == name || specs[i].key == name { break .Some(i) } } else { .None }
+        let .Some(i) = index else { return .Err("the preset `${p.name}` sets `$name`, and there's no such parameter") }
+        match specs[i].parse(line[at + 1..].trim()) {
+            .Ok(plain) => out[i] = specs[i].normal(plain)
+            .Err(why) => return .Err("in the preset `${p.name}`, $why")
+        }
+    }
+    .Ok(out)
+}
+/// The first thing that's wrong with a plugin's presets.
+pub fn wrong_preset<T: Plugin<P> + Prove, P: Params>() -> Option<str> {
+    let specs = Params.specs<P>()
+    for p in Plugin.presets<T>() {
+        if p.values(specs) is .Err(why) { return .Some(why) }
+        if p.keeps.len() > Plugin.info<T>().keeps.count { return .Some("the preset `${p.name}` keeps ${p.keeps.len()} numbers, and the plugin ${Plugin.info<T>().keeps.count}") }
+    }
+    .None
+}
+
+/// A preset without the plugin's own types: every parameter from 0 to 1, and everything it keeps.
+pub struct Ready { pub name: str, pub normal: Vec<f64>, pub kept: Vec<f32> }
+
+/// What a host and a window offer: "Default", and then the plugin's own. None if it has none.
+pub fn ready_presets<T: Plugin<P> + Prove, P: Params>() -> Vec<Ready> {
+    let own = Plugin.presets<T>()
+    if own.is_empty() { return [] }
+    let specs = Params.specs<P>()
+    let (first, limits) = (first_kept<T, P>(), Plugin.info<T>().keeps)
+    let out = [Ready { name: "Default", normal: [s.normal(s.default) for s in specs], kept: first.clone() }]
+    for o in own {
+        let .Ok(normal) = o.values(specs) else { continue }
+        let kept = [if i < o.keeps.len() { limits.limit(o.keeps[i]) } else { first[i] } for i in 0..first.len()]
+        out.push(Ready { name: o.name.clone(), normal, kept })
+    }
+    out
+}
+
+/// The framework's own parameter for picking one. Hosts show it as a list of programs.
+pub const PRESET_ID: u32 = 0x4000_0001
+
+pub fn Board.presets(b: Board) -> Vec<str> { [p.name.clone() for p in b.presets] }
+/// The one that was picked last. The parameters may have moved since.
+pub fn Board.preset(b: Board) -> u64 { b.preset.load(.Acquire) }
+pub fn Board.set_preset(b: Board, index: u64) { if index < b.presets.len() { b.preset.store(index, .Release) } }
+pub fn Board.preset_normal(b: Board, index: u64, param: u64) -> f64 { b.presets[index].normal[param] }
+/// Sets everything a preset sets. It neither allocates nor waits, so any thread can.
+pub fn Board.load_preset(b: Board, index: u64) {
+    if index >= b.presets.len() { return }
+    b.set_preset(index)
+    for i in 0..b.presets[index].normal.len() { b.set(i, b.presets[index].normal[i]) }
+    for i in 0..b.presets[index].kept.len() { b.keep(i, b.presets[index].kept[i]) }
+    b.touch()
+}
+/// The preset a host means by `x` from 0 to 1, if that isn't the one that is loaded.
+pub fn Board.other_preset(b: Board, x: f64) -> Option<u64> {
+    if b.presets.len() < 2 { return .None }
+    let index = (x.clamp(0.0, 1.0) * (b.presets.len() - 1).to_f64() + 0.5).to_u64()
+    if index == b.preset() { .None } else { .Some(index) }
+}
+
+/// Their names: "Default" first, and none if the plugin has no presets.
+pub fn Link.presets(l: Link) -> Vec<str> { std.hot.with_box<Desk, Vec<str>>(l.desk) { d => d.board.with { b => b.presets() } } }
+pub fn Link.preset(l: Link) -> u64 { std.hot.with_box<Desk, u64>(l.desk) { d => d.board.with { b => b.preset() } } }
+/// Loads one, and tells the host about every parameter.
+pub fn Link.load_preset(l: Link, index: u64) {
+    let count = l.presets().len()
+    if index >= count { return }
+    for i in 0..l.count() {
+        l.begin_at(i)
+        l.set_normal_at(i, std.hot.with_box<Desk, f64>(l.desk) { d => d.board.with { b => b.preset_normal(index, i) } })
+        l.end_at(i)
+    }
+    std.hot.with_box_mut<Desk, ()>(l.desk) { d =>
+        d.board.with { b => b.load_preset(index); b.touch_kept() }
+        d.edits.push(.Begin { id: PRESET_ID })
+        d.edits.push(.Set { id: PRESET_ID, normal: if count > 1 { index.to_f64() / (count - 1).to_f64() } else { 0.0 } })
+        d.edits.push(.End { id: PRESET_ID })
+    }
+}

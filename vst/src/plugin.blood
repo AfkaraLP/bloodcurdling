@@ -1,0 +1,142 @@
+/// What a plugin is.
+namespace vst
+
+/// Whether a plugin changes sound or makes it.
+@derive(Copy, Eq)
+pub enum Role { Effect, Instrument }
+
+/// What a host shows about a plugin.
+pub struct Info {
+    pub name: str
+    pub vendor: str
+    /// What saved sessions look the plugin up by. Empty uses the vendor and the name: before
+    /// changing either, put the old `"Vendor/Name"` here so that sessions still open.
+    pub id: str = ""
+    pub version: str = "0.1.0"
+    pub url: str = ""
+    pub email: str = ""
+    pub role: Role = .Effect
+    /// Where hosts file it, such as `"Fx|Dynamics"` or `"Instrument|Synth"`. Empty picks `Fx` or
+    /// `Instrument|Synth`.
+    pub category: str = ""
+    /// Adds a second stereo input that other tracks can feed. Read it with [[Block.side]].
+    pub sidechain: bool = false
+    /// Gives an effect the notes played on its track. Instruments always get them.
+    pub takes_notes: bool = false
+    /// Sends the host notes as well as sound. Send them with [[Block.send]].
+    pub sends_notes: bool = false
+    /// Numbers that sessions save besides the parameters. See [[Kept]].
+    pub keeps: Kept = keeps_nothing()
+    /// Says that each held note can bend on its own, for MPE controllers and for bends drawn on notes:
+    /// [[Event]]`.NoteBend`.
+    pub bends_notes: bool = false
+    /// How many slots for whole sounds it has, 64 at most: samples, impulse responses, wavetables.
+    /// [[Plugin.prepare]] fills them, and [[Block.sound]] reads them.
+    pub sounds: u64 = 0
+}
+
+/// What the host settled on before starting the plugin.
+@derive(Copy)
+pub struct Setup {
+    pub rate: f32
+    /// No [[Plugin.process]] call is ever longer than this.
+    pub max_frames: u64
+    /// How many channels the main input and output have: 1 or 2.
+    pub channels: u64
+    /// Whether the host is rendering to a file, where quality matters more than speed.
+    pub offline: bool = false
+}
+
+/// How long a plugin keeps sounding after its input goes quiet.
+@derive(Copy, Eq)
+pub enum Tail { None, Seconds { length: f32 }, Endless }
+/// In frames, where the largest number means endless.
+pub fn Tail.frames(t: Tail, rate: f32) -> u32 {
+    match t {
+        .None => 0
+        .Endless => std.u32.MAX
+        .Seconds { length } => (length.max(0.0).min(3600.0) * rate).to_u32()
+    }
+}
+
+/// A plugin: an effect or an instrument whose parameters are the struct `P`.
+///
+/// Blood keeps trait functions pure, so none of these can open a file, take a lock, read a clock
+/// or call C: there is nothing to declare it with. `@derive(vst.Prove)` proves the rest while
+/// building: that [[Plugin.event]] and [[Plugin.process]] never allocate, trap or make a sound
+/// that isn't a number.
+///
+/// Keep the parameters in a field called `params`. The framework updates it right before a
+/// change takes effect, down to the frame.
+pub trait Plugin<P> {
+    fn info() -> Info
+
+    /// Builds the plugin, ready to play. This is the place to allocate. It runs again whenever the
+    /// host changes `setup`, so a new plugin always starts silent.
+    fn new(setup: Setup, params: P) -> Self
+
+    /// Something happened: a note, a pedal, a bend, a step of the song. The next [[Plugin.process]]
+    /// starts on the very frame it happened on, so there is no offset to keep track of.
+    ///
+    /// `io` is that one frame: enough for [[Block.send]], [[Block.play]] and [[Block.transport]].
+    /// Leave its sound to `process`.
+    fn event(mut plugin: Self, mut io: Block, event: Event) {}
+
+    /// Asks for an [[Event]]`.Step` at even distances in the song, for sequencers,
+    /// arpeggiators and anything else in time. It may change while playing.
+    ///
+    /// ```blood
+    /// fn grid(plugin: Self) -> Option<vst.Grid> { .Some(vst.Grid { beats: plugin.params.rate.beats() }) }
+    /// ```
+    ///
+    /// Each step comes exactly once, on its frame, and after the notes of that frame. Loops and
+    /// jumps in the song are taken care of.
+    fn grid(plugin: Self) -> Option<Grid> { .None }
+
+    /// The same for several that run side by side, such as a sequencer whose rows have their own
+    /// lengths. It's asked for grid 0, 1, 2 and so on until it says `None`, 16 at most, and
+    /// [[Event]]`.Step` says which one it was. Use this or [[Plugin.grid]], not both.
+    ///
+    /// ```blood
+    /// fn grids(plugin: Self, index: u64) -> Option<vst.Grid> {
+    ///     if index < 4 { .Some(vst.Grid { beats: plugin.params.rows[index].rate.beats() }) } else { .None }
+    /// }
+    /// ```
+    fn grids(plugin: Self, index: u64) -> Option<Grid> { if index == 0 { Plugin.grid<Self>(plugin) } else { .None } }
+
+    /// Changes the sound in `io` in place. An effect finds its input there, an instrument silence.
+    fn process(mut plugin: Self, mut io: Block)
+
+    /// What number `index` of those it [[Info.keeps]] is until something changes it.
+    fn kept_at_first(index: u64) -> f32 { 0.0 }
+
+    /// Makes the sound for a slot, on a thread of its own: take as long and allocate as much as it
+    /// needs. It runs for every slot before the plugin plays, when somebody picks a file for it, and
+    /// when the plugin asks with [[Block.prepare]]. `file` is what was picked, at the file's own rate.
+    ///
+    /// Resample it, cut it up, or ignore it and work something out from `params`. Left alone, the
+    /// slot holds the file.
+    fn prepare(setup: Setup, slot: u64, params: P, move file: Option<Sound>) -> Sound { move file ?? Sound.silent() }
+
+    /// Whether a slot has to be made again now that the parameters went from `was`, which it was last
+    /// made with, to `now`. Then [[Plugin.prepare]] runs without anybody asking:
+    ///
+    /// ```blood
+    /// fn remakes(slot: u64, was: Params, now: Params) -> bool { was.size != now.size || was.reverse != now.reverse }
+    /// ```
+    fn remakes(slot: u64, was: P, now: P) -> bool { false }
+
+    /// What the window sees of the sound in a slot, in [[panel.Ui.picture]]: any numbers, as many as you
+    /// like. Left alone, it's the loudest sample in each of 256 pieces. This too runs in the background.
+    fn picture(slot: u64, sound: Sound) -> Vec<f32> { sound.overview() }
+
+    /// Settings that come with it, which hosts and [[panel.Ui.presets]] list: see [[Preset]].
+    fn presets() -> Vec<Preset> { [] }
+
+    /// How many frames late the output is. Hosts delay everything else to match. It's asked once,
+    /// after `new`.
+    fn latency(plugin: Self) -> u32 { 0 }
+
+    /// How long it goes on after the input ends. It may change while playing.
+    fn tail(plugin: Self) -> Tail { .None }
+}

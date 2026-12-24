@@ -1,0 +1,183 @@
+/// Ripple: echoes for notes instead of sound. Each repeat can be softer, higher, luckier, and put
+/// back into a key.
+namespace ripple
+
+pub type Repeats = u32 where self >= 1 && self <= 12
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Gate = f32 where self >= 0.05 && self <= 1.0
+pub type Climb = i32 where self >= -12 && self <= 12
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Scale { @vst.Choice(name: "Any note") Any, Major, Minor, Dorian, Pentatonic }
+@derive(Copy, Eq, vst.Choice)
+pub enum Root {
+    C, @vst.Choice(name: "C#") Cs, D, @vst.Choice(name: "D#") Ds, E, F, @vst.Choice(name: "F#") Fs, G, @vst.Choice(name: "G#") Gs, A
+    @vst.Choice(name: "A#") As, B
+}
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    time: vst.Length = .EighthDotted
+    repeats: Repeats = Repeats(5)
+    /// How much of its loudness each repeat keeps.
+    @vst.Params(default: "75 %")
+    keep: Percent
+    /// How far each repeat moves, in semitones.
+    climb: Climb = Climb(0)
+    scale: Scale = .Any
+    root: Root = .C
+    @vst.Params(default: "50 %")
+    gate: Gate
+    /// How likely each repeat is.
+    @vst.Params(default: "100 %")
+    chance: Percent
+    dry: bool = true
+}
+
+@derive(Copy, vst.Choice)
+pub enum Meter { Waiting }
+/// How hard each of the last notes was, one meter for each key.
+priv const KEYS_AT: u64 = 4
+priv const KEYS: u64 = 88
+priv const LOWEST: u64 = 21
+
+@derive(Copy)
+priv struct Later { at: i64, note: u8, velocity: f32, channel: u8 }
+priv const MOST: u64 = 768
+
+@derive(vst.Prove)
+pub struct Ripple {
+    params: Params
+    /// Repeats to come, the earliest last. `at` counts frames from the start of the next block.
+    later: Vec<Later>
+    /// Which keys are really down, where a repeat would only get in the way.
+    down: Vec<bool>
+    dice: dsp.Noise
+    glow: Vec<f32>
+}
+
+/// The nearest note at or below `note` that is in the key.
+priv fn Scale.fit(s: Scale, root: u64, note: i32) -> i32 {
+    let steps: [bool; 12] = match s {
+        .Any => return note
+        .Major => [true, false, true, false, true, true, false, true, false, true, false, true]
+        .Minor => [true, false, true, true, false, true, false, true, true, false, true, false]
+        .Dorian => [true, false, true, true, false, true, false, true, false, true, true, false]
+        .Pentatonic => [true, false, false, true, false, true, false, true, false, false, true, false]
+    }
+    let n = note
+    while !steps[((n + 120 - root.to_i32()) % 12).to_u64()] { n -= 1 }
+    n
+}
+
+/// Puts a repeat where it belongs, or drops it if there are too many.
+priv fn Ripple.plan(mut r: Ripple, l: Later) {
+    if r.later.len() >= MOST { return }
+    r.later.push(l)
+    let i = r.later.len() - 1
+    while i > 0 && r.later[i - 1].at < l.at {
+        r.later[i] = r.later[i - 1]
+        i -= 1
+    }
+    r.later[i] = l
+}
+
+impl vst.Plugin<Params> for Ripple {
+    fn info() -> vst.Info { vst.Info { name: "Ripple", vendor: "Sidestreet", takes_notes: true, sends_notes: true } }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        Ripple {
+            params, later: Vec.with_capacity(MOST + 1), down: Vec.filled(128, false), dice: dsp.Noise.new(77), glow: Vec.filled(KEYS, 0.0)
+        }
+    }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        match event {
+            .NoteOn { note, velocity, channel, .. } => {
+                let p = plugin.params
+                let gap = io.transport().seconds(p.time.beats()).to_f64() * io.rate().to_f64()
+                let n = note.to_u64()
+                if p.dry { io.send(0, event); plugin.down[n] = true }
+                if n >= LOWEST && n < LOWEST + KEYS { plugin.glow[n - LOWEST] = velocity }
+                let loud = velocity
+                for k in 1..=p.repeats.to_u64() {
+                    loud *= p.keep
+                    // Rolled whether it's needed or not, so that one setting doesn't change another's luck.
+                    let lucky = plugin.dice.next() * 0.5 + 0.5 <= p.chance
+                    let to = p.scale.fit(vst.Choice.index(p.root), note.to_i32() + p.climb * k.to_i32())
+                    if !lucky || loud < 0.01 || to < 0 || to > 127 { continue }
+                    plugin.plan(Later { at: (gap * k.to_f64() + 0.5).to_i64(), note: to.to_u8(), velocity: loud, channel })
+                }
+            }
+            .NoteOff { note, .. } => if plugin.params.dry || plugin.down[note.to_u64()] { io.send(0, event); plugin.down[note.to_u64()] = false }
+            _ => io.send(0, event)
+        }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let lasts = io.frames_in(p.time.beats() * p.gate.to_f64())
+        let frames = io.frames().to_i64()
+        while plugin.later.len() > 0 {
+            let l = plugin.later[plugin.later.len() - 1]
+            if l.at >= frames { break }
+            let _ = plugin.later.pop() ?? break
+            let n = l.note.to_u64()
+            if plugin.down[n] { continue }
+            io.play(l.at.to_u64(), vst.Note { note: l.note, velocity: l.velocity, channel: l.channel, lasts })
+            if n >= LOWEST && n < LOWEST + KEYS { plugin.glow[n - LOWEST] = l.velocity }
+        }
+        for l in mut plugin.later { l.at -= frames }
+
+        let fade = dsp.keep_for(io.rate(), 0.25)
+        let faded = dsp.exp2(dsp.log2(fade) * io.frames().to_f32())
+        for k in 0..KEYS { plugin.glow[k] *= faded; io.meter_at(KEYS_AT + k, plugin.glow[k]) }
+        io.meter(Meter.Waiting, plugin.later.len().to_f32())
+    }
+}
+
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 640, height: 300 } }
+    fn new() -> Self { Face {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.light(0x2F7DE1)
+        let area = ui.area().inset(12.0)
+        let head = area.cut_top(26.0)
+        ui.text(head, 16.0, .Left, ui.theme.text, "Ripple")
+        ui.text(head, 11.0, .Right, ui.theme.dim, "${ui.level(Meter.Waiting).to_u64()} to come")
+
+        // The repeats to be: each further right, softer, and higher or lower.
+        let graph = area.cut_top(92.0)
+        ui.card(graph)
+        let g = graph.inset(10.0)
+        let n = ui.value(Params.Id.Repeats)
+        let loud: f32 = 1.0
+        for k in 0..=n.to_u64() {
+            let x = g.x + 10.0 + (g.width - 20.0) * k.to_f32() / 12.0
+            let y = g.center().y - ui.value(Params.Id.Climb) * k.to_f32() / 144.0 * g.height * 0.45
+            ui.canvas.disc(panel.Point { x, y }, 2.0 + 10.0 * loud, ui.theme.accent.fade(if k == 0 { 1.0 } else { 0.25 + 0.5 * ui.value(Params.Id.Chance) }))
+            loud *= ui.value(Params.Id.Keep)
+        }
+        let _ = area.cut_top(6.0)
+        let keys = area.cut_top(18.0).columns(KEYS)
+        for k in 0..KEYS {
+            let black = [false, true, false, false, true, false, true, false, false, true, false, true][k % 12]
+            let c = panel.Rect { width: keys[k].width - 1.0, ..keys[k] }
+            ui.canvas.fill(c, 1.0, (if black { ui.theme.dim } else { ui.theme.track }).mix(ui.theme.accent, ui.level_at(KEYS_AT + k).clamp(0.0, 1.0)))
+        }
+        let _ = area.cut_top(6.0)
+        ui.card(area)
+        let rest = area.inset(8.0)
+        let lists = rest.cut_left(210.0).rows(3)
+        ui.menu(lists[0].inset(2.0), Params.Id.Time)
+        let key = lists[1].columns(2)
+        ui.menu(key[0].inset(2.0), Params.Id.Root)
+        ui.menu(key[1].inset(2.0), Params.Id.Scale)
+        ui.toggle(lists[2].inset(2.0), Params.Id.Dry)
+        let knobs = rest.columns(5)
+        let ids = [Params.Id.Repeats, Params.Id.Keep, Params.Id.Climb, Params.Id.Gate, Params.Id.Chance]
+        for k in 0..5 { ui.knob(knobs[k].inset(3.0), ids[k]) }
+    }
+}

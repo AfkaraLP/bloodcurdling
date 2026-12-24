@@ -1,0 +1,327 @@
+/// Kit: six drums made from scratch, and a pattern of sixteen steps that follows the song. The
+/// pattern can go out as notes too, to play something else along.
+namespace kit
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Both = f32 where self >= -1.0 && self <= 1.0
+pub type Tune = i32 where self >= -24 && self <= 24
+pub type Decay = f32 where self >= 0.02 && self <= 3.0
+pub type Level = f32 where self >= -40.0 && self <= 6.0
+pub type Swing = f32 where self >= 0.0 && self <= 0.6
+pub type Drive = f32 where self >= 0.0 && self <= 30.0
+pub type Steps = u32 where self >= 1 && self <= 16
+
+/// One place in the pattern: how hard it's hit, where 0 is not at all.
+@derive(Copy, vst.Params)
+pub struct Step {
+    @vst.Params(default: "0 %")
+    hit: Percent
+}
+
+@derive(Copy, vst.Params)
+pub struct Drum {
+    tune: Tune = Tune(0)
+    @vst.Params(default: "300 ms", curve: .Log)
+    decay: Decay
+    /// Click for the kick and the tom, snares for the snare, brightness for the rest.
+    @vst.Params(default: "50 %")
+    tone: Percent
+    @vst.Params(default: "0 %")
+    pan: Both
+    @vst.Params(default: "-6 dB")
+    level: Level
+    mute: bool = false
+    steps: [Step; 16]
+}
+
+priv const DRUMS: u64 = 6
+priv const NAMES: [str; 6] = ["Kick", "Snare", "Clap", "Closed", "Open", "Tom"]
+/// Where General MIDI has them.
+priv const KEYS: [u8; 6] = [36, 38, 39, 42, 46, 45]
+
+/// A drum and its pattern, a character for each step: `9` is as hard as it goes.
+priv fn drum(decay: Decay, pan: Both, level: Level, pattern: str) -> Drum {
+    let d = Drum { decay, pan, level, ..vst.Params.start<Drum>() }
+    for i in 0..16 {
+        let c = pattern.byte(i)
+        if c >= '1' && c <= '9' { d.steps[i].hit = Percent((c - '0').to_f32() / 9.0) }
+    }
+    d
+}
+priv fn my_drums() -> [Drum; 6] {
+    [
+        drum(Decay(0.35), Both(0.0), Level(-3.0), "9.....7.8.......")
+        drum(Decay(0.18), Both(0.0), Level(-6.0), "....9.......9..3")
+        drum(Decay(0.22), Both(0.15), Level(-9.0), "............6...")
+        drum(Decay(0.06), Both(-0.25), Level(-12.0), "7.5.7.5.7.5.7...")
+        drum(Decay(0.4), Both(-0.25), Level(-12.0), "..............7.")
+        drum(Decay(0.3), Both(0.35), Level(-8.0), "...........5....")
+    ]
+}
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    /// Plays the pattern while the song plays.
+    pattern: bool = true
+    grid: vst.Length = .Sixteenth
+    length: Steps = Steps(16)
+    @vst.Params(default: "15 %")
+    swing: Swing
+    /// Makes no two hits quite the same.
+    @vst.Params(default: "20 %")
+    loose: Percent
+    @vst.Params(default: "6 dB")
+    drive: Drive
+    @vst.Params(default: "0 dB")
+    volume: Level
+    send: bool = false
+    drums: [Drum; 6] = my_drums()
+}
+
+@derive(Copy, vst.Choice)
+pub enum Meter { Step, Left, Right }
+/// One for each drum: how hard it was hit lately.
+priv const HITS_AT: u64 = 4
+
+/// A drum that is sounding, or not.
+@derive(Copy)
+priv struct Sound {
+    /// 1 when hit, and falling.
+    level: f32
+    /// Falls faster, for the pitch.
+    dive: f32
+    velocity: f32
+    /// Frames since it was hit.
+    age: u64
+    body: dsp.Osc
+    second: dsp.Osc
+    /// Eight squares that don't fit together: a cymbal.
+    metal: dsp.wide.Osc
+    filter: dsp.Filter
+    /// Its own, so that the drums can take turns for as many frames as they like.
+    noise: dsp.Noise
+    detune: f32
+    /// Falls to 0 when something chokes it.
+    open: f32
+}
+priv fn Sound.silent(rate: f32, seed: u64) -> Sound {
+    Sound {
+        level: 0.0, dive: 0.0, velocity: 0.0, age: 0, body: dsp.Osc.new(0.0), second: dsp.Osc.new(0.0), metal: dsp.wide.Osc.new(0.0)
+        filter: dsp.Filter.new(dsp.high_pass(1000.0, 0.7, rate)), noise: dsp.Noise.new(seed), detune: 1.0, open: 1.0
+    }
+}
+
+@derive(vst.Prove)
+pub struct Kit {
+    params: Params
+    sounds: Vec<Sound>
+    dice: dsp.Noise
+    drive: [dsp.Twice; 2]
+    amount: dsp.Smooth
+}
+
+/// Hits drum `k`, which starts it over.
+priv fn Kit.hit(mut kit: Kit, k: u64, velocity: f32) {
+    let loose = kit.params.loose
+    let (a, b) = (kit.dice.next(), kit.dice.next())
+    let s = kit.sounds[k]
+    s.level = 1.0
+    s.dive = 1.0
+    s.age = 0
+    s.open = 1.0
+    s.velocity = (velocity * (1.0 + 0.4 * loose * a)).clamp(0.0, 1.0)
+    s.detune = dsp.exp2(b * loose / 12.0)
+    s.body = dsp.Osc.new(0.0)
+    s.second = dsp.Osc.new(0.0)
+    kit.sounds[k] = s
+    // A closed hat closes the open one.
+    if k == 3 { kit.sounds[4].open = 0.999 }
+}
+
+/// Plays the drums.
+priv fn Kit.play(mut kit: Kit, mut io: vst.Block) {
+    let rate = io.rate()
+    let choke = dsp.keep_for(rate, 0.006)
+    for k in 0..DRUMS {
+        let s = kit.sounds[k]
+        if s.level == 0.0 { continue }
+        let d = kit.params.drums[k]
+        let tuned = dsp.exp2(d.tune.to_f32() / 12.0) * s.detune
+        let keep = dsp.keep_for(rate, d.decay * 0.3)
+        let fall = dsp.keep_for(rate, if k == 0 { 0.022 } else { 0.05 })
+        let gain = if d.mute { 0.0 } else { dsp.gain(d.level) * s.velocity * s.velocity }
+        let (left, right) = if io.channels() == 2 { (gain * (1.0 - d.pan).min(1.0), gain * (1.0 + d.pan).min(1.0)) } else { (gain, gain) }
+        let bright = dsp.exp2(2.0 * d.tone - 1.0)
+        match k {
+            1 => s.filter.set(dsp.high_pass(1800.0 * tuned, 0.7, rate))
+            2 => s.filter.set(dsp.band_pass(1300.0 * tuned * bright, 1.4, rate))
+            3 | 4 => s.filter.set(dsp.high_pass(7000.0 * bright, 0.9, rate))
+            _ => s.filter.set(dsp.low_pass(4000.0 * bright, 0.7, rate))
+        }
+        let ratios = std.simd.f32x8.from_array([205.3, 304.4, 369.6, 522.7, 540.0, 800.0, 1047.0, 1480.0]) * (1.5 * tuned / rate)
+        for i in 0..io.frames() {
+            let seconds = s.age.to_f32() / rate
+            let y = match k {
+                0 => {
+                    let hz = 48.0 * tuned * (1.0 + 6.0 * s.dive)
+                    let click = s.filter.next(s.noise.next()) * s.dive * s.dive * s.dive * d.tone * 0.6
+                    dsp.soft_clip(s.body.next(.Sine, hz, rate) * 1.6) * s.level + click
+                }
+                1 => {
+                    let tone = s.body.next(.Sine, 185.0 * tuned * (1.0 + 0.6 * s.dive), rate) + 0.6 * s.second.next(.Sine, 331.0 * tuned, rate)
+                    tone * s.dive * 0.7 * (1.2 - d.tone) + s.filter.next(s.noise.next()) * s.level * (0.2 + d.tone)
+                }
+                2 => {
+                    // Three hands that aren't quite together, then the room.
+                    let hands = if seconds < 0.011 { 1.0 - seconds * 70.0 } else if seconds < 0.023 { 1.0 - (seconds - 0.011) * 70.0 } else { 1.0 }
+                    s.filter.next(s.noise.next()) * s.level * hands * 2.0
+                }
+                3 | 4 => s.filter.next(dsp.wide.sum(s.metal.next(.Square, ratios)) * 0.125 + 0.15 * s.noise.next()) * s.level * s.open * 2.0
+                _ => s.body.next(.Sine, 98.0 * tuned * (1.0 + 0.9 * s.dive), rate) * s.level + s.filter.next(s.noise.next()) * s.dive * s.dive * d.tone * 0.3
+            }
+            // A drum in a clap keeps its level until the last hand.
+            if k != 2 || seconds > 0.023 { s.level *= keep }
+            s.dive *= fall
+            if s.open < 1.0 { s.open *= choke }
+            s.age += 1
+            io.add(0, i, y * left)
+            if io.channels() == 2 { io.add(1, i, y * right) }
+            // Checked here and not after the block, or how long the noise runs would depend on it.
+            if s.level * s.open < 0.000_1 { s.level = 0.0; break }
+        }
+        kit.sounds[k] = s
+    }
+}
+
+impl vst.Plugin<Params> for Kit {
+    fn info() -> vst.Info { vst.Info { name: "Kit", vendor: "Sidestreet", role: .Instrument, category: "Instrument|Drum", sends_notes: true } }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        Kit {
+            params, sounds: [Sound.silent(setup.rate, k + 1) for k in 0..6], dice: dsp.Noise.new(5), drive: [dsp.Twice.new(), dsp.Twice.new()]
+            amount: dsp.Smooth.new(setup.rate, 0.01, dsp.gain(params.drive))
+        }
+    }
+
+    fn grid(plugin: Self) -> Option<vst.Grid> {
+        let p = plugin.params
+        if p.pattern { .Some(vst.Grid { beats: p.grid.beats(), swing: p.swing }) } else { .None }
+    }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        match event {
+            .NoteOn { note, velocity, .. } => for k in 0..DRUMS { if KEYS[k] == note { plugin.hit(k, velocity) } }
+            .Step { number, .. } => {
+                let p = plugin.params
+                let place = vst.nth(number, p.length.to_u64())
+                io.meter(Meter.Step, place.to_f32())
+                for k in 0..DRUMS {
+                    let hit = p.drums[k].steps[place].hit
+                    if hit <= 0.0 { continue }
+                    plugin.hit(k, hit)
+                    if p.send && !p.drums[k].mute { io.play(0, vst.Note { note: KEYS[k], velocity: hit, channel: 9, lasts: io.frames_in(p.grid.beats() * 0.5) }) }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let frames = io.frames()
+        if !p.pattern || !io.transport().playing { io.meter(Meter.Step, -1.0) }
+        plugin.play(mut io)
+        for k in 0..DRUMS { io.peak_at(HITS_AT + k, plugin.sounds[k].level * plugin.sounds[k].open * plugin.sounds[k].velocity) }
+
+        let volume = dsp.gain(p.volume)
+        let target = dsp.gain(p.drive)
+        for i in 0..frames {
+            let push = plugin.amount.next(target)
+            // Takes back half of what it adds.
+            let back = 1.0 / push.sqrt()
+            for ch in 0..io.channels() {
+                let y = plugin.drive[ch].next(io.get(ch, i)) { x => dsp.soft_clip(x * push) * back } * volume
+                io.set(ch, i, y)
+                io.peak_at(1 + ch, y.abs())
+            }
+        }
+    }
+
+    fn latency(plugin: Self) -> u32 { plugin.drive[0].latency() }
+}
+
+@derive(Copy)
+pub struct Face { chosen: u64, brush: f32 }
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 760, height: 420 } }
+    fn new() -> Self { Face { chosen: 0, brush: 0.0 } }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0xFF6B6B)
+        let area = ui.area().inset(12.0)
+        let head = area.cut_top(26.0)
+        ui.text(head, 16.0, .Left, ui.theme.text, "Kit")
+        ui.text(head, 11.0, .Right, ui.theme.dim, "Press high in a cell for a hard hit, and paint. Press a hit to rub out")
+
+        let grid = area.cut_top(216.0)
+        ui.card(grid)
+        let g = grid.inset(8.0)
+        let names = g.cut_left(70.0).rows(DRUMS)
+        let rows = g.rows(DRUMS)
+        let now = ui.level(Meter.Step)
+        let length = ui.value(Params.Id.Length).to_u64()
+
+        if ui.drag("paint", g) is .Some(d) {
+            let column = std.num.min((d.x * 16.0).to_u64(), 15)
+            let down = (1.0 - d.y) * DRUMS.to_f32()
+            let row = std.num.min(down.to_u64(), DRUMS - 1)
+            let id = vst.at(Params.Id.Drums, row, vst.at(Drum.Id.Steps, column, Step.Id.Hit))
+            if d.started { face.brush = if ui.value(id) > 0.0 { 0.0 } else { (1.15 - (down - row.to_f32())).clamp(0.2, 1.0) }; face.chosen = row }
+            ui.set(id, face.brush)
+        }
+        for k in 0..DRUMS {
+            if ui.clicked_nth("name", k, names[k]) { face.chosen = k }
+            let mine = face.chosen == k
+            let lit = ui.level_at(HITS_AT + k)
+            let tag = names[k].inset(2.0)
+            ui.canvas.fill(tag, 5.0, ui.theme.track.mix(ui.theme.accent, lit.clamp(0.0, 1.0) * 0.8))
+            ui.text(tag, 12.0, .Center, if mine { ui.theme.text } else { ui.theme.dim }, NAMES[k])
+            let cells = rows[k].columns(16)
+            for i in 0..16 {
+                let c = cells[i].inset(2.0)
+                let hit = ui.value(vst.at(Params.Id.Drums, k, vst.at(Drum.Id.Steps, i, Step.Id.Hit)))
+                let faded: f32 = if i < length { 1.0 } else { 0.3 }
+                ui.canvas.fill(c, 4.0, ui.theme.track.fade((if i % 4 == 0 { 0.9 } else { 0.5 }) * faded))
+                if hit > 0.0 { ui.canvas.fill(panel.rect(c.x, c.y + c.height * (1.0 - hit), c.width, c.height * hit), 4.0, ui.theme.accent.fade(faded)) }
+                if i.to_f32() == now { ui.canvas.stroke(c, 4.0, 1.5, ui.theme.text) }
+            }
+        }
+
+        let _ = area.cut_top(8.0)
+        let common = area.cut_right(330.0)
+        let _ = area.cut_right(8.0)
+        ui.card(area)
+        ui.card(common)
+        let own = area.inset(8.0)
+        let top = own.cut_top(26.0)
+        let wipe = top.cut_right(60.0)
+        ui.text(top, 13.0, .Left, ui.theme.accent, NAMES[face.chosen])
+        ui.canvas.fill(wipe.inset(2.0), 5.0, ui.theme.track)
+        ui.text(wipe, 11.0, .Center, ui.theme.text, "Clear")
+        if ui.clicked("wipe", wipe) { for i in 0..16 { ui.set(vst.at(Params.Id.Drums, face.chosen, vst.at(Drum.Id.Steps, i, Step.Id.Hit)), 0.0) } }
+        let ids = [Drum.Id.Tune, Drum.Id.Decay, Drum.Id.Tone, Drum.Id.Pan, Drum.Id.Level, Drum.Id.Mute]
+        let cells = own.columns(6)
+        for k in 0..6 { ui.control(cells[k].inset(3.0), vst.at(Params.Id.Drums, face.chosen, ids[k])) }
+
+        let rest = common.inset(8.0)
+        let switches = rest.cut_top(30.0).columns(3)
+        ui.toggle(switches[0].inset(2.0), Params.Id.Pattern)
+        ui.menu(switches[1].inset(2.0), Params.Id.Grid)
+        ui.toggle(switches[2].inset(2.0), Params.Id.Send)
+        let bars = rest.cut_right(18.0)
+        ui.meter(bars.cut_left(7.0), Meter.Left, 0.0, 1.0)
+        ui.meter(bars.cut_right(7.0), Meter.Right, 0.0, 1.0)
+        let knobs = rest.columns(5)
+        let ids = [Params.Id.Length, Params.Id.Swing, Params.Id.Loose, Params.Id.Drive, Params.Id.Volume]
+        for k in 0..5 { ui.knob(knobs[k].inset(3.0), ids[k]) }
+    }
+}

@@ -1,0 +1,184 @@
+/// The plugin's window, drawn with whatever you like.
+///
+/// The framework needs five things from an editor and doesn't care how they're done. They arrive
+/// through the same export as everything else, where any capability can be provided:
+///
+/// ```blood
+/// @export("vst_plugin")
+/// pub fn plugin(call: vst.Call) -> u64 {
+///     if call.editor() is .Some(ask) { return provide { MyToolkit } { my_editor(ask) } }
+///     vst.answer(Drive_PROVEN, call)
+/// }
+///
+/// fn my_editor(ask: vst.Ask) -> u64 needs { MyToolkit } {
+///     match ask {
+///         .Size => vst.window(480, 300)
+///         .Open { parent, link, .. } => std.hot.box_new(MyWindow.open(parent, link))
+///         .Tick { view } => { std.hot.with_box_mut<MyWindow, ()>(view) { w => w.tick() }; 0 }
+///         .Resize { view, width, height } => 0
+///         .Close { view } => { std.hot.box_into_inner<MyWindow>(view).close(); 0 }
+///     }
+/// }
+/// ```
+///
+/// The `panel` package is a ready-made one.
+namespace vst
+
+/// The host's window, which the editor's goes inside.
+@derive(Copy)
+pub enum Parent { X11 { window: u32 } }
+
+/// What an editor is asked to do. Always on the host's main thread.
+@derive(Copy)
+pub enum Ask {
+    /// Answer with [[window]], or 0 for no editor.
+    Size
+    /// Create the window inside `parent`, and answer with a handle to it. Not 0: that says it failed.
+    Open { parent: Parent, link: Link, width: u32, height: u32 }
+    /// About 60 times a second: handle input and draw. `view` is what `Open` answered.
+    Tick { view: u64 }
+    /// The host changed the size. Only after a [[resizable_window]].
+    Resize { view: u64, width: u32, height: u32 }
+    Close { view: u64 }
+}
+
+/// The answer to [[Ask.Size]]: a window that keeps its size.
+pub fn window(width: u32, height: u32) -> u64 { width.to_u64() | (height.to_u64() << 20) }
+/// A window the user can stretch.
+pub fn resizable_window(width: u32, height: u32) -> u64 { window(width, height) | (1 << 40) }
+
+/// Reads back what [[window]] packed: the width, the height, and whether it can stretch.
+pub fn window_size(answer: u64) -> (u32, u32, bool) { ((answer & 0xFFFFF).to_u32(), ((answer >> 20) & 0xFFFFF).to_u32(), answer >> 40 == 1) }
+
+priv const OP_SIZE: u32 = 16
+priv const OP_OPEN: u32 = 17
+priv const OP_TICK: u32 = 18
+priv const OP_RESIZE: u32 = 19
+priv const OP_CLOSE: u32 = 20
+
+/// What an editor is being asked, or `None` if `call` is about sound.
+pub fn Call.editor(call: Call) -> Option<Ask> {
+    let (width, height, _) = window_size(call.c)
+    match call.op {
+        16 => .Some(.Size)
+        17 => .Some(.Open { parent: .X11 { window: call.a.to_u32() }, link: Link { desk: call.b }, width, height })
+        18 => .Some(.Tick { view: call.a })
+        19 => .Some(.Resize { view: call.a, width, height })
+        20 => .Some(.Close { view: call.a })
+        _ => .None
+    }
+}
+
+/// The [[Call]] that asks an editor `ask`.
+pub fn Call.edit(plugin: u32, ask: Ask) -> Call {
+    let blank = Call { plugin, op: OP_SIZE, a: 0, b: 0, c: 0, rate: 0.0, flags: 0 }
+    match ask {
+        .Size => blank
+        .Open { parent, link, width, height } => {
+            let .X11 { window: w } = parent
+            Call { op: OP_OPEN, a: w.to_u64(), b: link.desk, c: window(width, height), ..blank }
+        }
+        .Tick { view } => Call { op: OP_TICK, a: view, ..blank }
+        .Resize { view, width, height } => Call { op: OP_RESIZE, a: view, c: window(width, height), ..blank }
+        .Close { view } => Call { op: OP_CLOSE, a: view, ..blank }
+    }
+}
+
+/// Something the user did to a parameter, on its way to the host.
+@derive(Copy, Eq)
+pub enum Edit { Begin { id: u32 }, Set { id: u32, normal: f64 }, End { id: u32 } }
+
+/// What a [[Link]] points at.
+pub linear struct Desk {
+    pub board: std.sync.Shared<Board>
+    pub specs: Vec<ParamSpec>
+    pub edits: Vec<Edit>
+}
+
+/// An editor's way to the plugin: reads parameters and meters, and changes parameters as the user
+/// drags. It needs no capability, can be copied anywhere, and works while the window is open.
+///
+/// Wrap every drag in [[Link.begin]] and [[Link.end]], so the host records one move and not hundreds.
+@derive(Copy)
+pub struct Link { priv desk: u64 }
+
+pub fn Link.of(move d: Desk) -> Link {
+    match move std.hot.try_box_new<Desk>(move d) {
+        .Ok(desk) => Link { desk }
+        .Err(d) => { d.close(); Link { desk: 0 } }
+    }
+}
+pub fn Desk.new(move board: std.sync.Shared<Board>, specs: [ParamSpec]) -> Desk {
+    Desk { board: move board, specs: [s.clone() for s in specs], edits: [] }
+}
+pub fn Desk.close(move d: Desk) {
+    let Desk { board, .. } = move d
+    board.release()
+}
+/// Takes the edits the user made since the last time.
+pub fn Link.take_edits(l: Link) -> Vec<Edit> { std.hot.with_box_mut<Desk, Vec<Edit>>(l.desk) { d => std.mem.take(mut d.edits) } }
+pub fn Link.close(l: Link) { if move std.hot.try_box_into_inner<Desk>(l.desk) is .Some(d) { d.close() } }
+
+/// How many parameters there are. The functions below that end in `_at` take a place from 0.
+pub fn Link.count(l: Link) -> u64 { std.hot.with_box<Desk, u64>(l.desk) { d => d.specs.len() } }
+pub fn Link.spec_at(l: Link, index: u64) -> ParamSpec { std.hot.with_box<Desk, ParamSpec>(l.desk) { d => d.specs[index].clone() } }
+/// From 0 to 1, as far as a knob has turned.
+pub fn Link.normal_at(l: Link, index: u64) -> f64 { std.hot.with_box<Desk, f64>(l.desk) { d => d.board.with { b => b.get(index) } } }
+pub fn Link.begin_at(l: Link, index: u64) { std.hot.with_box_mut<Desk, ()>(l.desk) { d => d.edits.push(.Begin { id: d.specs[index].id }) } }
+pub fn Link.end_at(l: Link, index: u64) { std.hot.with_box_mut<Desk, ()>(l.desk) { d => d.edits.push(.End { id: d.specs[index].id }) } }
+pub fn Link.meter_at(l: Link, index: u64) -> f32 { std.hot.with_box<Desk, f32>(l.desk) { d => d.board.with { b => b.meter(index) } } }
+/// Moves a parameter to `normal`, snapped to the values it has.
+pub fn Link.set_normal_at(l: Link, index: u64, normal: f64) {
+    std.hot.with_box_mut<Desk, ()>(l.desk) { d =>
+        let x = d.specs[index].normal(d.specs[index].plain(normal))
+        d.board.with { b => b.set(index, x) }
+        d.edits.push(.Set { id: d.specs[index].id, normal: x })
+    }
+}
+
+/// A parameter's value in its own unit: `link.get(Params.Id.Cutoff)` in hertz.
+pub fn Link.get<I: ParamId>(l: Link, id: I) -> f32 {
+    let i = ParamId.index(id)
+    l.spec_at(i).plain(l.normal_at(i))
+}
+/// The value as the host writes it, such as `1.50 kHz`.
+pub fn Link.show<I: ParamId>(l: Link, id: I) -> str {
+    let i = ParamId.index(id)
+    let s = l.spec_at(i)
+    s.show(s.plain(l.normal_at(i)))
+}
+pub fn Link.begin<I: ParamId>(l: Link, id: I) { l.begin_at(ParamId.index(id)) }
+pub fn Link.end<I: ParamId>(l: Link, id: I) { l.end_at(ParamId.index(id)) }
+/// Moves a parameter, in its own unit.
+pub fn Link.set<I: ParamId>(l: Link, id: I, plain: f32) {
+    let i = ParamId.index(id)
+    l.set_normal_at(i, l.spec_at(i).normal(plain))
+}
+/// What `process` last wrote with [[Block.meter]].
+pub fn Link.meter<M: Choice>(l: Link, meter: M) -> f32 { l.meter_at(Choice.index(meter)) }
+/// One of the numbers the plugin keeps: see [[Kept]].
+pub fn Link.kept(l: Link, index: u64) -> f32 { std.hot.with_box<Desk, f32>(l.desk) { d => d.board.with { b => b.kept(index) } } }
+pub fn Link.keep(l: Link, index: u64, x: f32) { std.hot.with_box<Desk, ()>(l.desk) { d => d.board.with { b => b.keep(index, x) } } }
+/// How many there are, and their limits.
+pub fn Link.keeps(l: Link) -> Kept { std.hot.with_box<Desk, Kept>(l.desk) { d => d.board.with { b => b.limits() } } }
+/// Another number whenever any of them has changed.
+pub fn Link.kept_version(l: Link) -> u64 { std.hot.with_box<Desk, u64>(l.desk) { d => d.board.with { b => b.kept_version() } } }
+/// Whether the host still has to hear that they changed.
+pub fn Link.take_unsaved(l: Link) -> bool { std.hot.with_box<Desk, bool>(l.desk) { d => d.board.with { b => b.take_unsaved() } } }
+/// Picks a WAV file for one of the plugin's [[Info.sounds]], and `""` for none. The host saves the path
+/// with the song.
+pub fn Link.choose(l: Link, slot: u64, path: str) { std.hot.with_box<Desk, ()>(l.desk) { d => d.board.with { b => b.depot.choose(slot, path); b.touch_kept() } } }
+pub fn Link.path(l: Link, slot: u64) -> str { std.hot.with_box<Desk, str>(l.desk) { d => d.board.with { b => b.depot.path(slot) } } }
+pub fn Link.file_state(l: Link, slot: u64) -> FileState { std.hot.with_box<Desk, FileState>(l.desk) { d => d.board.with { b => b.depot.state(slot) } } }
+/// What the plugin's [[Plugin.picture]] says of a slot's sound.
+pub fn Link.picture(l: Link, slot: u64) -> Vec<f32> { std.hot.with_box<Desk, Vec<f32>>(l.desk) { d => d.board.with { b => b.depot.picture(slot) } } }
+pub fn Link.sounds(l: Link) -> u64 { std.hot.with_box<Desk, u64>(l.desk) { d => d.board.with { b => b.depot.count() } } }
+/// Another number whenever a file, its state or a sound's looks changed.
+pub fn Link.sounds_version(l: Link) -> u64 { std.hot.with_box<Desk, u64>(l.desk) { d => d.board.with { b => b.depot.version() } } }
+/// Plays a note, as if it came from the host. End it with [[Link.release]].
+pub fn Link.press(l: Link, note: u8, velocity: f32) { let _ = std.hot.with_box<Desk, bool>(l.desk) { d => d.board.with { b => b.put_key(note, velocity.max(0.01).min(1.0)) } } }
+pub fn Link.release(l: Link, note: u8) { let _ = std.hot.with_box<Desk, bool>(l.desk) { d => d.board.with { b => b.put_key(note, 0.0) } } }
+/// The sample rate the host plays at.
+pub fn Link.rate(l: Link) -> f32 { std.hot.with_box<Desk, f32>(l.desk) { d => d.board.with { b => b.rate() } } }
+/// The song's tempo and position.
+pub fn Link.transport(l: Link) -> Transport { std.hot.with_box<Desk, Transport>(l.desk) { d => d.board.with { b => b.transport() } } }

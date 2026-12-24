@@ -1,0 +1,62 @@
+/// Sound from a moment ago.
+namespace dsp
+
+/// Remembers the last stretch of one channel.
+pub struct Delay { priv past: Vec<f32>, priv at: u64, priv mask: u64 }
+
+/// Room for `seconds`, silent at first.
+pub fn Delay.new(rate: f32, seconds: f32) -> Delay {
+    let want = (rate * seconds).max(1.0).ceil().to_u64() + 4
+    let size: u64 = 1
+    while size < want { size *= 2 }
+    Delay { past: Vec.filled(size, 0.0), at: 0, mask: size - 1 }
+}
+@inline
+pub fn Delay.push(mut d: Delay, x: f32) {
+    d.at = (d.at + 1) & d.mask
+    d.past[d.at] = x
+}
+/// Forgets everything, for a voice that starts a new note.
+pub fn Delay.clear(mut d: Delay) { for x in mut d.past { x = 0.0 } }
+/// The sample pushed `frames` ago: 0 is the last one. Longer than there's room for reads the oldest.
+@inline
+pub fn Delay.ago(d: Delay, frames: u64) -> f32 { d.past[(d.at + d.mask + 1 - std.num.min(frames, d.mask)) & d.mask] }
+/// The same between samples, for a delay that glides. Move `frames` smoothly ([[Smooth]]): a jump
+/// clicks. For a flanger, `push` first and read from 0 up.
+@inline
+pub fn Delay.read(d: Delay, frames: f32) -> f32 {
+    if !(frames > 1.0) { return mix(d.ago(0), d.ago(1), frames.max(0.0)) }
+    let t = frames.min((d.mask - 3).to_f32())
+    let i = t.to_u64()
+    d.between(i, t - i.to_f32())
+}
+/// The same for long delays that glide, together with [[Glide]]. An `f32` can only tell hundredths of
+/// a frame apart two seconds back, which is heard as a faint noise.
+@inline
+pub fn Delay.read_far(d: Delay, frames: f64) -> f32 {
+    if !(frames > 1.0) { return d.read(frames.to_f32()) }
+    let t = frames.min((d.mask - 3).to_f64())
+    let i = t.to_u64()
+    d.between(i, (t - i.to_f64()).to_f32())
+}
+@inline
+priv fn Delay.between(d: Delay, i: u64, f: f32) -> f32 {
+    // A cubic through the four samples around it.
+    let (a, b, c, e) = (d.ago(i - 1), d.ago(i), d.ago(i + 1), d.ago(i + 2))
+    let slope = 0.5 * (c - a)
+    let bend = a - 2.5 * b + 2.0 * c - 0.5 * e
+    let twist = 0.5 * (e - a) + 1.5 * (b - c)
+    ((twist * f + bend) * f + slope) * f + b
+}
+
+/// [[Smooth]] for how far back a delay reads: `delay.read_far(glide.next(seconds * rate))`.
+@derive(Copy)
+pub struct Glide { priv now: f64, priv keep: f64 }
+pub fn Glide.new(rate: f32, seconds: f32, start: f32) -> Glide { Glide { now: start.to_f64(), keep: keep_for(rate, seconds).to_f64() } }
+@inline
+pub fn Glide.next(mut g: Glide, target: f32) -> f64 {
+    let goal = target.to_f64()
+    g.now = goal + (g.now - goal) * g.keep
+    if (g.now - goal).abs() < 0.000_1 { g.now = goal }
+    g.now
+}

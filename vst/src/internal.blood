@@ -1,0 +1,59 @@
+/// What derived code calls. Nothing here is meant to be written by hand.
+namespace vst.internal
+
+priv fn spec(key: str, name: str, unit: vst.Unit, curve: vst.Curve, kind: vst.Kind, min: f32, max: f32, default: f32) -> vst.ParamSpec {
+    vst.ParamSpec { id: vst.param_id(key), key: key.clone(), name: name.clone(), short: name.clone(), unit, curve, kind, min, max, default, labels: [] }
+}
+
+pub fn number(key: str, name: str, unit: vst.Unit, curve: vst.Curve, min: f32, max: f32, default: f32) -> vst.ParamSpec {
+    spec(key, name, unit, curve, .Continuous, min, max, default)
+}
+pub fn whole(key: str, name: str, unit: vst.Unit, min: f32, max: f32, default: u32) -> vst.ParamSpec {
+    spec(key, name, unit, .Linear, .Stepped, min, max, default.to_f32())
+}
+pub fn signed(key: str, name: str, unit: vst.Unit, min: f32, max: f32, default: i32) -> vst.ParamSpec {
+    spec(key, name, unit, .Linear, .Stepped, min, max, default.to_f32())
+}
+pub fn toggle(key: str, name: str, default: bool) -> vst.ParamSpec {
+    spec(key, name, .None, .Linear, .Toggle, 0.0, 1.0, if default { 1.0 } else { 0.0 })
+}
+pub fn choice(key: str, name: str, default: u64, labels: Vec<str>) -> vst.ParamSpec {
+    vst.ParamSpec { labels: labels.clone(), ..spec(key, name, .None, .Linear, .Choice, 0.0, (labels.len() - 1).to_f32(), default.to_f32()) }
+}
+/// Which value of a list `plain` stands for.
+@inline
+pub fn pick(plain: f32) -> u64 { plain.to_u64() }
+
+/// The specs of copy `nth` of a group, counted from 1, or of a group on its own if it's 0. The name
+/// says which copy it is if it's `numbered`.
+pub fn group(key: str, name: str, nth: u64, numbered: bool, move specs: Vec<vst.ParamSpec>, start: Vec<f32>) -> Vec<vst.ParamSpec> {
+    let which: str = if nth == 0 { "" } else { "$nth" }
+    let whose: str = if numbered { "$name $nth" } else { name.clone() }
+    for i in 0..specs.len() {
+        specs[i].key = "$key$which.${specs[i].key}"
+        // The only one in its group goes by the group's name.
+        if specs[i].short == "" { specs[i].short = whose.clone() }
+        specs[i].name = if specs[i].name == "" { whose.clone() } else { "$whose ${specs[i].name}" }
+        specs[i].id = vst.param_id(specs[i].key)
+        specs[i].default = start[i]
+    }
+    specs
+}
+pub fn join(parts: Vec<Vec<vst.ParamSpec>>) -> Vec<vst.ParamSpec> {
+    let out: Vec<vst.ParamSpec> = []
+    for p in parts { for s in p { out.push(s.clone()) } }
+    out
+}
+pub fn join_plain(parts: Vec<Vec<f32>>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for p in parts { for x in p { out.push(x) } }
+    out
+}
+@inline pub fn part(plain: [f32], from: u64, to: u64) -> [f32] { plain[from..to] }
+pub fn of_number(x: f32) -> Vec<f32> { [x] }
+pub fn of_whole(x: u32) -> Vec<f32> { [x.to_f32()] }
+pub fn of_signed(x: i32) -> Vec<f32> { [x.to_f32()] }
+/// The whole number nearest to `x`.
+@inline pub fn to_signed(x: f32) -> i32 { std.f32.to_i32((x + 0.5).floor()) }
+pub fn of_toggle(x: bool) -> Vec<f32> { [if x { 1.0 } else { 0.0 }] }
+pub fn of_choice(x: u64) -> Vec<f32> { [x.to_f32()] }

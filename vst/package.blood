@@ -1,0 +1,6 @@
+Package {
+    name: "vst"
+    src: "src"
+    caps: []
+    ffi: Ffi { symbols: ["vst_*", "malloc", "calloc", "free", "memcpy", "memset", "memmove", "blood_last_trap_*", "strlen", "write", "fegetenv", "fesetenv", "pthread_create", "pthread_join", "usleep", "fopen", "fread", "fclose", "@indirect"], linux: Link { libs: ["m"] } }
+}

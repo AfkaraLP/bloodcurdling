@@ -1,0 +1,232 @@
+/// What the audio thread and the rest of the plugin share: numbers, and nothing that can block.
+namespace vst
+
+/// The current value of every parameter and meter. Every access is one atomic load or store.
+pub struct Board {
+    priv values: Vec<std.sync.Atomic<u64>>
+    priv meters: Vec<std.sync.Atomic<u64>>
+    /// 1 for a meter somebody has looked at since the audio thread last asked.
+    priv seen: Vec<std.sync.Atomic<u64>>
+    priv tail: std.sync.Atomic<u64>
+    /// The tempo, the beat, the bar, the meter and whether it's playing.
+    priv song: Vec<std.sync.Atomic<u64>>
+    /// What the plugin keeps, a bit for each 64 of them that the audio thread hasn't picked up, and
+    /// whether there are any such bits.
+    priv limits: Kept
+    priv first: Vec<f32>
+    priv kept: Vec<std.sync.Atomic<u64>>
+    priv news: Vec<std.sync.Atomic<u64>>
+    priv any_news: std.sync.Atomic<u64>
+    /// Counts changes, for a window to notice them, and whether the host has heard of the last ones.
+    priv version: std.sync.Atomic<u64>
+    priv unsaved: std.sync.Atomic<u64>
+    /// Notes played in the window, on their way to the audio thread: a ring with one writer and one
+    /// reader. `keys_in` counts what was put in, `keys_out` what was taken out.
+    priv keys: Vec<std.sync.Atomic<u64>>
+    priv keys_in: std.sync.Atomic<u64>
+    priv keys_out: std.sync.Atomic<u64>
+    priv bypass: std.sync.Atomic<u64>
+    /// How many windows are open.
+    priv windows: std.sync.Atomic<u64>
+    /// The sample rate, as an f32's bits.
+    priv rate: std.sync.Atomic<u64>
+    /// Set when values change behind the audio thread's back, as when a session loads.
+    priv stale: std.sync.Atomic<u64>
+    /// Why the plugin stopped, as Blood's trap code. 0 while it runs.
+    priv fault: std.sync.Atomic<u64>
+    /// See [[Plugin.presets]].
+    priv presets: Vec<Ready>
+    priv preset: std.sync.Atomic<u64>
+    /// The plugin's sounds, and what they are made of.
+    pub depot: Depot
+    /// How the plugin was started: the longest block, the channels, and whether it's offline. 0 before.
+    priv shape: std.sync.Atomic<u64>
+    priv refs: std.sync.Atomic<u64>
+}
+
+priv const KEYS: u64 = 256
+
+pub fn Board.new(specs: [ParamSpec]) -> Board { Board.keeping(specs, keeps_nothing(), [], 0, []) }
+/// `first` holds one number for each that the plugin keeps.
+pub fn Board.keeping(specs: [ParamSpec], k: Kept, first: [f32], sounds: u64, move presets: Vec<Ready>) -> Board {
+    let count = first.len()
+    let b = Board {
+        values: Vec.zeroed_atomic_u64(specs.len())
+        meters: Vec.zeroed_atomic_u64(METERS)
+        seen: Vec.zeroed_atomic_u64(METERS)
+        tail: std.sync.Atomic.new(0)
+        song: Vec.zeroed_atomic_u64(5)
+        limits: Kept { count, ..k }
+        first: [x for x in first]
+        kept: Vec.zeroed_atomic_u64(count)
+        news: Vec.zeroed_atomic_u64((count + 4095) / 4096)
+        any_news: std.sync.Atomic.new(0)
+        version: std.sync.Atomic.new(0)
+        unsaved: std.sync.Atomic.new(0)
+        keys: Vec.zeroed_atomic_u64(KEYS)
+        keys_in: std.sync.Atomic.new(0)
+        keys_out: std.sync.Atomic.new(0)
+        bypass: std.sync.Atomic.new(0)
+        windows: std.sync.Atomic.new(0)
+        rate: std.sync.Atomic.new(48000.0f32.to_bits().to_u64())
+        stale: std.sync.Atomic.new(1)
+        fault: std.sync.Atomic.new(0)
+        presets: move presets, preset: std.sync.Atomic.new(0), depot: Depot.new(sounds)
+        shape: std.sync.Atomic.new(0)
+        refs: std.sync.Atomic.new(1)
+    }
+    for i in 0..specs.len() { b.set(i, specs[i].normal(specs[i].default)) }
+    b.set_transport(Transport {})
+    for i in 0..count { b.store_kept(i, first[i]) }
+    b
+}
+
+/// A parameter's normalized value.
+pub fn Board.get(b: Board, index: u64) -> f64 {
+    let cells = b.values.view_of()
+    std.f64.from_bits(cells[index].load(.Relaxed))
+}
+pub fn Board.set(b: Board, index: u64, normal: f64) {
+    let cells = b.values.view_of()
+    cells[index].store(normal.to_bits(), .Relaxed)
+}
+pub fn Board.all(b: Board) -> Vec<f64> { [b.get(i) for i in 0..b.values.len()] }
+pub fn Board.count(b: Board) -> u64 { b.values.len() }
+
+pub fn Board.meter(b: Board, index: u64) -> f32 {
+    let cells = b.meters.view_of()
+    let x = std.f32.from_bits(cells[index].load(.Relaxed).to_u32())
+    let seen = b.seen.view_of()
+    seen[index].store(1, .Relaxed)
+    x
+}
+/// Whether [[Board.meter]] read it since the last time this was asked.
+pub fn Board.take_seen(b: Board, index: u64) -> bool {
+    let seen = b.seen.view_of()
+    seen[index].load(.Relaxed) == 1 && seen[index].swap(0, .Relaxed) == 1
+}
+/// In frames. See [[Tail.frames]].
+pub fn Board.tail(b: Board) -> u32 { b.tail.load(.Relaxed).to_u32() }
+pub fn Board.set_tail(b: Board, frames: u32) { b.tail.store(frames.to_u64(), .Relaxed) }
+pub fn Board.set_meter(b: Board, index: u64, value: f32) {
+    let cells = b.meters.view_of()
+    cells[index].store(value.to_bits().to_u64(), .Relaxed)
+}
+
+pub fn Board.limits(b: Board) -> Kept { b.limits }
+pub fn Board.first_kept(b: Board, index: u64) -> f32 { b.first[index] }
+pub fn Board.kept(b: Board, index: u64) -> f32 {
+    let cells = b.kept.view_of()
+    std.f32.from_bits(cells[index].load(.Relaxed).to_u32())
+}
+priv fn Board.store_kept(b: Board, index: u64, x: f32) {
+    let cells = b.kept.view_of()
+    cells[index].store(b.limits.limit(x).to_bits().to_u64(), .Relaxed)
+}
+/// Changes one from the window or a session: the audio thread picks it up with its next block.
+pub fn Board.keep(b: Board, index: u64, x: f32) {
+    b.store_kept(index, x)
+    let news = b.news.view_of()
+    let _ = news[index / 4096].fetch_or(1u64 << (index / 64 % 64), .Release)
+    b.any_news.store(1, .Release)
+    b.touch_kept()
+}
+/// Notes that something kept has changed.
+pub fn Board.touch_kept(b: Board) {
+    let _ = b.version.fetch_add(1, .Release)
+    b.unsaved.store(1, .Release)
+}
+/// Has the audio thread pick up everything, as a plugin that just started has nothing.
+pub fn Board.renew_kept(b: Board) {
+    let news = b.news.view_of()
+    for w in 0..news.len() { news[w].store(std.u64.MAX, .Release) }
+    if news.len() > 0 { b.any_news.store(1, .Release) }
+}
+pub fn Board.kept_version(b: Board) -> u64 { b.version.load(.Acquire) }
+pub fn Board.take_unsaved(b: Board) -> bool { b.unsaved.load(.Relaxed) == 1 && b.unsaved.swap(0, .AcqRel) == 1 }
+/// Copies what's new into `s`, for the audio thread.
+pub fn Board.bring_kept(b: Board, mut s: Stage) {
+    if b.any_news.load(.Relaxed) == 0 || b.any_news.swap(0, .AcqRel) == 0 { return }
+    let news = b.news.view_of()
+    for w in 0..news.len() {
+        let bits = news[w].swap(0, .AcqRel)
+        if bits == 0 { continue }
+        for p in 0..64 {
+            if (bits >> p) & 1 == 0 { continue }
+            let from = (w * 64 + p) * 64
+            for i in from..std.num.min(from + 64, b.limits.count) { s.put_kept(i, b.kept(i)) }
+        }
+    }
+    s.tell_kept()
+}
+/// Copies what the plugin wrote out of `s`, for the window and the session.
+pub fn Board.fetch_kept(b: Board, mut s: Stage) {
+    if s.take_written({ i, x => b.store_kept(i, x) }) { b.touch_kept() }
+}
+
+pub fn Board.open_window(b: Board) { let _ = b.windows.fetch_add(1, .Relaxed) }
+pub fn Board.close_window(b: Board) { let _ = b.windows.fetch_sub(1, .Relaxed) }
+pub fn Board.is_watched(b: Board) -> bool { b.windows.load(.Relaxed) > 0 }
+pub fn Board.set_setup(b: Board, s: Setup) {
+    b.rate.store(s.rate.to_bits().to_u64(), .Relaxed)
+    b.shape.store((s.max_frames << 3) | (if s.offline { 4 } else { 0 }) | s.channels, .Release)
+}
+pub fn Board.setup(b: Board) -> Option<Setup> {
+    let x = b.shape.load(.Acquire)
+    if x == 0 { .None } else { .Some(Setup { rate: b.rate(), max_frames: x >> 3, channels: x & 3, offline: x & 4 != 0 }) }
+}
+pub fn Board.rate(b: Board) -> f32 { std.f32.from_bits(b.rate.load(.Relaxed).to_u32()) }
+
+/// The song, as far as an editor needs it. The parts may be from two neighbouring blocks.
+pub fn Board.transport(b: Board) -> Transport {
+    let c = b.song.view_of()
+    let packed = c[3].load(.Relaxed)
+    Transport {
+        tempo: std.f64.from_bits(c[0].load(.Relaxed)), beat: std.f64.from_bits(c[1].load(.Relaxed)), bar: std.f64.from_bits(c[2].load(.Relaxed))
+        beats_per_bar: (packed & 0xFFFF).to_u32(), beat_unit: ((packed >> 16) & 0xFFFF).to_u32(), playing: c[4].load(.Relaxed) == 1
+    }
+}
+pub fn Board.set_transport(b: Board, t: Transport) {
+    let c = b.song.view_of()
+    c[0].store(t.tempo.to_bits(), .Relaxed)
+    c[1].store(t.beat.to_bits(), .Relaxed)
+    c[2].store(t.bar.to_bits(), .Relaxed)
+    c[3].store((t.beats_per_bar.to_u64() & 0xFFFF) | ((t.beat_unit.to_u64() & 0xFFFF) << 16), .Relaxed)
+    c[4].store(if t.playing { 1 } else { 0 }, .Relaxed)
+}
+
+/// Plays a note from the window, or ends it if `velocity` is 0. Only the host's main thread may.
+/// Returns false if nothing has taken the last 256: the plugin isn't running.
+pub fn Board.put_key(b: Board, note: u8, velocity: f32) -> bool {
+    let n = b.keys_in.load(.Relaxed)
+    if n.wrapping_sub(b.keys_out.load(.Acquire)) >= KEYS { return false }
+    let cells = b.keys.view_of()
+    cells[n % KEYS].store((note & 127).to_u64() | (velocity.to_bits().to_u64() << 32), .Relaxed)
+    b.keys_in.store(n.wrapping_add(1), .Release)
+    true
+}
+/// The next of them, for the audio thread.
+pub fn Board.take_key(b: Board) -> Option<Event> {
+    let n = b.keys_out.load(.Relaxed)
+    if n == b.keys_in.load(.Acquire) { return .None }
+    let cells = b.keys.view_of()
+    let x = cells[n % KEYS].load(.Relaxed)
+    b.keys_out.store(n.wrapping_add(1), .Release)
+    let (note, velocity) = ((x & 127).to_u8(), std.f32.from_bits((x >> 32).to_u32()))
+    .Some(if velocity > 0.0 { .NoteOn { note, velocity, channel: 0, id: -1 } } else { .NoteOff { note, velocity: 0.0, channel: 0, id: -1 } })
+}
+
+pub fn Board.bypassed(b: Board) -> bool { b.bypass.load(.Relaxed) == 1 }
+pub fn Board.set_bypassed(b: Board, on: bool) { b.bypass.store(if on { 1 } else { 0 }, .Relaxed) }
+
+/// Tells the audio thread to read everything again.
+pub fn Board.touch(b: Board) { b.stale.store(1, .Release) }
+/// Whether [[Board.touch]] was called since the last time this was.
+pub fn Board.take_touch(b: Board) -> bool { b.stale.load(.Relaxed) == 1 && b.stale.swap(0, .AcqRel) == 1 }
+
+pub fn Board.fault(b: Board) -> u64 { b.fault.load(.Relaxed) }
+pub fn Board.set_fault(b: Board, code: u64) { b.fault.store(code, .Relaxed) }
+
+/// Counts one more owner, and returns how many there are.
+pub fn Board.retain(b: Board) -> u64 { b.refs.fetch_add(1, .Relaxed) + 1 }
+pub fn Board.release(b: Board) -> u64 { b.refs.fetch_sub(1, .AcqRel) - 1 }

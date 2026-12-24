@@ -1,0 +1,103 @@
+/// What a host saves with a song: every parameter's value, found again by id, and what the plugin
+/// [[Info.keeps]].
+///
+/// Values are saved as people see them (hertz, decibels) rather than from 0 to 1. A later version
+/// of a plugin can widen a range, add parameters, reorder or remove them, and old songs still
+/// sound the same.
+namespace vst
+
+priv const MAGIC: u32 = 0x3144_5342 // "BSD1"
+
+priv const KEPT: u32 = 0x5450_454B // "KEPT"
+priv const PRESET: u32 = 0x5445_5350 // "PSET"
+priv const FILE: u32 = 0x454C_4946 // "FILE"
+
+pub fn save_session(specs: [ParamSpec], b: Board) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(12 + 8 * specs.len())
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(if b.bypassed() { 1 } else { 0 })
+    out.push_u32_le(specs.len().to_u32())
+    for i in 0..specs.len() {
+        out.push_u32_le(specs[i].id)
+        out.push_u32_le(specs[i].plain(b.get(i)).to_bits())
+    }
+    // What it keeps, up to the last one that changed. Older versions stop reading before it.
+    let k = b.limits()
+    let count = k.count
+    while count > 0 && b.kept(count - 1) == b.first_kept(count - 1) { count -= 1 }
+    if k.count > 0 {
+        out.push_u32_le(KEPT)
+        out.push_u32_le(count.to_u32())
+        for i in 0..count { out.push_u32_le(b.kept(i).to_bits()) }
+    }
+    if b.preset() > 0 {
+        out.push_u32_le(PRESET)
+        out.push_u32_le(b.preset().to_u32())
+    }
+    for slot in 0..b.depot.count() {
+        let path = b.depot.path(slot)
+        if path == "" { continue }
+        out.push_u32_le(FILE)
+        out.push_u32_le(slot.to_u32())
+        out.push_u32_le(path.len().to_u32())
+        out.push_str(path)
+    }
+    out
+}
+
+priv fn u32_at(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+}
+
+/// Loads what [[save_session]] wrote. What the session doesn't mention goes back to its start.
+/// Returns false, changing nothing, if `data` is something else.
+pub fn load_session(specs: [ParamSpec], b: Board, data: [u8]) -> bool {
+    if data.len() < 12 || u32_at(data, 0) != MAGIC { return false }
+    let count = u32_at(data, 8).to_u64()
+    if (data.len() - 12) / 8 < count { return false }
+    for i in 0..specs.len() {
+        let plain = specs[i].default
+        for k in 0..count {
+            let at = 12 + 8 * k
+            if u32_at(data, at) == specs[i].id {
+                let x = std.f32.from_bits(u32_at(data, at + 4))
+                if x.is_finite() { plain = x }
+            }
+        }
+        b.set(i, specs[i].normal(plain))
+    }
+    b.set_bypassed(u32_at(data, 4) & 1 == 1)
+    let k = b.limits()
+    let paths: Vec<str> = ["" for _ in 0..b.depot.count()]
+    // Where the kept numbers start, and how many there are.
+    let (kept, saved) = (0u64, 0u64)
+    let preset: u64 = 0
+    let at = 12 + 8 * count
+    while at + 8 <= data.len() {
+        let (tag, x) = (u32_at(data, at), u32_at(data, at + 4).to_u64())
+        at += 8
+        let left = data.len() - at
+        if tag == KEPT {
+            kept = at
+            saved = std.num.min(x, left / 4)
+            at += 4 * saved
+        } else if tag == PRESET {
+            preset = x
+        } else if tag == FILE && left >= 4 {
+            let size = u32_at(data, at).to_u64()
+            at += 4
+            if size > data.len() - at { break }
+            if x < paths.len() { paths[x] = std.text.from_utf8_slice(data[at..at + size]) ?? "" }
+            at += size
+        } else { break }
+    }
+    for i in 0..k.count { b.keep(i, if i < saved { std.f32.from_bits(u32_at(data, kept + 4 * i)) } else { b.first_kept(i) }) }
+    // A plugin that had more presets then has the first one now.
+    b.set_preset(0)
+    b.set_preset(preset)
+    for slot in 0..paths.len() { if paths[slot] != b.depot.path(slot) { b.depot.choose(slot, paths[slot]) } }
+    // The host knows, as it's what loaded it.
+    let _ = b.take_unsaved()
+    b.touch()
+    true
+}

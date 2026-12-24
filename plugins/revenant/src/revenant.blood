@@ -1,0 +1,305 @@
+/// Revenant: stops a moment of sound and keeps it, as frequencies.
+///
+/// `Freeze` holds what was just heard for as long as it's on, and the song remembers it. The held
+/// spectrum can be redrawn by hand in the window. `Imprint` gives it the sidechain's shape, so that a
+/// voice there makes a held chord speak.
+namespace revenant
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Smear = f32 where self >= 0.0 && self <= 10.0
+pub type Tilt = f32 where self >= -6.0 && self <= 6.0
+pub type Drive = f32 where self >= 0.0 && self <= 24.0
+pub type Ceiling = f32 where self >= -24.0 && self <= 0.0
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    freeze: bool = false
+    /// How long a frequency takes to fall by 60 dB once it's gone.
+    @vst.Params(default: "0 s")
+    smear: Smear
+    /// Wanders between the held frequencies, rather than ringing.
+    @vst.Params(default: "40 %")
+    blur: Percent
+    /// In decibels per octave, around 1 kHz.
+    @vst.Params(default: "0 dB")
+    tilt: Tilt
+    @vst.Params(default: "0 %")
+    imprint: Percent
+    @vst.Params(default: "0 dB")
+    drive: Drive
+    @vst.Params(default: "-1 dB")
+    ceiling: Ceiling
+    @vst.Params(default: "100 %")
+    mix: Percent
+}
+
+@derive(Copy, vst.Choice)
+pub enum Meter { Reduction }
+/// The live spectrum, for the window: one meter for each of [[BARS]] strips.
+priv const BARS: u64 = 96
+priv const BARS_AT: u64 = 8
+/// How many places the held spectrum has, from 20 Hz to 20 kHz, in decibels.
+priv const PLACES: u64 = 480
+priv const FLOOR: f32 = -100.0
+
+/// The frequency at `x`, from 0 to 1 across the graph, and back.
+priv fn hertz(x: f32) -> f32 { 20.0 * dsp.exp2(x * 9.965_784) }
+priv fn across(hz: f32) -> f32 { (dsp.log2(hz.max(1.0) / 20.0) / 9.965_784).clamp(0.0, 1.0) }
+
+/// One channel.
+priv struct Side {
+    spectral: dsp.Spectral
+    dry: dsp.Delay
+    /// For every frequency: how loud it was lately, on average, and what still rings of it.
+    calm: Vec<f32>
+    rings: Vec<f32>
+    /// Where each held frequency is in its cycle.
+    phase: Vec<f32>
+    noise: dsp.Noise
+    over: dsp.Twice
+}
+priv fn Side.new(size: u64, ch: u64, rate: f32) -> Side {
+    let n = size / 2 + 1
+    Side {
+        // The two channels do their work at different moments.
+        spectral: dsp.Spectral.new(size, ch * size / 8), dry: dsp.Delay.new(rate, (size + 16).to_f32() / rate)
+        calm: Vec.filled(n, 0.0), rings: Vec.filled(n, 0.0), phase: [vst.noise(k + ch * 10_000) * 0.5 + 0.5 for k in 0..n]
+        noise: dsp.Noise.new(77 + ch), over: dsp.Twice.new()
+    }
+}
+
+@derive(vst.Prove)
+@vst.Prove(heavy: true)
+pub struct Revenant {
+    params: Params
+    size: u64
+    sides: [Side; 2]
+    /// The held spectrum as factors, worked out from what the song keeps.
+    held: Vec<f32>
+    tilts: Vec<f32>
+    tilt: f32
+    /// The sidechain's shape: around 1 where it's as loud as its own average.
+    ear: dsp.Spectral
+    shape: Vec<f32>
+    frozen: bool
+    limiter: dsp.Limiter
+    mix: dsp.Smooth
+    drive: dsp.Smooth
+}
+
+priv fn work_out_tilt(mut tilts: Vec<f32>, tilt: f32, each: f32) { for k in 0..tilts.len() { tilts[k] = dsp.gain(tilt * dsp.log2((k.to_f32() * each).max(20.0) / 1000.0)) } }
+
+/// Takes what was heard lately into the song's memory.
+priv fn Revenant.catch_it(r: Revenant, mut io: vst.Block) {
+    let bins = r.size / 2
+    let each = io.rate() / r.size.to_f32()
+    let count = io.channels()
+    for i in 0..PLACES {
+        // The loudest frequency in this place, which is many of them at the top.
+        let from = (hertz(i.to_f32() / PLACES.to_f32()) / each).round().to_u64()
+        let to = (hertz((i + 1).to_f32() / PLACES.to_f32()) / each).round().to_u64()
+        let top: f32 = 0.0
+        for k in std.num.min(from, bins)..=std.num.min(std.num.max(from, to), bins) { for ch in 0..count { top = top.max(r.sides[ch].calm[k]) } }
+        io.keep(i, dsp.decibels(top * 4.0 / r.size.to_f32()))
+    }
+}
+/// And out of it again.
+priv fn Revenant.recall(mut r: Revenant, io: vst.Block) {
+    let each = io.rate() / r.size.to_f32()
+    for k in 0..r.held.len() {
+        let hz = k.to_f32() * each
+        let at = across(hz) * (PLACES - 1).to_f32()
+        let i = std.num.min(at.to_u64(), PLACES - 2)
+        let db = dsp.mix(io.kept(i), io.kept(i + 1), at - i.to_f32())
+        r.held[k] = if db <= FLOOR + 1.0 || hz < 20.0 { 0.0 } else { dsp.gain(db) * r.size.to_f32() * 0.25 }
+    }
+}
+
+impl vst.Plugin<Params> for Revenant {
+    fn info() -> vst.Info {
+        vst.Info { name: "Revenant", vendor: "Marrow Audio", category: "Fx|Spatial", sidechain: true, keeps: vst.Kept { count: PLACES, low: FLOOR, high: 12.0 } }
+    }
+    fn kept_at_first(index: u64) -> f32 { FLOOR }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let rate = setup.rate
+        // About 43 ms, whatever the rate.
+        let size: u64 = 2048
+        while size.to_f32() < rate * 0.04 { size *= 2 }
+        let n = size / 2 + 1
+        let tilts = Vec.filled(n, 1.0f32)
+        work_out_tilt(mut tilts, params.tilt, rate / size.to_f32())
+        Revenant {
+            params, size, sides: [Side.new(size, 0, rate), Side.new(size, 1, rate)]
+            held: Vec.filled(n, 0.0), tilts, tilt: params.tilt, ear: dsp.Spectral.new(size, 0), shape: Vec.filled(n, 0.0)
+            frozen: params.freeze, limiter: dsp.Limiter.new(rate, 0.003, 0.1)
+            mix: dsp.Smooth.new(rate, 0.02, params.mix), drive: dsp.Smooth.new(rate, 0.02, dsp.gain(params.drive))
+        }
+    }
+
+    fn latency(plugin: Self) -> u32 { plugin.sides[0].spectral.latency() + plugin.sides[0].over.latency() + plugin.limiter.latency() }
+    fn tail(plugin: Self) -> vst.Tail { if plugin.params.freeze { .Endless } else { .Seconds { length: plugin.params.smear * 1.5 + 0.1 } } }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        if event is .Kept { plugin.recall(io) }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let rate = io.rate()
+        let each = rate / plugin.size.to_f32()
+        if p.freeze && !plugin.frozen {
+            plugin.catch_it(mut io)
+            plugin.recall(io)
+        }
+        plugin.frozen = p.freeze
+        let tilt: f32 = p.tilt
+        if tilt != plugin.tilt { plugin.tilt = tilt; work_out_tilt(mut plugin.tilts, tilt, each) }
+        let hop = (plugin.size / 4).to_f32()
+        let fall = if p.smear > 0.01 { dsp.exp2(-10.0 * hop / (p.smear * rate)) } else { 0.0 }
+        let ceiling = dsp.gain(p.ceiling)
+        let drive = dsp.gain(p.drive)
+
+        for i in 0..io.frames() {
+            let _ = plugin.ear.step((io.side(0)[i] + io.side(1)[i]) * 0.5)
+            if plugin.ear.is_ready() { plugin.listen() }
+            let mix = plugin.mix.next(p.mix)
+            let push = plugin.drive.next(drive)
+            let out: [f32; 2] = [0.0, 0.0]
+            for ch in 0..io.channels() {
+                let x = io.get(ch, i)
+                plugin.sides[ch].dry.push(x)
+                let wet = plugin.sides[ch].spectral.step(x)
+                if plugin.sides[ch].spectral.is_ready() {
+                    plugin.haunt(ch, fall)
+                    if ch == 0 && io.is_watched() { plugin.show(mut io, each) }
+                }
+                let y = dsp.mix(plugin.sides[ch].dry.ago(plugin.size), wet, mix)
+                // The same at 0 dB, and bending from there.
+                out[ch] = plugin.sides[ch].over.next(y) { v => dsp.soft_clip(v * push) / push.sqrt() }
+            }
+            if io.channels() == 1 { out[1] = out[0] }
+            let (l, r) = plugin.limiter.next(out[0], out[1], ceiling)
+            io.set(0, i, l)
+            if io.channels() == 2 { io.set(1, i, r) }
+            io.dip(Meter.Reduction, plugin.limiter.gain())
+        }
+    }
+}
+
+/// Works out the sidechain's shape, smoothed over a third of an octave or so.
+priv fn Revenant.listen(mut r: Revenant) {
+    let n = r.shape.len()
+    let sum: f32 = 0.0
+    for k in 0..n { sum += r.ear.bins.size(k) }
+    let average = sum / n.to_f32()
+    let near: f32 = 0.0
+    for k in 0..n {
+        near += (r.ear.bins.size(k) - near) * (8.0 / (8.0 + k.to_f32() * 0.1))
+        let now = if average > 0.01 { (near / average).min(8.0) } else { 0.0 }
+        r.shape[k] += (now - r.shape[k]) * 0.5
+    }
+}
+
+/// Changes one channel's frequencies.
+priv fn Revenant.haunt(mut r: Revenant, ch: u64, fall: f32) {
+    let p = r.params
+    let turn = 0.25
+    for k in 0..r.held.len() {
+        let size = r.sides[ch].spectral.bins.size(k)
+        r.sides[ch].calm[k] += (size - r.sides[ch].calm[k]) * 0.3
+        let ringing = (r.sides[ch].rings[k] * fall).max(size)
+        r.sides[ch].rings[k] = if ringing < 0.000_01 { 0.0 } else { ringing }
+        // How far its cycle gets in a quarter of a window, and a little astray.
+        let phase = r.sides[ch].phase[k] + k.to_f32() * turn + r.sides[ch].noise.next() * p.blur * 0.5
+        r.sides[ch].phase[k] = phase - phase.floor()
+
+        let want = if p.freeze { r.held[k] } else { ringing }
+        let shaped = want * r.tilts[k] * dsp.mix(1.0, r.shape[k], p.imprint)
+        if !p.freeze && ringing <= size * 1.001 {
+            // Still being played: it keeps its own phase.
+            r.sides[ch].spectral.bins.scale(k, if size > 0.0 { shaped / size } else { 0.0 })
+        } else {
+            let at = r.sides[ch].phase[k]
+            r.sides[ch].spectral.bins.re[k] = shaped * dsp.sine(at + 0.25)
+            r.sides[ch].spectral.bins.im[k] = shaped * dsp.sine(at)
+        }
+    }
+}
+
+/// Sends the window what comes out.
+priv fn Revenant.show(r: Revenant, mut io: vst.Block, each: f32) {
+    let last = r.held.len() - 1
+    for b in 0..BARS {
+        let from = std.num.min((hertz(b.to_f32() / BARS.to_f32()) / each).to_u64(), last)
+        let to = std.num.min((hertz((b + 1).to_f32() / BARS.to_f32()) / each).to_u64(), last)
+        let top: f32 = 0.0
+        for k in from..=to { top = top.max(r.sides[0].spectral.bins.size(k)) }
+        io.peak_at(BARS_AT + b, dsp.decibels(top * 4.0 / r.size.to_f32()).max(FLOOR))
+    }
+}
+
+@derive(Copy)
+pub struct Face { pen: panel.Point, bars: [f32; 96] }
+priv fn graph() -> panel.Rect { panel.rect(22.0, 54.0, 636.0, 186.0) }
+/// Decibels as a height from 0 to 1, and back.
+priv fn height(db: f32) -> f32 { ((db - FLOOR) / 112.0).clamp(0.0, 1.0) }
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 680, height: 370 } }
+    fn new() -> Self { Face { pen: panel.Point { x: 0.0, y: 0.0 }, bars: [FLOOR; 96] } }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0x9AF0D0)
+        let frozen = ui.value(Params.Id.Freeze) > 0.5
+        let area = ui.area().inset(12.0)
+        let head = area.cut_top(28.0)
+        ui.text(head.cut_left(130.0), 17.0, .Left, ui.theme.text, "Revenant")
+        ui.toggle(head.cut_right(110.0), Params.Id.Freeze)
+        let _ = area.cut_top(6.0)
+        ui.card(area.cut_top(202.0))
+        let r = graph()
+        for hz in [100.0f32, 1000.0, 10_000.0] {
+            let x = r.x + r.width * across(hz)
+            ui.canvas.line(panel.Point { x, y: r.y }, panel.Point { x, y: r.y + r.height }, 1.0, ui.theme.track)
+        }
+        // The held spectrum, redrawn with the mouse.
+        if ui.drag("pen", r) is .Some(d) {
+            let to = panel.Point { x: d.x * (PLACES - 1).to_f32(), y: FLOOR + d.y * 112.0 }
+            if d.started { face.pen = to }
+            let from = face.pen
+            for i in from.x.min(to.x).round().to_u64()..=from.x.max(to.x).round().to_u64() {
+                let t = if to.x == from.x { 1.0 } else { ((i.to_f32() - from.x) / (to.x - from.x)).clamp(0.0, 1.0) }
+                ui.keep(i, dsp.mix(from.y, to.y, t))
+            }
+            face.pen = to
+        }
+        let wide = r.width / BARS.to_f32()
+        for b in 0..BARS {
+            face.bars[b] = (face.bars[b] - 2.0).max(ui.level_at(BARS_AT + b)).clamp(FLOOR, 12.0)
+            let h = height(face.bars[b]) * r.height
+            if h > 1.0 {
+                ui.animate()
+                ui.canvas.fill(panel.rect(r.x + b.to_f32() * wide + 1.0, r.y + r.height - h, wide - 2.0, h), 1.0, ui.theme.accent.fade(0.3))
+            }
+        }
+        // Lines rather than `ui.curve`, which overshoots where a curve jumps.
+        let color = if frozen { ui.theme.accent } else { ui.theme.dim }
+        let last = panel.Point { x: r.x, y: r.y + r.height * (1.0 - height(ui.kept(0))) }
+        for i in 1..PLACES {
+            let to = panel.Point { x: r.x + r.width * i.to_f32() / (PLACES - 1).to_f32(), y: r.y + r.height * (1.0 - height(ui.kept(i))) }
+            ui.canvas.line(last, to, 1.6, color)
+            last = to
+        }
+
+        let _ = area.cut_top(8.0)
+        ui.card(area)
+        let cells = area.inset(8.0).columns(8)
+        ui.knob(cells[0], Params.Id.Smear)
+        ui.knob(cells[1], Params.Id.Blur)
+        ui.knob(cells[2], Params.Id.Tilt)
+        ui.knob(cells[3], Params.Id.Imprint)
+        ui.knob(cells[4], Params.Id.Drive)
+        ui.knob(cells[5], Params.Id.Ceiling)
+        ui.knob(cells[6], Params.Id.Mix)
+        ui.meter(cells[7].middle(8.0, 80.0), Meter.Reduction, 0.0, 1.0)
+    }
+}

@@ -1,0 +1,240 @@
+/// The plugin's window as the host sees it: IPlugView, and the timer that keeps it alive.
+///
+/// On Linux the host owns the event loop. The view registers a timer with it, and every beat asks
+/// the plugin's editor to handle its input and draw.
+namespace vst.vst3
+
+extern service ViewSlots {
+    @c_symbol("vst_v_query") fn query() -> std.ffi.CFn<fn(Face, u64, u64) -> i32>
+    @c_symbol("vst_v_retain") fn retain() -> std.ffi.CFn<fn(Face) -> u32>
+    @c_symbol("vst_v_release") fn release() -> std.ffi.CFn<fn(Face) -> u32>
+    @c_symbol("vst_v_supports") fn supports() -> std.ffi.CFn<fn(Face, u64) -> i32>
+    @c_symbol("vst_v_attached") fn attached() -> std.ffi.CFn<fn(Face, u64, u64) -> i32>
+    @c_symbol("vst_v_removed") fn removed() -> std.ffi.CFn<fn(Face) -> i32>
+    @c_symbol("vst_v_wheel") fn wheel() -> std.ffi.CFn<fn(Face, f32) -> i32>
+    @c_symbol("vst_v_key") fn key() -> std.ffi.CFn<fn(Face, u16, i16, i16) -> i32>
+    @c_symbol("vst_v_get_size") fn get_size() -> std.ffi.CFn<fn(Face, u64) -> i32>
+    @c_symbol("vst_v_on_size") fn on_size() -> std.ffi.CFn<fn(Face, u64) -> i32>
+    @c_symbol("vst_v_focus") fn focus() -> std.ffi.CFn<fn(Face, u8) -> i32>
+    @c_symbol("vst_v_frame") fn frame() -> std.ffi.CFn<fn(Face, u64) -> i32>
+    @c_symbol("vst_v_can_resize") fn can_resize() -> std.ffi.CFn<fn(Face) -> i32>
+    @c_symbol("vst_v_constrain") fn constrain() -> std.ffi.CFn<fn(Face, u64) -> i32>
+    @c_symbol("vst_v_timer") fn timer() -> std.ffi.CFn<fn(Face)>
+}
+
+@derive(Copy)
+priv struct View {
+    /// The plugin's cell, held.
+    owner: u64
+    plugin: u32
+    link: vst.Link
+    refs: u32
+    width: u32
+    height: u32
+    stretches: bool
+    /// The host's IPlugFrame. Hosts own it, and take it back with `setFrame(0)`.
+    frame: u64
+    /// The host's IRunLoop while the window is open, held.
+    run_loop: u64
+    /// The editor's own handle while the window is open.
+    open: u64
+}
+
+priv const VIEW_FACE: u64 = 16
+priv const TIMER_FACE: u64 = 32
+priv const VIEW_TABLE: u64 = 48
+priv const TIMER_TABLE: u64 = VIEW_TABLE + 8 * 16
+priv const VIEW_SCRATCH: u64 = TIMER_TABLE + 8 * 4
+
+/// Makes the window for the plugin at `owner`, not open yet. 0 if it has no editor.
+priv fn new_view(owner: u64) -> u64 needs { std.Unsafe, Mem, Code, ViewSlots } {
+    let plugin = with_main(owner) { m => m.plugin } ?? return 0
+    let (width, height, stretches) = vst.window_size(Code.ask(vst.Call.edit(plugin, .Size)))
+    if width == 0 || height == 0 { return 0 }
+    let cell = Mem.calloc(bytes_of(1), bytes_of(VIEW_SCRATCH + 32))
+    if cell == 0 { return 0 }
+    let desk = with_main(owner) { m =>
+        let _ = m.board.with { b => b.retain() }
+        vst.Link.of(vst.Desk.new(move m.board.share(), m.specs))
+    }
+    let .Some(link) = desk else { return 0 }
+    let v = View { owner, plugin, link, refs: 1, width, height, stretches, frame: 0, run_loop: 0, open: 0 }
+    poke<u64>(cell, std.hot.box_new_shared<View>(v))
+    poke<u64>(cell + VIEW_FACE, cell + VIEW_TABLE)
+    poke<u64>(cell + VIEW_FACE + 8, cell)
+    poke<u64>(cell + TIMER_FACE, cell + TIMER_TABLE)
+    poke<u64>(cell + TIMER_FACE + 8, cell)
+    let unknown = [ViewSlots.query().raw(), ViewSlots.retain().raw(), ViewSlots.release().raw()]
+    let table = [
+        ViewSlots.supports().raw(), ViewSlots.attached().raw(), ViewSlots.removed().raw(), ViewSlots.wheel().raw()
+        ViewSlots.key().raw(), ViewSlots.key().raw(), ViewSlots.get_size().raw(), ViewSlots.on_size().raw()
+        ViewSlots.focus().raw(), ViewSlots.frame().raw(), ViewSlots.can_resize().raw(), ViewSlots.constrain().raw()
+    ]
+    for i in 0..3 {
+        poke<u64>(cell + VIEW_TABLE + 8 * i, unknown[i])
+        poke<u64>(cell + TIMER_TABLE + 8 * i, unknown[i])
+    }
+    for i in 0..table.len() { poke<u64>(cell + VIEW_TABLE + 24 + 8 * i, table[i]) }
+    poke<u64>(cell + TIMER_TABLE + 24, ViewSlots.timer().raw())
+    cell + VIEW_FACE
+}
+
+priv fn get(cell: u64) -> View needs { std.Unsafe } { std.hot.with_box<View, View>(peek<u64>(cell)) { v => v } }
+priv fn put(cell: u64, x: View) needs { std.Unsafe } { std.hot.with_box_mut<View, ()>(peek<u64>(cell)) { v => v = x } }
+
+/// Tells the host that its song has changed, though no parameter did.
+priv fn say_unsaved(handler: u64) needs { std.Unsafe, Mem, Host } {
+    // An interface's id, and room for the answer.
+    let p = Mem.calloc(bytes_of(24), bytes_of(1))
+    if p == 0 { return }
+    write_iid(p, HANDLER_2)
+    let _ = Host.query(method(handler, 0), handler, p, p + 16)
+    let other = peek<u64>(p + 16)
+    Mem.free(p)
+    if other == 0 { return }
+    let _ = Host.id(method(other, 3), other, 1)
+    let _ = Host.unary(method(other, 2), other)
+}
+
+/// Tells the host what the user did since the last time.
+priv fn send_edits(v: View) needs { std.Unsafe, Mem, Host } {
+    let edits = v.link.take_edits()
+    let unsaved = v.link.take_unsaved()
+    if edits.len() == 0 && !unsaved { return }
+    let handler = with_main(v.owner) { m => m.handler } ?? 0
+    if handler == 0 { return }
+    if unsaved { say_unsaved(handler) }
+    for e in edits {
+        let _ = match e {
+            .Begin { id } => Host.id(method(handler, 3), handler, id)
+            .Set { id, normal } => Host.edit(method(handler, 4), handler, id, normal)
+            .End { id } => Host.id(method(handler, 5), handler, id)
+        }
+    }
+}
+
+priv fn close(cell: u64) needs { std.Unsafe, Mem, Host, Code } {
+    let v = get(cell)
+    if v.open == 0 { return }
+    // First of all, so that a beat can't arrive in the middle.
+    put(cell, View { open: 0, run_loop: 0, ..v })
+    if v.run_loop != 0 {
+        let _ = Host.ptr(method(v.run_loop, 6), v.run_loop, cell + TIMER_FACE)
+        let _ = Host.unary(method(v.run_loop, 2), v.run_loop)
+    }
+    let _ = with_main(v.owner) { m => m.board.with { b => b.close_window() } }
+    let _ = Code.ask(vst.Call.edit(v.plugin, .Close { view: v.open }))
+    send_edits(v)
+}
+
+@c_fn("vst_v_query") pub fn v_query(f: Face, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        if iid == 0 || out == 0 { return BAD_ARGUMENT }
+        let want = read_iid(iid)
+        let at = if want == VIEW || want == UNKNOWN { VIEW_FACE } else if want == TIMER { TIMER_FACE } else { 0 }
+        if at == 0 { poke<u64>(out, 0); return NO_INTERFACE }
+        let v = get(f.cell)
+        put(f.cell, View { refs: v.refs + 1, ..v })
+        poke<u64>(out, f.cell + at)
+        OK
+    }
+}
+@c_fn("vst_v_retain") pub fn v_retain(f: Face) -> u32 {
+    provide { std.Unsafe } {
+        let v = get(f.cell)
+        put(f.cell, View { refs: v.refs + 1, ..v })
+        v.refs + 1
+    }
+}
+@c_fn("vst_v_release") pub fn v_release(f: Face) -> u32 {
+    provide { std.Unsafe } { provide { Mem, Host, Code, Threads } {
+        let v = get(f.cell)
+        if v.refs > 1 { put(f.cell, View { refs: v.refs - 1, ..v }); return v.refs - 1 }
+        close(f.cell)
+        v.link.close()
+        let _ = std.hot.try_box_drop<View>(peek<u64>(f.cell))
+        Mem.free(f.cell)
+        let _ = let_go(v.owner)
+        0
+    } }
+}
+@c_fn("vst_v_supports") pub fn v_supports(f: Face, kind: u64) -> i32 {
+    provide { std.Unsafe } { if kind != 0 && peek_text(kind, 64) == "X11EmbedWindowID" { OK } else { FALSE } }
+}
+@c_fn("vst_v_attached") pub fn v_attached(f: Face, parent: u64, kind: u64) -> i32 {
+    provide { std.Unsafe } { provide { Mem, Host, Code } {
+        if parent == 0 || kind == 0 || peek_text(kind, 64) != "X11EmbedWindowID" { return BAD_ARGUMENT }
+        close(f.cell)
+        let v = get(f.cell)
+        let open = Code.ask(vst.Call.edit(v.plugin, .Open { parent: .X11 { window: parent.to_u32() }, link: v.link, width: v.width, height: v.height }))
+        if open == 0 { return FAILED }
+        let run_loop: u64 = 0
+        if v.frame != 0 {
+            let scratch = f.cell + VIEW_SCRATCH
+            write_iid(scratch, RUN_LOOP)
+            poke<u64>(scratch + 16, 0)
+            if Host.query(method(v.frame, 0), v.frame, scratch, scratch + 16) == OK { run_loop = peek<u64>(scratch + 16) }
+        }
+        put(f.cell, View { open, run_loop, ..v })
+        let _ = with_main(v.owner) { m => m.board.with { b => b.open_window() } }
+        if run_loop != 0 { let _ = Host.timer(method(run_loop, 5), run_loop, f.cell + TIMER_FACE, 16) }
+        OK
+    } }
+}
+@c_fn("vst_v_removed") pub fn v_removed(f: Face) -> i32 {
+    provide { std.Unsafe } { provide { Mem, Host, Code } { close(f.cell) } }
+    OK
+}
+@c_fn("vst_v_timer") pub fn v_timer(f: Face) {
+    provide { std.Unsafe } { provide { Mem, Host, Code } {
+        let v = get(f.cell)
+        if v.open == 0 { return }
+        let _ = Code.ask(vst.Call.edit(v.plugin, .Tick { view: v.open }))
+        send_edits(v)
+    } }
+}
+@c_fn("vst_v_wheel") pub fn v_wheel(f: Face, distance: f32) -> i32 { FALSE }
+@c_fn("vst_v_key") pub fn v_key(f: Face, key: u16, code: i16, modifiers: i16) -> i32 { FALSE }
+@c_fn("vst_v_focus") pub fn v_focus(f: Face, on: u8) -> i32 { OK }
+
+@c_fn("vst_v_get_size") pub fn v_get_size(f: Face, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        if out == 0 { return BAD_ARGUMENT }
+        let v = get(f.cell)
+        poke<ViewRect>(out, ViewRect { left: 0, top: 0, right: v.width.to_i32(), bottom: v.height.to_i32() })
+        OK
+    }
+}
+@c_fn("vst_v_on_size") pub fn v_on_size(f: Face, at: u64) -> i32 {
+    provide { std.Unsafe } { provide { Host, Code } {
+        if at == 0 { return BAD_ARGUMENT }
+        let r = peek<ViewRect>(at)
+        let v = get(f.cell)
+        if r.right <= r.left || r.bottom <= r.top { return BAD_ARGUMENT }
+        let (width, height) = ((r.right - r.left).to_u32(), (r.bottom - r.top).to_u32())
+        if width == v.width && height == v.height { return OK }
+        if !v.stretches { return FALSE }
+        put(f.cell, View { width, height, ..v })
+        if v.open != 0 { let _ = Code.ask(vst.Call.edit(v.plugin, .Resize { view: v.open, width, height })) }
+        OK
+    } }
+}
+@c_fn("vst_v_frame") pub fn v_frame(f: Face, frame: u64) -> i32 {
+    provide { std.Unsafe } { put(f.cell, View { frame, ..get(f.cell) }) }
+    OK
+}
+@c_fn("vst_v_can_resize") pub fn v_can_resize(f: Face) -> i32 {
+    provide { std.Unsafe } { if get(f.cell).stretches { OK } else { FALSE } }
+}
+/// Any size is fine for a window that stretches.
+@c_fn("vst_v_constrain") pub fn v_constrain(f: Face, at: u64) -> i32 {
+    provide { std.Unsafe } {
+        if at == 0 { return BAD_ARGUMENT }
+        let v = get(f.cell)
+        if !v.stretches {
+            let r = peek<ViewRect>(at)
+            poke<ViewRect>(at, ViewRect { right: r.left + v.width.to_i32(), bottom: r.top + v.height.to_i32(), ..r })
+        }
+        OK
+    }
+}

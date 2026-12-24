@@ -1,0 +1,64 @@
+/// The functions audio code calls millions of times a second, made for that.
+///
+/// `std` rounds its last digit correctly, and takes 20 to 50 ns to do it. These are right to about
+/// six digits, more than a 16-bit recording holds, in 1 to 5 ns. `facts.blood` proves how close
+/// they are. Each has a twin in [[dsp.wide]] that does eight at once.
+namespace dsp
+
+/// Adding this to a small number and taking it off again rounds it to a whole one. Conversions to
+/// integers check for overflow, and `floor` waits longer than the whole polynomial does.
+pub const ROUND: f32 = 12_582_912.0
+
+/// A sine wave, with `phase` in cycles: `sine(0.25)` is 1. Phases up to a million are fine.
+@inline
+pub fn sine(phase: f32) -> f32 {
+    let t = phase - 0.25
+    // How far the phase is from the nearest top or bottom, as an angle within a quarter turn.
+    quarter((0.25 - (t - ((t + ROUND) - ROUND)).abs()) * 6.283_185_3)
+}
+/// The sine of an angle in radians that is at most a quarter turn.
+@inline
+priv fn quarter(x: f32) -> f32 {
+    let q = x * x
+    let y = q.fma(0.000_002_601_916_4, -0.000_198_074_26)
+    let y = y.fma(q, 0.008_333_025)
+    let y = y.fma(q, -0.166_666_57)
+    x * y.fma(q, 1.0)
+}
+/// The tangent of `turn` half turns, from 0 to just under 0.5: what every filter needs.
+@inline
+priv fn tan_half(turn: f32) -> f32 { quarter(turn * std.f32.PI) / quarter((0.5 - turn) * std.f32.PI) }
+
+/// Two to the power `x`, for `x` between -64 and 64.
+@inline
+pub fn exp2(x: f32) -> f32 {
+    // 2^x is 2^(x/64) squared six times, and that is so close to 1 that a short polynomial does.
+    let v = x.clamp(-64.0, 64.0) * 0.015_625
+    let y = v.fma(0.000_154_035_3, 0.001_333_355_8)
+    let y = y.fma(v, 0.009_618_129)
+    let y = y.fma(v, 0.055_504_11)
+    let y = y.fma(v, 0.240_226_51)
+    let y = y.fma(v, 0.693_147_2)
+    let y = y.fma(v, 1.0)
+    let y = y * y
+    let y = y * y
+    let y = y * y
+    let y = y * y
+    let y = y * y
+    y * y
+}
+
+/// The logarithm to base two of anything above 0.
+@inline
+pub fn log2(x: f32) -> f32 {
+    let bits = x.to_bits()
+    // A float is already a power of two times a number between 1 and 2.
+    let m = std.f32.from_bits((bits & 0x7F_FFFF) | 0x3F80_0000) - 1.0
+    let y = m.fma(0.015_529_78, -0.079_557_26)
+    let y = y.fma(m, 0.194_293_69)
+    let y = y.fma(m, -0.325_901_55)
+    let y = y.fma(m, 0.473_553_27)
+    let y = y.fma(m, -0.720_585_45)
+    let y = y.fma(m, 1.442_667_8)
+    y.fma(m, (bits >> 23).to_f32() - 127.0)
+}

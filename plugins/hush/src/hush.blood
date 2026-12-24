@@ -1,0 +1,237 @@
+/// Hush: takes a steady noise out of a recording. Let it hear a moment of only noise with `Learn` on,
+/// and it turns down whatever isn't louder than that. The profile is saved with the song, and can be
+/// redrawn by hand.
+namespace hush
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Reduction = f32 where self >= 0.0 && self <= 48.0
+pub type Offset = f32 where self >= -12.0 && self <= 24.0
+pub type Release = f32 where self >= 0.01 && self <= 1.0
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Hear { Clean, @vst.Choice(name: "Only noise") Noise }
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    learn: bool = false
+    hear: Hear = .Clean
+    @vst.Params(default: "18 dB")
+    reduction: Reduction
+    /// How far above the profile sound has to be to pass.
+    @vst.Params(default: "6 dB")
+    offset: Offset
+    /// How quickly a frequency closes again.
+    @vst.Params(default: "80 ms", curve: .Log)
+    release: Release
+    /// Spreads the decision over neighboring frequencies, against chirping.
+    @vst.Params(default: "40 %")
+    smooth: Percent
+    @vst.Params(default: "100 %")
+    mix: Percent
+}
+
+/// The profile is kept in bands spaced as we hear them, so it means the same at every sample rate.
+pub const BANDS: u64 = 96
+priv const SIZE: u64 = 2048
+priv const LOW: f32 = 20.0
+priv const OCTAVES: f32 = 10.0
+/// Of a full-scale sine, in dB.
+priv const FLOOR: f32 = -120.0
+/// Meters: what comes in, and how far each band is turned down.
+priv const IN_AT: u64 = 0
+priv const CUT_AT: u64 = 96
+
+pub fn hertz(x: f32) -> f32 { LOW * dsp.exp2(x * OCTAVES) }
+pub fn place(hz: f32) -> f32 { (dsp.log2(hz.max(1.0) / LOW) / OCTAVES).clamp(0.0, 1.0) }
+
+@derive(vst.Prove)
+@vst.Prove(heavy: true)
+pub struct Hush {
+    params: Params
+    spectra: Vec<dsp.Spectral>
+    dry: Vec<dsp.Delay>
+    /// For each frequency: the profile as a size, where it is among the bands, and how open it is.
+    floor: Vec<f32>
+    where_: Vec<f32>
+    open: Vec<f32>
+    wanted: Vec<f32>
+    /// What each band heard since `Learn` went on.
+    learned: Vec<f32>
+    learning: bool
+}
+
+impl vst.Plugin<Params> for Hush {
+    fn info() -> vst.Info {
+        vst.Info { name: "Hush", vendor: "Kestrel Sound", category: "Fx|Restoration", keeps: vst.Kept { count: BANDS, low: FLOOR, high: 12.0 } }
+    }
+    fn kept_at_first(index: u64) -> f32 { FLOOR }
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let bins = SIZE / 2 + 1
+        Hush {
+            params
+            // Both channels decide together, so they take turns with nothing: same start.
+            spectra: [dsp.Spectral.new(SIZE, 0) for _ in 0..setup.channels]
+            dry: [dsp.Delay.new(setup.rate, SIZE.to_f32() / setup.rate) for _ in 0..setup.channels]
+            floor: Vec.filled(bins, 0.0)
+            where_: [place(k.to_f32() * setup.rate / SIZE.to_f32()) * (BANDS - 1).to_f32() for k in 0..bins]
+            open: Vec.filled(bins, 1.0)
+            wanted: Vec.filled(bins, 1.0)
+            learned: Vec.filled(BANDS, FLOOR)
+            learning: false
+        }
+    }
+    fn latency(plugin: Self) -> u32 { SIZE.to_u32() }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        if event is .Kept { plugin.unfold(io.all_kept()) }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        if p.learn && !plugin.learning { for x in mut plugin.learned { x = FLOOR } }
+        plugin.learning = p.learn
+        for i in 0..io.frames() {
+            for ch in 0..io.channels() {
+                let x = io.get(ch, i)
+                plugin.dry[ch].push(x)
+                let wet = plugin.spectra[ch].step(x)
+                let dry = plugin.dry[ch].ago(SIZE)
+                let y = if p.hear == .Noise { dry - wet } else { wet }
+                io.set(ch, i, dsp.mix(dry, y, p.mix))
+            }
+            if plugin.spectra[0].is_ready() { plugin.decide(mut io) }
+        }
+    }
+}
+
+/// Turns the bands of the profile into a size for each frequency.
+priv fn Hush.unfold(mut h: Hush, bands: [f32]) {
+    for k in 0..h.floor.len() {
+        let at = h.where_[k]
+        let b = std.num.min(at.to_u64(), BANDS - 2)
+        // A sine of level 1 has a quarter of the window's length in its bin.
+        h.floor[k] = dsp.gain(dsp.mix(bands[b], bands[b + 1], at - b.to_f32())) * SIZE.to_f32() * 0.25
+    }
+}
+
+priv fn Hush.decide(mut h: Hush, mut io: vst.Block) {
+    let p = h.params
+    let bins = h.floor.len()
+    let both = h.spectra.len() == 2
+    let to_level = 4.0 / SIZE.to_f32()
+    if p.learn {
+        for k in 1..bins {
+            let size = if both { h.spectra[0].bins.size(k).max(h.spectra[1].bins.size(k)) } else { h.spectra[0].bins.size(k) }
+            let b = (h.where_[k] + 0.5).to_u64()
+            h.learned[b] = h.learned[b].max(dsp.decibels((size * to_level).max(0.000_001)))
+        }
+        // Low bands can be narrower than a frequency is wide: those take after their neighbor.
+        let last = FLOOR
+        for b in 0..BANDS {
+            if h.learned[b] > FLOOR { last = h.learned[b] }
+            io.keep(b, last)
+        }
+        h.unfold(io.all_kept())
+    }
+    let least = dsp.gain(-p.reduction)
+    let over = dsp.gain(p.offset)
+    for k in 0..bins {
+        let size = if both { h.spectra[0].bins.size(k).max(h.spectra[1].bins.size(k)) } else { h.spectra[0].bins.size(k) }
+        h.wanted[k] = if size > h.floor[k] * over && !p.learn { 1.0 } else if p.learn { 1.0 } else {
+            // A soft knee: the square of how far below.
+            let r = size / (h.floor[k] * over).max(0.000_000_1)
+            (r * r).max(least).min(1.0)
+        }
+    }
+    let keep = dsp.keep_for(io.rate() / (SIZE / 4).to_f32(), p.release)
+    let spread = p.smooth * 0.45
+    for k in 0..bins {
+        let below = h.wanted[if k == 0 { 0 } else { k - 1 }]
+        let above = h.wanted[std.num.min(k + 1, bins - 1)]
+        let goal = h.wanted[k] * (1.0 - spread) + (below + above) * 0.5 * spread
+        h.open[k] = if goal > h.open[k] { goal } else { goal + (h.open[k] - goal) * keep }
+        for ch in 0..h.spectra.len() { h.spectra[ch].bins.scale(k, h.open[k]) }
+    }
+    if io.is_watched() { h.show(mut io, to_level) }
+}
+
+/// For the window. Looked at before the change would be better, so it undoes the gain.
+priv fn Hush.show(h: Hush, mut io: vst.Block, to_level: f32) {
+    let b: u64 = 0
+    let (loud, cut): (f32, f32) = (0.0, 1.0)
+    for k in 1..h.floor.len() {
+        let here = (h.where_[k] + 0.5).to_u64()
+        while b < here {
+            io.meter_at(IN_AT + b, dsp.decibels(loud.max(0.000_001)))
+            io.meter_at(CUT_AT + b, dsp.decibels(cut.max(0.000_1)))
+            b += 1
+            if b == here { loud = 0.0; cut = 1.0 }
+        }
+        loud = loud.max(h.spectra[0].bins.size(k) * to_level / h.open[k].max(0.000_1))
+        cut = cut.min(h.open[k])
+    }
+    io.meter_at(IN_AT + b, dsp.decibels(loud.max(0.000_001)))
+    io.meter_at(CUT_AT + b, dsp.decibels(cut.max(0.000_1)))
+}
+
+@derive(Copy)
+pub struct Face { pen: f32 }
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 680, height: 380 } }
+    fn new() -> Self { Face { pen: 0.0 } }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0x6FB7FF)
+        let t = ui.theme
+        let area = ui.area().inset(12.0)
+        let row = area.cut_bottom(110.0)
+        let graph = area
+        let _ = graph.cut_bottom(8.0)
+        ui.card(graph)
+        let r = graph.inset(10.0)
+        let last = (BANDS - 1).to_f32()
+        // From -120 dB to 0.
+        let y_of = 1.0 / 120.0
+        let col = r.width / BANDS.to_f32()
+        for b in 0..BANDS {
+            let h = (r.height * (ui.level_at(IN_AT + b) + 120.0) * y_of).clamp(0.0, r.height)
+            let through = (r.height * (ui.level_at(IN_AT + b) + ui.level_at(CUT_AT + b) + 120.0) * y_of).clamp(0.0, h)
+            let x = r.x + col * b.to_f32()
+            ui.canvas.fill(panel.rect(x, r.y + r.height - h, col - 1.0, h), 1.0, t.track)
+            ui.canvas.fill(panel.rect(x, r.y + r.height - through, col - 1.0, through), 1.0, t.accent.fade(0.6))
+        }
+        for hz in [100.0f32, 1000.0, 10_000.0] {
+            let x = r.x + r.width * place(hz)
+            ui.canvas.line(panel.Point { x, y: r.y }, panel.Point { x, y: r.y + r.height }, 1.0, t.text.fade(0.08))
+            ui.text(panel.rect(x + 4.0, r.y, 60.0, 12.0), 10.0, .Left, t.dim, if hz < 1000.0 { "100 Hz" } else if hz < 5000.0 { "1 kHz" } else { "10 kHz" })
+        }
+        // Drawing the profile by hand.
+        if ui.drag("profile", r) is .Some(d) {
+            if d.started { face.pen = d.x }
+            let (from, to) = (face.pen.min(d.x), face.pen.max(d.x))
+            for b in (from * last).round().to_u64()..=(to * last).round().to_u64() { ui.keep(b, d.y * 120.0 - 120.0) }
+            face.pen = d.x
+        }
+        let points = [((ui.kept(b) + ui.value(Params.Id.Offset) + 120.0) * y_of).clamp(0.0, 1.0) for b in 0..BANDS]
+        ui.curve(r, t.text) { x =>
+            let at = x * last
+            let i = at.to_u64()
+            dsp.mix(points[i], points[std.num.min(i + 1, BANDS - 1)], at - i.to_f32())
+        }
+
+        ui.card(row)
+        let row = row.inset(8.0)
+        let left = row.cut_left(150.0).inset(4.0).rows(3)
+        ui.toggle(left[0].inset(2.0), Params.Id.Learn)
+        ui.choice(left[1].inset(2.0), Params.Id.Hear)
+        let forget = left[2].inset(2.0)
+        ui.canvas.fill(forget, 6.0, if ui.hovered(forget) { t.dim } else { t.track })
+        ui.text(forget, 11.0, .Center, t.text, "Forget")
+        if ui.clicked("forget", forget) { for b in 0..BANDS { ui.keep(b, FLOOR) } }
+        let k = row.columns(5)
+        ui.knob(k[0], Params.Id.Reduction)
+        ui.knob(k[1], Params.Id.Offset)
+        ui.knob(k[2], Params.Id.Release)
+        ui.knob(k[3], Params.Id.Smooth)
+        ui.knob(k[4], Params.Id.Mix)
+    }
+}

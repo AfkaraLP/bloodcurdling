@@ -1,0 +1,299 @@
+/// Runs a plugin, whatever the host's format: cuts each block where something changes, keeps the
+/// parameters up to date and takes care of bypass.
+namespace vst
+
+/// How many changes one block can hold in time order. Beyond that, they apply early.
+priv const CHANGES: u64 = 2048
+/// Parameter changes land on multiples of this, so dense automation can't cut a block to dust.
+/// Notes are always exact.
+priv const PARAM_STEP: u64 = 16
+
+/// Something the host wants to happen `frame` frames into the block.
+@derive(Copy)
+pub enum Change {
+    Param { index: u64, normal: f64 }
+    Bypass { on: bool }
+    Event { event: Event }
+}
+@derive(Copy) priv struct Timed { frame: u64, change: Change }
+
+/// The part of an [[Engine]] that doesn't depend on the plugin: a block's sound and its changes.
+/// A format fills it in, runs the engine, and empties it.
+pub struct Stage {
+    pub io: Block
+    priv changes: Vec<Timed>
+    priv dry: Vec<f32>
+    priv dry_at: u64
+    priv dry_len: u64
+    /// 1 when the plugin is heard, 0 when it's bypassed, and between them for a few milliseconds.
+    priv wet: f32
+    priv bypass: bool
+    priv tail: Tail
+    /// One for each of its [[Plugin.grids]].
+    priv walks: Vec<Option<Walk>>
+    /// How many of them are in use.
+    priv walking: u64
+    /// The beat this block starts on by the plugin's own count, while the song is stopped.
+    priv idle: f64
+}
+priv const GRIDS: u64 = 16
+/// How far along its [[Grid]] a plugin is.
+@derive(Copy)
+priv struct Walk {
+    next: i64
+    beats: f64
+    /// The beat the next block should start on. Anywhere else means that the song jumped.
+    expects: f64
+    /// The song is stopped, and `Stage.idle` counts instead.
+    idle: bool
+}
+
+pub fn Stage.new(setup: Setup, latency: u64, bypass: bool) -> Stage {
+    let dry_len = latency + setup.max_frames
+    Stage {
+        io: Block { muted: bypass, ..Block.new(setup) }
+        changes: Vec.with_capacity(CHANGES)
+        dry: Vec.filled(setup.channels * dry_len, 0.0)
+        dry_at: 0
+        dry_len
+        wet: if bypass { 0.0 } else { 1.0 }
+        bypass
+        tail: .None
+        walks: Vec.filled(GRIDS, .None)
+        walking: 0
+        idle: 0.0
+    }
+}
+
+/// Queues `change`, keeping what's queued in time order. Never allocates.
+pub fn Stage.push(mut s: Stage, frame: u64, change: Change) {
+    let at = if change is .Event { .. } { frame } else { frame / PARAM_STEP * PARAM_STEP }
+    let timed = Timed { frame: if s.changes.len() < CHANGES { at } else { 0 }, change }
+    if s.changes.len() >= CHANGES {
+        // Losing a note's end would leave it hanging, so something else has to give: the newest
+        // parameter change, or nothing if there are only notes.
+        for i in 0..CHANGES {
+            let k = CHANGES - 1 - i
+            if !(s.changes[k].change is .Event { .. }) { s.changes[k] = timed; return }
+        }
+        return
+    }
+    let i = s.changes.len()
+    s.changes.push(timed)
+    while i > 0 && s.changes[i - 1].frame > timed.frame {
+        s.changes[i] = s.changes[i - 1]
+        i -= 1
+    }
+    s.changes[i] = timed
+}
+
+/// The whole of one channel, for a format to fill in or copy out.
+pub fn Stage.whole(mut s: Stage, channel: u64, frames: u64) -> [f32] from { s } {
+    let start = channel * s.io.capacity
+    s.io.wave.slice_mut(start, start + frames)
+}
+pub fn Stage.whole_side(mut s: Stage, channel: u64, frames: u64) -> [f32] from { s } {
+    let start = channel * s.io.capacity
+    s.io.side.slice_mut(start, start + frames)
+}
+pub fn Stage.set_transport(mut s: Stage, t: Transport) { s.io.transport = t }
+pub fn Stage.transport(s: Stage) -> Transport { s.io.transport }
+/// What the plugin's [[Plugin.tail]] was after the last block.
+pub fn Stage.tail(s: Stage) -> Tail { s.tail }
+/// An editor has seen meter `index`, so its next peak starts afresh.
+pub fn Stage.forget_meter(mut s: Stage, index: u64) { s.io.unseen[index] = false }
+/// The meters, up to the last one that was ever used.
+pub fn Stage.meters(s: Stage) -> [f32] from { s } { s.io.meters.view_of()[..s.io.metered] }
+/// Says whether the plugin's window is open.
+pub fn Stage.watch(mut s: Stage, open: bool) { s.io.watched = open }
+pub fn Stage.sent(s: Stage) -> [Sent] from { s } { s.io.sent.view_of() }
+
+/// Keeps a copy of the input, so bypass has something to fade to.
+priv fn Stage.keep_dry(mut s: Stage, frames: u64) {
+    for ch in 0..s.io.channels {
+        let row = ch * s.dry_len
+        let from = ch * s.io.capacity
+        let at = s.dry_at
+        for i in 0..frames {
+            s.dry[row + at] = s.io.wave[from + i]
+            at += 1
+            if at == s.dry_len { at = 0 }
+        }
+    }
+}
+
+/// Narrows `io` to the frame something happens on.
+priv fn Block.point_at(mut b: Block, at: u64, frames: u64) {
+    b.from = std.num.min(at, std.num.max(frames, 1) - 1)
+    b.frames = 1
+}
+
+/// Fades between the plugin and its delayed input.
+priv fn Stage.mix_dry(mut s: Stage, frames: u64) {
+    let target: f32 = if s.bypass { 0.0 } else { 1.0 }
+    let step: f32 = 1.0 / (0.005 * s.io.rate).max(1.0)
+    let latency = s.dry_len - s.io.capacity
+    let start = (s.dry_at + s.dry_len - latency) % s.dry_len
+    let first = s.wet
+    for ch in 0..s.io.channels {
+        let row = ch * s.dry_len
+        let from = ch * s.io.capacity
+        let at = start
+        let wet = first
+        for i in 0..frames {
+            wet = if wet < target { (wet + step).min(target) } else { (wet - step).max(target) }
+            s.io.wave[from + i] = s.io.wave[from + i] * wet + s.dry[row + at] * (1.0 - wet)
+            at += 1
+            if at == s.dry_len { at = 0 }
+        }
+        s.wet = wet
+    }
+}
+
+/// The first step of grid `k` from frame `at` on, as its frame in the host's block and its number.
+priv fn Stage.step_from(mut s: Stage, k: u64, g: Grid, at: u64) -> Option<(u64, i64)> {
+    let t = s.io.transport
+    let per_frame = t.tempo / (60.0 * s.io.rate.to_f64())
+    // Hosts say odd things now and then. Written so that a NaN fails as well.
+    if !((t.playing || g.always) && per_frame > 0.0 && t.beat.abs() < 1.0e9 && g.beats > 0.0) { s.walks[k] = .None; return .None }
+    let beats = g.beats.max(0.01)
+    let swing = g.swing.max(0.0).min(0.9).to_f64()
+    let n: i64 = 0
+    // The first one to start in a stopped song is where the others count from.
+    if !t.playing && !s.is_idling() { s.idle = -(at.to_f64() * per_frame) }
+    let start = if t.playing { t.beat } else { s.idle }
+    if s.walks[k] is .Some(w) { if w.beats == beats { n = w.next } else { s.walks[k] = .None } }
+    if s.walks[k] is .None {
+        n = ((start + at.to_f64() * per_frame) / beats).floor().to_i64() - 1
+        while frame_of(n, beats, swing, start, per_frame) < at.to_f64() { n += 1 }
+        s.walks[k] = .Some(Walk { next: n, beats, expects: start, idle: !t.playing })
+    }
+    .Some((frame_of(n, beats, swing, start, per_frame).max(at.to_f64()).to_u64(), n))
+}
+priv fn Stage.is_idling(s: Stage) -> bool {
+    for k in 0..s.walking { if s.walks[k] is .Some(w) { if w.idle { return true } } }
+    false
+}
+/// Stops counting the grids from `k` on.
+priv fn Stage.walk_only(mut s: Stage, k: u64) {
+    for i in k..s.walking { s.walks[i] = .None }
+    s.walking = k
+}
+/// A thousandth of a frame late still counts as on time, so that rounding can't move a step.
+priv fn frame_of(n: i64, beats: f64, swing: f64, start: f64, per_frame: f64) -> f64 {
+    let late = if n % 2 != 0 { swing } else { 0.0 }
+    (((n.to_f64() + late) * beats - start) / per_frame - 0.001).ceil().min(1.0e12)
+}
+
+/// A plugin that is ready to play.
+pub struct Engine<T, P> {
+    priv plugin: T
+    priv specs: Vec<ParamSpec>
+    priv plain: Vec<f32>
+    /// The values each slot's sound was last made with, one slot after the other.
+    priv made: Vec<f32>
+}
+
+/// Starts `T` with these normalized parameter values.
+pub fn Engine.start<T: Plugin<P> + Prove, P: Params>(setup: Setup, normal: [f64]) -> Engine<T, P> {
+    let specs = Params.specs<P>()
+    let plain = [specs[i].plain(normal[i]) for i in 0..specs.len()]
+    let plugin = Plugin.new<T>(setup, Params.load<P>(plain))
+    let made = [plain[i % plain.len()] for i in 0..plain.len() * std.num.min(Plugin.info<T>().sounds, MOST_SOUNDS)]
+    Engine { plugin, specs, plain, made }
+}
+/// Asks for the sounds that depend on what has just moved.
+priv fn Engine.remake<T: Plugin<P> + Prove, P: Params>(mut e: Engine<T, P>, mut stage: Stage) {
+    let n = e.plain.len()
+    if e.made.is_empty() { return }
+    for slot in 0..std.num.min(stage.sounds(), e.made.len() / n) {
+        if !Plugin.remakes<T>(slot, Params.load<P>(e.made.view_of()[slot * n..slot * n + n]), Params.load<P>(e.plain)) { continue }
+        for i in 0..n { e.made[slot * n + i] = e.plain[i] }
+        stage.io.prepare(slot)
+    }
+}
+
+pub fn Engine.latency<T: Plugin<P> + Prove, P: Params>(e: Engine<T, P>) -> u32 { Plugin.latency(e.plugin) }
+pub fn Engine.tail<T: Plugin<P> + Prove, P: Params>(e: Engine<T, P>) -> Tail { Plugin.tail(e.plugin) }
+
+/// Processes `frames` frames of `stage`, stopping wherever something changes.
+pub fn Engine.run<T: Plugin<P> + Prove, P: Params>(mut e: Engine<T, P>, mut stage: Stage, frames: u64) {
+    stage.io.sent.clear()
+    stage.io.settled = 0
+    // A tempo that glides makes the song a little early or late. More than that is a jump.
+    let song = stage.io.transport
+    for k in 0..stage.walking {
+        if stage.walks[k] is .Some(w) { if w.idle == song.playing || !(((if w.idle { stage.idle } else { song.beat }) - w.expects).abs() < 0.05) { stage.walks[k] = .None } }
+    }
+    let dry = stage.dry_len > stage.io.capacity || stage.bypass || stage.wet < 1.0
+    // A bypass switched on in this block still needs the block's input.
+    for c in stage.changes { if c.change is .Bypass { .. } { dry = true } }
+    if dry { stage.keep_dry(frames) }
+    let at: u64 = 0
+    let next: u64 = 0
+    // The first frame each grid can still have a step on, so that none comes twice.
+    let stepped: [u64; 16] = [0; 16]
+    // Runs once even for an empty block: hosts send those just to change parameters.
+    loop {
+        let moved = false
+        while next < stage.changes.len() && stage.changes[next].frame <= at {
+            match stage.changes[next].change {
+                .Param { index, normal } => {
+                    e.plain[index] = e.specs[index].plain(normal)
+                    moved = true
+                }
+                .Bypass { on } => {
+                    if on != stage.bypass { stage.io.hush(at) }
+                    stage.bypass = on
+                    stage.io.muted = on
+                }
+                .Event { event } => {
+                    // A bypassed plugin lets notes through, as it does sound.
+                    if stage.bypass && !(event is .Kept) { stage.io.pass_on(at, event) }
+                    if moved { Prove.load(mut e.plugin, e.plain); e.remake(mut stage); moved = false }
+                    stage.io.point_at(at, frames)
+                    Plugin.event(mut e.plugin, mut stage.io, event)
+                }
+            }
+            next += 1
+        }
+        if moved { Prove.load(mut e.plugin, e.plain); e.remake(mut stage) }
+        if at >= frames { break }
+        let until = if next < stage.changes.len() { std.num.min(stage.changes[next].frame, frames) } else { frames }
+        let k: u64 = 0
+        let here = false
+        while k < GRIDS {
+            let .Some(g) = Plugin.grids(e.plugin, k) else { break }
+            stage.walking = std.num.max(stage.walking, k + 1)
+            if stage.step_from(k, g, std.num.max(at, stepped[k])) is .Some((frame, number)) {
+                if frame == at {
+                    if stage.walks[k] is .Some(w) { stage.walks[k] = .Some(Walk { next: number + 1, ..w }) }
+                    stepped[k] = at + 1
+                    stage.io.point_at(at, frames)
+                    Plugin.event(mut e.plugin, mut stage.io, .Step { number, grid: k })
+                    here = true
+                } else { until = std.num.min(until, frame) }
+            }
+            k += 1
+        }
+        // A step can change what the grids are.
+        if here { continue }
+        stage.walk_only(k)
+        stage.io.from = at
+        stage.io.frames = until - at
+        Plugin.process(mut e.plugin, mut stage.io)
+        stage.io.start_later(until)
+        stage.io.end_due(until)
+        at = until
+    }
+    let beats = frames.to_f64() * song.tempo / (60.0 * stage.io.rate.to_f64())
+    if stage.is_idling() { stage.idle += beats }
+    for k in 0..stage.walking {
+        if stage.walks[k] is .Some(w) { stage.walks[k] = .Some(Walk { expects: if w.idle { stage.idle } else { song.beat + beats }, ..w }) }
+    }
+    stage.io.turn_page(frames)
+    stage.changes.clear()
+    stage.io.told = false
+    stage.tail = Plugin.tail(e.plugin)
+    if dry { stage.mix_dry(frames); stage.dry_at = (stage.dry_at + frames) % stage.dry_len }
+}

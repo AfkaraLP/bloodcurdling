@@ -1,0 +1,180 @@
+/// What a host gets when it opens the file: the list of plugins in it.
+namespace vst.vst3
+
+/// What a plugin package's `vst3.blood` provides to answer `GetPluginFactory`.
+pub extern service Entry {
+    fn factory() -> u64 = "vst_factory"
+}
+
+priv struct Factory { classes: Vec<vst.Described>, refs: u32 }
+
+priv extern service Slots3 {
+    @c_symbol("vst_f_query") fn query() -> std.ffi.CFn<fn(Face, u64, u64) -> i32>
+    @c_symbol("vst_f_retain") fn retain() -> std.ffi.CFn<fn(Face) -> u32>
+    @c_symbol("vst_f_release") fn release() -> std.ffi.CFn<fn(Face) -> u32>
+    @c_symbol("vst_f_info") fn info() -> std.ffi.CFn<fn(Face, u64) -> i32>
+    @c_symbol("vst_f_count") fn count() -> std.ffi.CFn<fn(Face) -> i32>
+    @c_symbol("vst_f_class") fn class_info() -> std.ffi.CFn<fn(Face, i32, u64) -> i32>
+    @c_symbol("vst_f_create") fn create() -> std.ffi.CFn<fn(Face, u64, u64, u64) -> i32>
+    @c_symbol("vst_f_class_2") fn class_info_2() -> std.ffi.CFn<fn(Face, i32, u64) -> i32>
+    @c_symbol("vst_f_class_w") fn class_info_w() -> std.ffi.CFn<fn(Face, i32, u64) -> i32>
+    @c_symbol("vst_f_context") fn context() -> std.ffi.CFn<fn(Face, u64) -> i32>
+}
+
+/// The class id a session stores: a hash of the plugin's id.
+pub fn class_id(info: vst.Info) -> Iid {
+    let key: str = if info.id != "" { info.id.clone() } else { "${info.vendor}/${info.name}" }
+    Iid { a: hash(key, 0xcbf2_9ce4_8422_2325), b: hash(key, 0x9ae1_6a3b_2f90_404f) }
+}
+priv fn hash(text: str, start: u64) -> u64 {
+    let h = start
+    for i in 0..text.len() { h = (h ^ text.byte(i).to_u64()).wrapping_mul(0x0000_0100_0000_01b3) }
+    h ^ (h >> 29)
+}
+
+/// Asks the package for its plugins until it runs out, or repeats itself as a package with a single
+/// plugin does.
+priv fn all_classes() -> Vec<vst.Described> needs { Code } {
+    let out: Vec<vst.Described> = []
+    for i in 0..64u32 {
+        let h = Code.ask(vst.Call.describe(i))
+        if h == 0 { break }
+        let .Some(d) = move std.hot.try_box_into_inner<vst.Described>(h) else { break }
+        if out.len() > 0 && class_id(out[0].info) == class_id(d.info) { break }
+        out.push(move d)
+    }
+    out
+}
+
+
+@export("vst_factory") pub fn new_factory() -> u64 {
+    provide { std.Unsafe } { provide { Mem, Code, Slots3 } {
+        let cell = Mem.calloc(bytes_of(1), bytes_of(24 + 8 * 10))
+        if cell == 0 { return 0 }
+        poke<u64>(cell, std.hot.box_new_shared<Factory>(Factory { classes: all_classes(), refs: 1 }))
+        poke<u64>(cell + 8, cell + 24)
+        poke<u64>(cell + 16, cell)
+        let table = [
+            Slots3.query().raw(), Slots3.retain().raw(), Slots3.release().raw(), Slots3.info().raw(), Slots3.count().raw()
+            Slots3.class_info().raw(), Slots3.create().raw(), Slots3.class_info_2().raw(), Slots3.class_info_w().raw()
+            Slots3.context().raw()
+        ]
+        for i in 0..table.len() { poke<u64>(cell + 24 + 8 * i, table[i]) }
+        cell + 8
+    } }
+}
+
+priv fn with_factory<R>(f: Face, g: |mut Factory| -> R from { g }) -> Option<R> needs { std.Unsafe } {
+    let h = peek<u64>(f.cell)
+    for _ in 0..200_000 {
+        if move std.hot.try_with_box_mut<Factory, R>(h, g) is .Some(r) { return .Some(move r) }
+    }
+    .None
+}
+
+@c_fn("vst_f_query") pub fn f_query(f: Face, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        if iid == 0 || out == 0 { return BAD_ARGUMENT }
+        let want = read_iid(iid)
+        if want != UNKNOWN && want != FACTORY && want != FACTORY_2 && want != FACTORY_3 {
+            poke<u64>(out, 0)
+            return NO_INTERFACE
+        }
+        let _ = with_factory(f) { x => x.refs += 1 }
+        poke<u64>(out, f.cell + 8)
+        OK
+    }
+}
+@c_fn("vst_f_retain") pub fn f_retain(f: Face) -> u32 {
+    provide { std.Unsafe } { with_factory(f) { x => { x.refs += 1; x.refs } } ?? 1 }
+}
+@c_fn("vst_f_release") pub fn f_release(f: Face) -> u32 {
+    provide { std.Unsafe } { provide { Mem } {
+        let left = with_factory(f) { x => { x.refs -= 1; x.refs } } ?? 1
+        if left == 0 {
+            let _ = std.hot.try_box_drop<Factory>(peek<u64>(f.cell))
+            Mem.free(f.cell)
+        }
+        left
+    } }
+}
+@c_fn("vst_f_info") pub fn f_info(f: Face, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        let i = with_factory<Option<vst.Info>>(f) { x => if x.classes.len() > 0 { .Some(x.classes[0].info.clone()) } else { .None } }
+        let .Some(.Some(info)) = move i else { return FAILED }
+        poke_text(out, 64, info.vendor)
+        poke_text(out + 64, 256, info.url)
+        poke_text(out + 320, 128, info.email)
+        poke<i32>(out + 448, 16)
+        OK
+    }
+}
+@c_fn("vst_f_count") pub fn f_count(f: Face) -> i32 { provide { std.Unsafe } { with_factory(f) { x => x.classes.len().to_i32() } ?? 0 } }
+
+priv fn info_at(f: Face, index: i32) -> Option<vst.Info> needs { std.Unsafe } {
+    if index < 0 { return .None }
+    let i = index.to_u64()
+    with_factory<Option<vst.Info>>(f) { x => if i < x.classes.len() { .Some(x.classes[i].info.clone()) } else { .None } } ?? .None
+}
+priv fn category(info: vst.Info) -> str {
+    if info.category != "" { info.category.clone() } else if info.role is .Effect { "Fx" } else { "Instrument|Synth" }
+}
+/// The start all three class structs share: id, how many may exist, and the kind of class.
+priv fn poke_class(out: u64, info: vst.Info) needs { std.Unsafe } {
+    write_iid(out, class_id(info))
+    poke<i32>(out + 16, 0x7FFF_FFFF)
+    poke_text(out + 20, 32, "Audio Module Class")
+}
+@c_fn("vst_f_class") pub fn f_class(f: Face, index: i32, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        let .Some(info) = move info_at(f, index) else { return BAD_ARGUMENT }
+        poke_class(out, info)
+        poke_text(out + 52, 64, info.name)
+        OK
+    }
+}
+@c_fn("vst_f_class_2") pub fn f_class_2(f: Face, index: i32, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        let .Some(info) = move info_at(f, index) else { return BAD_ARGUMENT }
+        poke_class(out, info)
+        poke_text(out + 52, 64, info.name)
+        poke<u32>(out + 116, 0)
+        poke_text(out + 120, 128, category(info))
+        poke_text(out + 248, 64, info.vendor)
+        poke_text(out + 312, 64, info.version)
+        poke_text(out + 376, 64, "VST 3.8.1")
+        OK
+    }
+}
+@c_fn("vst_f_class_w") pub fn f_class_w(f: Face, index: i32, out: u64) -> i32 {
+    provide { std.Unsafe } {
+        let .Some(info) = move info_at(f, index) else { return BAD_ARGUMENT }
+        poke_class(out, info)
+        poke_wide(out + 52, 64, info.name)
+        poke<u32>(out + 180, 0)
+        poke_text(out + 184, 128, category(info))
+        poke_wide(out + 312, 64, info.vendor)
+        poke_wide(out + 440, 64, info.version)
+        poke_wide(out + 568, 64, "VST 3.8.1")
+        OK
+    }
+}
+@c_fn("vst_f_context") pub fn f_context(f: Face, context: u64) -> i32 { OK }
+
+@c_fn("vst_f_create") pub fn f_create(f: Face, cid: u64, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe } { provide { Mem, Host, Code, Slots, Threads } {
+        if cid == 0 || iid == 0 || out == 0 { return BAD_ARGUMENT }
+        let want = read_iid(cid)
+        let found = with_factory<Option<u32>>(f) { x =>
+            for i in 0..x.classes.len() { if class_id(x.classes[i].info) == want { break .Some(i.to_u32()) } } else { .None }
+        }
+        let .Some(.Some(plugin)) = found else { return BAD_ARGUMENT }
+        let h = Code.ask(vst.Call.describe(plugin))
+        let .Some(d) = move std.hot.try_box_into_inner<vst.Described>(h) else { return FAILED }
+        let cell = new_cell(plugin, d)
+        if cell == 0 { return FAILED }
+        let r = hand_out(cell, iid, out)
+        let _ = let_go(cell)
+        r
+    } }
+}

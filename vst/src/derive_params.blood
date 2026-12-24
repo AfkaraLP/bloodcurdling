@@ -1,0 +1,441 @@
+/// How `@derive(vst.Params)` turns a struct into parameters.
+///
+/// A field's type says what values it can hold, and that is where the range comes from:
+///
+/// | Field type | Parameter |
+/// |---|---|
+/// | `type Cutoff = f32 where self >= 20.0 && self <= 20000.0` | a knob over that range |
+/// | `type Voices = u32 where self >= 1 && self <= 16` | a knob with 16 stops |
+/// | `type Shift = i32 where self >= -24 && self <= 24` | the same below zero |
+/// | `bool` | a switch |
+/// | an enum with `@derive(Copy, vst.Choice)` | a list |
+/// | another struct with `@derive(Copy, vst.Params)` | a group of parameters |
+/// | an array of those, `[Op; 4]` | as many groups |
+///
+/// `ops: [Op; 4]` with a `ratio` in it makes "Ops 1 Ratio" to "Ops 4 Ratio", and [[at]] names one of
+/// them. A group starts where its own parameters do, unless the field has a default: `= my_ops()`,
+/// a function that returns them. `@vst.Params(names: "Kick, Snare") drums: [Drum; 2]` calls them
+/// "Kick Decay" and "Snare Decay" instead.
+///
+/// For a row of single values, make a struct with one field and no name for it. This is "Step 1" to
+/// "Step 16":
+///
+/// ```blood
+/// pub struct Step { @vst.Params(default: "0 %", name: "") level: Percent }
+/// // in the parameters:
+/// @vst.Params(name: "Step") steps: [Step; 16]
+/// ```
+///
+/// To start a group elsewhere, give its field a function that returns it: `Op { ratio: Ratio(2), ..vst.Params.start<Op>() }` changes one value.
+///
+/// A knob says where it starts in its attribute, with a unit. One with stops can use `= value`
+/// instead if it has no unit, as switches and lists do.
+///
+/// Everything that can be wrong with a declaration is refused here, on the field, in words.
+namespace vst
+
+/// Settings for one parameter: `@vst.Params(default: "1 kHz", curve: .Log) cutoff: Cutoff`.
+pub struct ParamAttrs {
+    /// Where a knob starts, with its unit: `"-6 dB"`, `"1.5 kHz"`, `"20 ms"`, `"50 %"`, `"7 st"`,
+    /// `"0.7"`, and `"C3"` for a whole number that is a key (60). The unit is also how the host shows it. Other kinds of field use an ordinary
+    /// default: `mode: Mode = .Soft`.
+    pub default: str = ""
+    /// What the host shows. Without it, `filter_drive` is shown as "Filter Drive". The only field of
+    /// a group can have `""`, and is then called what the group is.
+    pub name: str = ""
+    /// For an array of groups, what each is called: `"Kick, Snare, Hat"`.
+    pub names: str = ""
+    /// What saved sessions refer to. Set it to the old name when you rename a field.
+    pub id: str = ""
+    pub curve: Curve = .Linear
+}
+
+/// A plugin's parameters. Derive it: `@derive(Copy, vst.Params) pub struct Params { .. }`.
+@deriver(
+    vst.derive_params,
+    attrs: vst.ParamAttrs,
+    outputs: ["default", "enum {T}.Id", "impl vst.ParamId for {T}.Id"],
+    uses: [vst.internal.number, vst.internal.whole, vst.internal.toggle, vst.internal.choice, vst.internal.pick, vst.Choice, vst.internal.group, vst.internal.join, vst.internal.join_plain, vst.internal.part, vst.internal.of_number, vst.internal.of_whole, vst.internal.signed, vst.internal.of_signed, vst.internal.to_signed, vst.internal.of_toggle, vst.internal.of_choice, vst.Unit, vst.Curve, vst.ParamId, std.Option],
+)
+pub trait Params {
+    /// Every parameter, in field order.
+    fn specs() -> Vec<ParamSpec>
+    /// The struct these plain values make, one per parameter in field order.
+    fn load(plain: [f32]) -> Self
+    /// Every parameter where it starts.
+    fn start() -> Self
+    /// The plain values, which [[load]] turns back into the struct.
+    fn save(p: Self) -> Vec<f32>
+}
+
+priv struct Range { min: f64, max: f64 }
+
+priv fn no(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+/// `"20_000.0f32"` is 20000.
+priv fn rule_number(text: str) -> Option<f64> {
+    let t: str = ""
+    let raw = text.trim()
+    if raw.starts_with("(") && raw.ends_with(")") { return rule_number(raw[1..raw.len() - 1].clone()) }
+    for part in raw.split("_") { t.push(part) }
+    for suffix in ["f32", "u32", "i32"] { if t.ends_with(suffix) { t = t[0..t.len() - 3].clone() } }
+    let negative = t.starts_with("-")
+    if negative { t = t[1..].trim() }
+    let n: f64 = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => return .None }
+    .Some(if negative { -n } else { n })
+}
+
+/// Reads `self >= A && self <= B`, in any order and either way around.
+priv fn rule_range(field: str, r: std.meta.Refined) -> Range fails { std.meta.Refused } {
+    let help = "write it as `type ${r.name} = f32 where self >= 0.0 && self <= 1.0`"
+    let min: Option<f64> = .None
+    let max: Option<f64> = .None
+    for part in r.rule.split("&&") {
+        let up = part.split(">=")
+        let down = part.split("<=")
+        let (small, big) = if up.len() == 2 { (up[1].trim(), up[0].trim()) }
+            else if down.len() == 2 { (down[0].trim(), down[1].trim()) }
+            else { fail no(field, "a parameter's range needs both ends, but `${r.name}` is `${r.rule}`: $help") }
+        if big == "self" { min = rule_number(small) }
+        else if small == "self" { max = rule_number(big) }
+        else { fail no(field, "`${part.trim()}` in `${r.name}` isn't an end of a range: $help") }
+    }
+    let .Some(lo) = min else { fail no(field, "`${r.name}` has no lowest value written as a number (its rule is `${r.rule}`): $help") }
+    let .Some(hi) = max else { fail no(field, "`${r.name}` has no highest value written as a number (its rule is `${r.rule}`): $help") }
+    if lo >= hi { fail no(field, "`${r.name}` goes from $lo to $hi, which is backwards or empty") }
+    Range { min: lo, max: hi }
+}
+
+/// The units a default can be written in: what follows the number, the unit, and how many of it.
+priv const SUFFIXES: [(str, str, f64); 17] = [
+    ("dB", "Decibels", 1.0), ("kHz", "Hertz", 1000.0), ("Hz", "Hertz", 1.0), ("ms", "Seconds", 0.001),
+    ("s", "Seconds", 1.0), ("%", "Percent", 0.01), ("semitones", "Semitones", 1.0), ("semitone", "Semitones", 1.0),
+    ("st", "Semitones", 1.0), ("cents", "Cents", 1.0), ("ct", "Cents", 1.0), ("°", "Degrees", 1.0), ("deg", "Degrees", 1.0),
+    (":1", "Ratio", 1.0), ("beats", "Beats", 1.0), ("beat", "Beats", 1.0), ("", "None", 1.0),
+]
+
+priv struct Start { value: f64, unit: str }
+
+/// Reads `"1.5 kHz"` as 1500 and `Hertz`.
+priv fn read_start(field: str, text: str, r: std.meta.Refined, range: Range) -> Start fails { std.meta.Refused } {
+    let cut = 0
+    while cut < text.len() && (is_number_byte(text.byte(cut)) || text.byte(cut) == '_') { cut += 1 }
+    let suffix: str = text[cut..].trim()
+    let .Some(n) = rule_number(text[..cut].trim()) else { fail no(field, "the default `$text` doesn't start with a number") }
+    for row in SUFFIXES {
+        if row.0 == suffix {
+            let value = n * row.2
+            if row.1 == "Percent" && range.max > 10.0 {
+                fail no(field, "100 % is 1.0, so `${r.name}` should end at 1.0 rather than ${range.max}")
+            }
+            if suffix == "ms" && range.max > 100.0 {
+                fail no(field, "times are in seconds, so `${r.name}` should go from ${range.min / 1000.0} to ${range.max / 1000.0} rather than ${range.min} to ${range.max}")
+            }
+            if value < range.min || value > range.max {
+                fail no(field, "the default `$text` is outside `${r.name}`, which goes from ${range.min} to ${range.max}")
+            }
+            return Start { value, unit: row.1.clone() }
+        }
+    }
+    fail no(field, "`$suffix` in the default `$text` isn't a unit. Use dB, Hz, kHz, ms, s, %, st, ct, °, :1 or beats, or no unit")
+}
+
+/// The same for whole numbers: `"-3 st"`.
+priv fn read_stop(field: str, text: str, r: std.meta.Refined, range: Range) -> Start fails { std.meta.Refused } {
+    for scaled in ["%", "ms", "kHz"] { if text.ends_with(scaled) { fail no(field, "`$scaled` needs values between the whole ones: build `${r.name}` on `f32`") } }
+    if note_number(text) is .Some(n) {
+        let value = n.to_f64()
+        if value < range.min || value > range.max { fail no(field, "the default `$text` is key $n, which is outside `${r.name}`: it goes from ${range.min} to ${range.max}") }
+        return Start { value, unit: "Note" }
+    }
+    let s = read_start(field, text, r, range)?
+    if s.value != s.value.floor() { fail no(field, "the default `$text` isn't a whole number, and `${r.name}` only holds those") }
+    s
+}
+
+/// `filter_drive` is "Filter Drive", and `LowPass` is "Low Pass".
+priv fn title(name: str) -> str {
+    let out: str = ""
+    let up = true
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '_' { up = true; continue }
+        let capital = c >= 'A' && c <= 'Z'
+        if (up || capital) && out.len() > 0 && !out.ends_with(" ") { if up || !(name.byte(i - 1) >= 'A' && name.byte(i - 1) <= 'Z') { out.push(" ") } }
+        let small = c >= 'a' && c <= 'z'
+        let shown: u8 = if up && small { c - 32 } else { c }
+        out.push(std.text.from_utf8([shown]) ?? "")
+        up = false
+    }
+    out
+}
+
+/// `filter_drive` is `FilterDrive`, its name in `Params.Id`.
+priv fn camel(name: str) -> str { title(name).replace(" ", "") }
+
+priv fn f32_lit(mut b: std.meta.Builder, x: f64) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Lit { lit: .F32 { bits: x.to_f32().to_bits() } })
+}
+
+/// What the parameters in a struct are saved as, those in groups included.
+priv fn keys_in(s: std.meta.Schema, def: std.meta.Def, before: str, depth: u64) -> Vec<str> fails { std.meta.Refused } {
+    let out: Vec<str> = []
+    if depth > 4 { fail no(before, "groups can be four deep, and no group can hold itself") }
+    let .Struct { fields, .. } = std.meta.def_info(s, def).shape else { return out }
+    for f in fields {
+        let key: str = std.meta.attr_str(f.attrs, "id", f.name)?
+        if group_of(s, f) is .Some(g) {
+            for nth in 0..std.num.max(g.copies, 1) {
+                let which: str = if g.copies == 0 { "" } else { "${nth + 1}" }
+                for k in keys_in(s, g.def, "$before$key$which.", depth + 1)? { out.push(k.clone()) }
+            }
+        } else { out.push("$before$key") }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Group { def: std.meta.Def, ty: std.meta.Ty, copies: u64 }
+/// The struct a field is made of, and how many: 0 if it isn't an array.
+priv fn group_of(s: std.meta.Schema, f: std.meta.Field) -> Option<Group> {
+    if f.refined.is_some() { return .None }
+    let (ty, copies) = match std.meta.ty_node(s, f.ty) { .Array { len, elem } => (elem, len.to_u64()), _ => (f.ty, 0u64) }
+    let .Named { def, .. } = std.meta.ty_node(s, ty) else { return .None }
+    let .Struct { linear: false, .. } = std.meta.def_info(s, def).shape else { return .None }
+    .Some(Group { def, ty, copies })
+}
+
+priv fn param_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields = match info.shape {
+        .Struct { linear: false, fields } => fields
+        _ => fail no("", "`vst.Params` goes on a struct with one field per parameter")
+    }
+    let number = std.meta.declared_use(s, "vst.internal.number")?
+    let whole = std.meta.declared_use(s, "vst.internal.whole")?
+    let toggle = std.meta.declared_use(s, "vst.internal.toggle")?
+    let choice = std.meta.declared_use(s, "vst.internal.choice")?
+    let pick = std.meta.declared_use(s, "vst.internal.pick")?
+    let group = std.meta.declared_use(s, "vst.internal.group")?
+    let labels = std.meta.declared_use(s, "vst.Choice")?
+    let join = std.meta.declared_use(s, "vst.internal.join")?
+    let join_plain = std.meta.declared_use(s, "vst.internal.join_plain")?
+    let part = std.meta.declared_use(s, "vst.internal.part")?
+    let of_number = std.meta.declared_use(s, "vst.internal.of_number")?
+    let of_whole = std.meta.declared_use(s, "vst.internal.of_whole")?
+    let signed = std.meta.declared_use(s, "vst.internal.signed")?
+    let of_signed = std.meta.declared_use(s, "vst.internal.of_signed")?
+    let to_signed = std.meta.declared_use(s, "vst.internal.to_signed")?
+    let of_toggle = std.meta.declared_use(s, "vst.internal.of_toggle")?
+    let of_choice = std.meta.declared_use(s, "vst.internal.of_choice")?
+    let unit_t = std.meta.declared_use(s, "vst.Unit")?
+    let curve_t = std.meta.declared_use(s, "vst.Curve")?
+    let b = std.meta.builder(s)
+    let target = s.target
+    // The record of starting values. Its fields are known once every parameter is read, so the
+    // loop below reads a field of it through `Self.start()`.
+    let base = quote { $(s.trait_def).start::<$(std.meta.named_ty(mut b, target))>() }
+    let starts: Vec<std.meta.FieldInit> = []
+    let plain = std.meta.param(mut b, 0)
+    // One list for each field or copy of a group.
+    let parts: Vec<std.meta.Expr> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    let ids: Vec<std.meta.Variant> = []
+    // Where each field's parameters start, how many copies there are, and how many are in one.
+    let places: Vec<(u64, u64, u64)> = []
+    let saved: Vec<std.meta.Expr> = []
+    let me = std.meta.param(mut b, 0)
+    let next: u64 = 0
+
+    let taken: Vec<(u32, str)> = []
+    for key in keys_in(s, target, "", 0)? {
+        let id = param_id(key)
+        for t in taken {
+            if t.0 == id { fail no("", "`$key` and `${t.1}` get the same id. Give one of them another with `@vst.Params(id: \"...\")`") }
+        }
+        taken.push((id, key.clone()))
+    }
+
+    for at in 0..fields.len() {
+        let f = fields[at]
+        let key: str = std.meta.attr_str(f.attrs, "id", f.name)?
+        let shown: str = std.meta.attr_str(f.attrs, "name", title(f.name))?
+        let names: Vec<str> = [n.trim() for n in std.meta.attr_str(f.attrs, "names", "")?.split(",")]
+        let named = names.len() > 1 || names[0] != ""
+        if named && !(group_of(s, f) is .Some(g) && g.copies > 0) { fail no(f.name, "only an array of groups takes `names`") }
+        if shown == "" && fields.len() > 1 { fail no(f.name, "only a struct with a single field can leave out its name") }
+        let written: str = std.meta.attr_str(f.attrs, "default", "")?
+        let curve_name: str = std.meta.attr_variant(f.attrs, "curve")? ?? "Linear"
+        let curve = std.meta.enum_unit(mut b, curve_t, curve_name)
+        let start = quote { $base.$(f.name) }
+        let mine = quote { $me.$(f.name) }
+        ids.push(std.meta.Variant { name: camel(f.name), fields: [], attrs: [], doc: "The `${f.name}` parameter." })
+
+        if group_of(s, f) is .Some(g) {
+            if written != "" || curve_name != "Linear" { fail no(f.name, "`${f.name}` is a group, and takes no default or curve of its own. To start it elsewhere, write a function that returns the values: `${f.name}: ... = my_${f.name}()`") }
+            let size = keys_in(s, g.def, "", 1)?.len()
+            if named && names.len() != g.copies { fail no(f.name, "`names` has ${names.len()} names, and `${f.name}` ${g.copies} copies") }
+            places.push((next, std.num.max(g.copies, 1), size))
+            if f.default is .Required {
+                let one = quote { $(s.trait_def).start::<$(g.ty)>() }
+                starts.push(std.meta.FieldInit { name: f.name.clone(), value: if g.copies == 0 { one } else { std.meta.push_expr(mut b, .ArrayRepeat { len: g.copies.to_u32(), value: one }) } })
+            }
+            let made: Vec<std.meta.Expr> = []
+            for nth in 0..std.num.max(g.copies, 1) {
+                let k = std.meta.u64_lit(mut b, nth)
+                let shown_nth = std.meta.u64_lit(mut b, if g.copies == 0 { 0 } else { nth + 1 })
+                let from = std.meta.u64_lit(mut b, next)
+                let to = std.meta.u64_lit(mut b, next + size)
+                let called: str = if named { names[nth].clone() } else { shown.clone() }
+                let numbered = std.meta.push_expr(mut b, .Lit { lit: .Bool { value: g.copies > 0 && !named } })
+                let its_start = if g.copies == 0 { start } else { quote { $start[$k] } }
+                let its_self = if g.copies == 0 { mine } else { quote { $mine[$k] } }
+                parts.push(quote { $group($key, $called, $shown_nth, $numbered, $(s.trait_def).specs::<$(g.ty)>(), $(s.trait_def).save::<$(g.ty)>($its_start)) })
+                saved.push(quote { $(s.trait_def).save::<$(g.ty)>($its_self) })
+                made.push(quote { $(s.trait_def).load::<$(g.ty)>($part($plain, $from, $to)) })
+                next += size
+            }
+            inits.push(std.meta.FieldInit { name: f.name.clone(), value: if g.copies == 0 { made[0] } else { quote { [..$made] } } })
+            continue
+        }
+
+        let i = std.meta.u64_lit(mut b, next)
+        let raw = quote { $plain[$i] }
+        places.push((next, 1, 1))
+        next += 1
+        let bad_type = "`${f.name}` can't be a parameter. Use a range (`type ${camel(f.name)} = f32 where self >= 0.0 && self <= 1.0`), `bool`, or an enum without payloads"
+
+        if std.meta.ty_node(s, f.ty) is .Array { .. } { fail no(f.name, "an array of parameters needs a struct: `pub struct Step { @vst.Params(default: \"0 %\", name: \"\") level: Percent }`, and then `${f.name}: [Step; 16]`") }
+        let is_number = if f.refined is .Some(r) { std.meta.ty_node(s, r.base) is .Scalar { .. } } else { false }
+        let is_f32 = if f.refined is .Some(r) { std.meta.ty_node(s, r.base) is .Scalar { kind: .F32 } } else { false }
+        if written != "" && !is_number { fail no(f.name, "only a knob takes `default: \"...\"`. Write `${f.name}: ... = ...`") }
+        if curve_name != "Linear" && !is_f32 { fail no(f.name, "only a range over `f32` has a curve") }
+        if f.default is .Required && written == "" {
+            fail no(f.name, if is_f32 { "`${f.name}` needs a starting value: `@vst.Params(default: \"...\")`, such as \"-6 dB\" or \"1 kHz\"" } else { "`${f.name}` needs a starting value: `${f.name}: ... = ...`" })
+        }
+
+        let value = match f.refined {
+            .Some(r) => {
+                let range = rule_range(f.name, r)?
+                if curve_name == "Log" && range.min <= 0.0 {
+                    fail no(f.name, "a `.Log` curve needs a range that starts above 0, and `${r.name}` starts at ${range.min}")
+                }
+                let .Named { def: made, .. } = std.meta.ty_node(s, f.ty) else { fail no(f.name, bad_type) }
+                let lo = f32_lit(mut b, range.min)
+                let hi = f32_lit(mut b, range.max)
+                match std.meta.ty_node(s, r.base) {
+                    .Scalar { kind: .F32 } => {
+                        let unit_name: str = "None"
+                        if written != "" {
+                            let start_at = read_start(f.name, written, r, range)?
+                            unit_name = start_at.unit.clone()
+                            let lit = f32_lit(mut b, start_at.value)
+                            starts.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $made($lit) } })
+                        }
+                        let unit = std.meta.enum_unit(mut b, unit_t, unit_name)
+                        parts.push(quote { [$number($key, $shown, $unit, $curve, $lo, $hi, $start)] })
+                        saved.push(quote { $of_number($mine) })
+                        quote { $made($raw) }
+                    }
+                    .Scalar { kind: .U32 } => {
+                        let unit_name: str = "None"
+                        if written != "" {
+                            let start_at = read_stop(f.name, written, r, range)?
+                            unit_name = start_at.unit.clone()
+                            let lit = f32_lit(mut b, start_at.value)
+                            starts.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $made(std.f32.to_u32($lit)) } })
+                        }
+                        let unit = std.meta.enum_unit(mut b, unit_t, unit_name)
+                        parts.push(quote { [$whole($key, $shown, $unit, $lo, $hi, $start)] })
+                        saved.push(quote { $of_whole($mine) })
+                        quote { $made(std.f32.to_u32($raw)) }
+                    }
+                    .Scalar { kind: .I32 } => {
+                        let unit_name: str = "None"
+                        if written != "" {
+                            let start_at = read_stop(f.name, written, r, range)?
+                            unit_name = start_at.unit.clone()
+                            let lit = f32_lit(mut b, start_at.value)
+                            starts.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $made($to_signed($lit)) } })
+                        }
+                        let unit = std.meta.enum_unit(mut b, unit_t, unit_name)
+                        parts.push(quote { [$signed($key, $shown, $unit, $lo, $hi, $start)] })
+                        saved.push(quote { $of_signed($mine) })
+                        quote { $made($to_signed($raw)) }
+                    }
+                    _ => fail no(f.name, "`${r.name}` must be built on `f32`, or on `u32` or `i32` for whole numbers")
+                }
+            }
+            .None => match std.meta.ty_node(s, f.ty) {
+                .Bool => {
+                    parts.push(quote { [$toggle($key, $shown, $start)] })
+                    saved.push(quote { $of_toggle($mine) })
+                    quote { $raw > 0.5 }
+                }
+                .Scalar { .. } => fail no(f.name, "`${f.name}` has no range. Give it one: `type ${camel(f.name)} = f32 where self >= 0.0 && self <= 1.0`")
+                .Named { def, .. } => {
+                    let .Enum { linear: false, variants } = std.meta.def_info(s, def).shape else { fail no(f.name, bad_type) }
+                    if variants.len() < 2 { fail no(f.name, "a list needs at least two values to choose from") }
+                    let index: Vec<std.meta.MatchArm> = []
+                    let make: Vec<std.meta.MatchArm> = []
+                    for k in 0..variants.len() {
+                        let v = variants[k]
+                        if v.fields.len() != 0 { fail no(f.name, "`${v.name}` carries data, and a parameter can't") }
+                        let is_v = std.meta.push_pat(mut b, .Variant { ty: def, variant: v.name.clone(), fields: [] })
+                        let nth = std.meta.u64_lit(mut b, k)
+                        index.push(std.meta.arm(mut b, is_v, nth))
+                        let last = k + 1 == variants.len()
+                        let is_k = if last { std.meta.wild_pat(mut b) } else { std.meta.push_pat(mut b, .U64 { value: k }) }
+                        let one = std.meta.enum_unit(mut b, def, v.name)
+                        make.push(std.meta.arm(mut b, is_k, one))
+                    }
+                    let start_at = std.meta.match_expr(mut b, start, index)
+                    let now = std.meta.match_expr(mut b, mine, index)
+                    parts.push(quote { [$choice($key, $shown, $start_at, $labels.labels::<$(f.ty)>())] })
+                    saved.push(quote { $of_choice($now) })
+                    let which = quote { $pick($raw) }
+                    std.meta.match_expr(mut b, which, make)
+                }
+                _ => fail no(f.name, bad_type)
+            }
+        }
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value })
+    }
+
+    let specs_body = quote { $join([..$parts]) }
+    let save_body = quote { $join_plain([..$saved]) }
+    let load_body = std.meta.quote_record(mut b, target, inits)
+    let start_body = std.meta.quote_record(mut b, target, starts)
+    let self_ty = std.meta.named_ty(mut b, target)
+    let id_ty = std.meta.push_ty(mut b, .Emitted { item: 0 })
+    let id_def = std.meta.emitted_def(0)
+    let id_value = std.meta.param(mut b, 0)
+    let id_impl: Vec<std.meta.ImplFn> = [std.meta.ImplFn { name: "count", overflow: .Default, body: std.meta.u64_lit(mut b, next) }]
+    for (name, which) in [("index", 0u64), ("copies", 1), ("size", 2)] {
+        let arms: Vec<std.meta.MatchArm> = []
+        for k in 0..ids.len() {
+            let is_it = std.meta.push_pat(mut b, .Variant { ty: id_def, variant: ids[k].name.clone(), fields: [] })
+            let n = if which == 0 { places[k].0 } else if which == 1 { places[k].1 } else { places[k].2 }
+            let lit = std.meta.u64_lit(mut b, n)
+            arms.push(std.meta.arm(mut b, is_it, lit))
+        }
+        id_impl.push(std.meta.ImplFn { name: name.clone(), overflow: .Default, body: std.meta.match_expr(mut b, id_value, arms) })
+    }
+    std.meta.items(b, [
+        .Type { name: "${info.name}.Id", linear: false, variants: ids },
+        .Impl { trait_def: s.trait_def, self_type: self_ty, fns: [
+            std.meta.ImplFn { name: "specs", overflow: .Default, body: specs_body },
+            std.meta.ImplFn { name: "load", overflow: .Default, body: load_body },
+            std.meta.ImplFn { name: "start", overflow: .Default, body: start_body },
+            std.meta.ImplFn { name: "save", overflow: .Default, body: save_body },
+        ] },
+        .Impl { trait_def: std.meta.declared_use(s, "vst.ParamId")?, self_type: id_ty, fns: id_impl },
+    ])
+}
+
+@budget(max_steps: 20000000)
+pub fn derive_params(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { param_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}

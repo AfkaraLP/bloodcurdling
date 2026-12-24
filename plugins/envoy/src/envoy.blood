@@ -1,0 +1,221 @@
+/// Envoy: a melody you draw. Two lanes that need not be the same length: which note, and how hard. A
+/// key moves the whole melody, and chance, ratchets and a scale keep it from repeating itself.
+namespace envoy
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Steps = u32 where self >= 1 && self <= 32
+pub type Root = u32 where self >= 24 && self <= 96
+pub type Gate = f32 where self >= 0.05 && self <= 2.0
+pub type Swing = f32 where self >= 0.0 && self <= 0.75
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Scale { Major, Minor, Dorian, @vst.Choice(name: "Pentatonic") Penta, Chromatic }
+/// The semitones of a scale, and how many there are.
+priv fn Scale.notes(s: Scale) -> ([i64; 12], i64) {
+    match s {
+        .Major => ([0, 2, 4, 5, 7, 9, 11, 0, 0, 0, 0, 0], 7)
+        .Minor => ([0, 2, 3, 5, 7, 8, 10, 0, 0, 0, 0, 0], 7)
+        .Dorian => ([0, 2, 3, 5, 7, 9, 10, 0, 0, 0, 0, 0], 7)
+        .Penta => ([0, 3, 5, 7, 10, 0, 0, 0, 0, 0, 0, 0], 5)
+        .Chromatic => ([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], 12)
+    }
+}
+/// How many semitones above the root degree `d` is.
+pub fn Scale.semitones(s: Scale, d: i64) -> i64 {
+    let (table, n) = s.notes()
+    table[(d % n).to_u64()] + 12 * (d / n)
+}
+
+/// When it runs.
+@derive(Copy, Eq, vst.Choice)
+pub enum Run { Song, @vst.Choice(name: "While held") Held, Always }
+
+@derive(Copy, vst.Params)
+pub struct Lane {
+    rate: vst.Length = .Sixteenth
+    length: Steps = Steps(16)
+}
+priv fn twelve() -> Lane { Lane { rate: .Sixteenth, length: Steps(12) } }
+@derive(Copy, vst.Params)
+pub struct Params {
+    run: Run = .Song
+    scale: Scale = .Minor
+    @vst.Params(default: "C3")
+    root: Root
+    @vst.Params(default: "60 %")
+    gate: Gate
+    @vst.Params(default: "0 %")
+    swing: Swing
+    /// How often a note is left out.
+    @vst.Params(default: "0 %")
+    skip: Percent
+    /// How often a note jumps an octave up.
+    @vst.Params(default: "0 %")
+    leap: Percent
+    notes: Lane
+    accents: Lane = twelve()
+}
+
+/// What it keeps: a degree for each step or -1 for a rest, then how hard, then how many times.
+pub const STEPS: u64 = 32
+pub const ROWS: u64 = 15
+pub const LEVELS_AT: u64 = 32
+pub const HITS_AT: u64 = 64
+priv const FIRST: [f32; 16] = [0.0, -1.0, 2.0, 4.0, -1.0, 7.0, 4.0, -1.0, 0.0, 2.0, -1.0, 9.0, -1.0, 7.0, 4.0, 2.0]
+
+@derive(Copy, vst.Choice)
+pub enum Meter { Note, Accent }
+
+@derive(vst.Prove)
+pub struct Envoy {
+    params: Params
+    accent: f32
+    /// Keys that are down, the last one leading.
+    keys: Vec<u8>
+}
+
+/// A number from 0 to 1 that is always the same for the same step, so that a bounce repeats.
+priv fn chance(number: i64, salt: u64) -> f32 { vst.noise((number + 1_000_000).to_u64() * 4 + salt) * 0.5 + 0.5 }
+
+impl vst.Plugin<Params> for Envoy {
+    fn info() -> vst.Info {
+        vst.Info { name: "Envoy", vendor: "Kestrel Sound", takes_notes: true, sends_notes: true, category: "Fx|Event", keeps: vst.Kept { count: 96, low: -1.0, high: 15.0 } }
+    }
+    fn kept_at_first(index: u64) -> f32 {
+        if index < LEVELS_AT { FIRST[index % 16] } else if index < HITS_AT { if index % 4 == 0 { 1.0 } else { 0.6 } } else { 1.0 }
+    }
+    fn new(setup: vst.Setup, params: Params) -> Self { Envoy { params, accent: 1.0, keys: Vec.with_capacity(128) } }
+
+    /// The accents first: a note that falls on the same frame should already have its own.
+    fn grids(plugin: Self, index: u64) -> Option<vst.Grid> {
+        let p = plugin.params
+        if index > 1 || (p.run == .Held && plugin.keys.len() == 0) { return .None }
+        let lane = if index == 0 { p.accents } else { p.notes }
+        .Some(vst.Grid { beats: lane.rate.beats(), swing: p.swing, always: p.run != .Song })
+    }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        match event {
+            .NoteOn { note, .. } => { plugin.lift(note); if plugin.keys.len() < 128 { plugin.keys.push(note) } }
+            .NoteOff { note, .. } => plugin.lift(note)
+            .Step { number, grid: 0 } => {
+                let at = vst.nth(number, plugin.params.accents.length.to_u64())
+                plugin.accent = io.kept(LEVELS_AT + at)
+                io.meter(Meter.Accent, at.to_f32())
+            }
+            .Step { number, .. } => plugin.step(mut io, number)
+            _ => {}
+        }
+    }
+    fn process(mut plugin: Self, mut io: vst.Block) {}
+}
+priv fn Envoy.lift(mut e: Envoy, note: u8) {
+    let kept: u64 = 0
+    for i in 0..e.keys.len() { if e.keys[i] != note { e.keys[kept] = e.keys[i]; kept += 1 } }
+    while e.keys.len() > kept { let _ = e.keys.pop() ?? break }
+}
+priv fn Envoy.step(mut e: Envoy, mut io: vst.Block, number: i64) {
+    let p = e.params
+    let at = vst.nth(number, p.notes.length.to_u64())
+    io.meter(Meter.Note, at.to_f32())
+    let degree = io.kept(at).round().to_i64()
+    if degree < 0 || chance(number, 0) < p.skip || e.accent <= 0.0 { return }
+    // A key moves it by its distance from middle C.
+    let moved = if e.keys.len() > 0 { e.keys[e.keys.len() - 1].to_i64() - 60 } else { 0 }
+    let note = p.root.to_i64() + p.scale.semitones(degree) + moved + (if chance(number, 1) < p.leap { 12 } else { 0 })
+    if note < 0 || note > 127 { return }
+    let hits = io.kept(HITS_AT + at).round().clamp(1.0, 4.0).to_u64()
+    let each = p.notes.rate.beats() / hits.to_f64()
+    let lasts = io.frames_in(each * p.gate.to_f64())
+    for k in 0..hits {
+        let after = if k == 0 { 0 } else { io.frames_in(each * k.to_f64()) }
+        io.play(0, vst.Note { note: note.to_u8(), velocity: (e.accent * (1.0 - 0.12 * k.to_f32())).clamp(0.01, 1.0), lasts, after })
+    }
+}
+
+/// The window. It remembers whether the stroke that is going on draws or erases.
+@derive(Copy)
+pub struct Face { erases: bool }
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 820, height: 470 } }
+    fn new() -> Self { Face { erases: false } }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0xC38BFF)
+        let t = ui.theme
+        let p = ui.params<Params>()
+        let area = ui.area().inset(12.0)
+        let knobs = area.cut_bottom(100.0)
+        let _ = area.cut_bottom(8.0)
+        let hits = area.cut_bottom(24.0)
+        let levels = area.cut_bottom(56.0)
+        let names = area.cut_left(40.0)
+        let _ = (hits.cut_left(40.0), levels.cut_left(40.0))
+        let width = area.width / STEPS.to_f32()
+        let row = area.height / ROWS.to_f32()
+        let (notes, accents) = (p.notes.length.to_u64(), p.accents.length.to_u64())
+        let (now, loud) = (ui.level(Meter.Note).to_u64(), ui.level(Meter.Accent).to_u64())
+
+        // The roll.
+        for d in 0..ROWS {
+            let y = area.y + area.height - row * (d + 1).to_f32()
+            let key = p.root.to_i64() + p.scale.semitones(d.to_i64())
+            let home = p.scale.semitones(d.to_i64()) % 12 == 0
+            ui.canvas.fill(panel.rect(area.x, y + 0.5, area.width, row - 1.0), 1.0, t.card.fade(if home { 1.0 } else { 0.6 }))
+            ui.text(panel.rect(names.x, y, 34.0, row), 9.0, .Right, if home { t.text } else { t.dim }, vst.note_name(std.num.clamp(key, 0, 127).to_u8()))
+        }
+        if ui.drag("roll", area) is .Some(d) {
+            let step = std.num.min((d.x * STEPS.to_f32()).to_u64(), STEPS - 1)
+            let degree = (d.y * ROWS.to_f32()).floor().min((ROWS - 1).to_f32())
+            if d.started { face.erases = ui.kept(step) == degree }
+            ui.keep(step, if face.erases { -1.0 } else { degree })
+        }
+        for s in 0..STEPS {
+            let x = area.x + width * s.to_f32()
+            let faded: f32 = if s < notes { 1.0 } else { 0.25 }
+            if s % 4 == 0 { ui.canvas.line(panel.Point { x, y: area.y }, panel.Point { x, y: area.y + area.height }, 1.0, t.track) }
+            if s == now { ui.canvas.fill(panel.rect(x, area.y, width, area.height), 0.0, t.text.fade(0.06)) }
+            let degree = ui.kept(s)
+            if degree < 0.0 { continue }
+            let y = area.y + area.height - row * (degree + 1.0)
+            ui.canvas.fill(panel.rect(x + 1.0, y + 1.0, width - 2.0, row - 2.0), 3.0, (if s == now { t.text } else { t.accent }).fade(faded))
+        }
+
+        // How hard.
+        if ui.drag("levels", levels) is .Some(d) { ui.keep(LEVELS_AT + std.num.min((d.x * STEPS.to_f32()).to_u64(), STEPS - 1), d.y) }
+        for s in 0..STEPS {
+            let h = (levels.height - 8.0) * ui.kept(LEVELS_AT + s).clamp(0.0, 1.0)
+            let c = panel.rect(levels.x + width * s.to_f32() + 1.0, levels.y + levels.height - h, width - 2.0, h)
+            ui.canvas.fill(c, 2.0, (if s == loud { t.text } else { t.accent }).fade(if s < accents { 0.7 } else { 0.2 }))
+        }
+        // How many times: a click adds one.
+        for s in 0..STEPS {
+            let c = panel.rect(hits.x + width * s.to_f32() + 1.0, hits.y + 4.0, width - 2.0, hits.height - 6.0)
+            let n = ui.kept(HITS_AT + s)
+            if ui.clicked_nth("hits", s, c) { ui.keep(HITS_AT + s, if n >= 4.0 { 1.0 } else { n + 1.0 }) }
+            ui.canvas.fill(c, 3.0, t.track.fade(if ui.hovered(c) { 1.0 } else { 0.5 }))
+            ui.text(c, 10.0, .Center, if n > 1.0 { t.text } else { t.dim }, "${n.to_u64()}")
+        }
+        ui.text(panel.rect(names.x, levels.y, 34.0, levels.height), 9.0, .Right, t.dim, "Accent")
+        ui.text(panel.rect(names.x, hits.y, 34.0, hits.height), 9.0, .Right, t.dim, "Hits")
+
+        ui.card(knobs)
+        let row = knobs.inset(8.0)
+        let lists = row.cut_left(130.0).rows(2)
+        ui.menu(lists[0], Params.Id.Run)
+        ui.menu(lists[1], Params.Id.Scale)
+        let _ = row.cut_left(8.0)
+        let rates = row.cut_left(150.0).rows(2)
+        ui.label(vst.at(Params.Id.Notes, 0, Lane.Id.Rate), "Notes")
+        ui.label(vst.at(Params.Id.Accents, 0, Lane.Id.Rate), "Accents")
+        ui.menu(rates[0], vst.at(Params.Id.Notes, 0, Lane.Id.Rate))
+        ui.menu(rates[1], vst.at(Params.Id.Accents, 0, Lane.Id.Rate))
+        let k = row.columns(7)
+        ui.knob(k[0], vst.at(Params.Id.Notes, 0, Lane.Id.Length))
+        ui.knob(k[1], vst.at(Params.Id.Accents, 0, Lane.Id.Length))
+        ui.knob(k[2], Params.Id.Root)
+        ui.knob(k[3], Params.Id.Gate)
+        ui.knob(k[4], Params.Id.Swing)
+        ui.knob(k[5], Params.Id.Skip)
+        ui.knob(k[6], Params.Id.Leap)
+    }
+}

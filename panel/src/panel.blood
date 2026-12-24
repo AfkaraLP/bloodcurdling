@@ -1,0 +1,87 @@
+/// A plugin's window, drawn by a function.
+///
+/// ```blood
+/// @derive(Copy) pub struct Face {}
+/// impl panel.Panel for Face {
+///     fn size() -> panel.Size { panel.Size { width: 360, height: 160 } }
+///     fn new() -> Self { Face {} }
+///     fn draw(mut face: Self, mut ui: panel.Ui) {
+///         let area = ui.area().inset(16.0)
+///         let cells = area.columns(3)
+///         ui.knob(cells[0], Params.Id.Drive)
+///         ui.choice(cells[1], Params.Id.Shape)
+///         ui.knob(cells[2], Params.Id.Output)
+///     }
+/// }
+///
+/// @export("vst_plugin")
+/// pub fn plugin(call: vst.Call) -> u64 {
+///     if call.editor() is .Some(ask) { return provide { std.Unsafe } { provide { panel.X11 } { panel.answer<Face>(ask) } } }
+///     vst.answer(Drive_PROVEN, call)
+/// }
+/// ```
+namespace panel
+
+/// A drawing of a plugin. It's pure: it can't touch a file or wait for anything, so it can't make a
+/// host's window hang. Keep what the drawing itself has to remember in the struct.
+pub trait Panel {
+    fn size() -> Size { Size { width: 560, height: 320 } }
+    fn new() -> Self
+    /// Draws everything. Runs whenever a parameter, a meter or the mouse moved.
+    fn draw(mut panel: Self, mut ui: Ui) { ui.controls(ui.area().inset(12.0)) }
+}
+
+/// A panel for any plugin, if you don't want to name one of your own.
+@derive(Copy)
+pub struct Auto {}
+impl Panel for Auto { fn new() -> Self { Auto {} } }
+
+/// Draws a control for every parameter in `area`. It's what a [[Panel]] without a `draw` does.
+pub fn Ui.controls(mut ui: Ui, area: Rect) {
+    ui.card(area)
+    let inner = area.inset(12.0)
+    let n = ui.count()
+    if n == 0 { ui.text(inner, 13.0, .Center, ui.theme.dim, "Nothing to adjust"); return }
+    // As many columns as keep the cells closest to a knob's shape.
+    let best: (u64, f32) = (1, -1.0)
+    for columns in 1..=n {
+        let rows = (n + columns - 1) / columns
+        let size = (inner.width / columns.to_f32() / 0.9).min(inner.height / rows.to_f32())
+        if size > best.1 { best = (columns, size) }
+    }
+    let rows = inner.rows((n + best.0 - 1) / best.0)
+    for i in 0..n {
+        let cells = rows[i / best.0].columns(best.0)
+        let cell = cells[i % best.0].inset(4.0)
+        ui.control_at(cell.middle(cell.width, cell.height.min(120.0)), i)
+    }
+}
+
+/// Draws `P` once with these normalized parameter values, kept numbers, sounds and meters, at its
+/// own size times `scale`.
+pub fn picture<P: Panel>(specs: [vst.ParamSpec], normal: [f64], limits: vst.Kept, kept: [f32], sounds: [Slot], presets: [str], preset: u64, meters: [f32], transport: vst.Transport, scale: u64) -> Canvas {
+    let size = Panel.size<P>()
+    let ui = Ui.new(specs, size, size.width.to_u64() * scale, size.height.to_u64() * scale)
+    for i in 0..specs.len() { ui.sync(i, normal[i]) }
+    for i in 0..meters.len() { ui.sync_meter(i, meters[i]) }
+    ui.sync_kept(limits, [x for x in kept])
+    ui.sync_sounds(sounds.len())
+    for i in 0..sounds.len() { ui.sync_sound(i, sounds[i].path, sounds[i].state, sounds[i].picture) }
+    ui.sync_presets([p.clone() for p in presets], preset)
+    ui.sync_transport(transport)
+    let face = Panel.new<P>()
+    // The first drawing is where a panel says what theme it has.
+    frame(mut face, mut ui)
+    let _ = ui.end_frame()
+    frame(mut face, mut ui)
+    let Ui { canvas, .. } = move ui
+    canvas
+}
+
+pub fn frame<P: Panel>(mut face: P, mut ui: Ui) {
+    ui.begin_frame()
+    ui.canvas.clear(ui.theme.back)
+    Panel.draw(mut face, mut ui)
+    ui.draw_menu()
+    ui.draw_browser()
+}

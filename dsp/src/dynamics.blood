@@ -1,0 +1,73 @@
+/// Splitting sound into bands, and keeping it below a ceiling.
+namespace dsp
+
+/// Splits a channel into what is below `hz` and what is above. The two add up to the same loudness at
+/// every frequency (Linkwitz-Riley, 24 dB per octave), so work on them apart and add them again.
+@derive(Copy)
+pub struct Crossover { priv low: [Filter; 2], priv high: [Filter; 2] }
+pub fn Crossover.new(hz: f32, rate: f32) -> Crossover {
+    let (l, h) = (Filter.new(low_pass(hz, 0.707_106_8, rate)), Filter.new(high_pass(hz, 0.707_106_8, rate)))
+    Crossover { low: [l, l], high: [h, h] }
+}
+/// Moves the split. Once per block is plenty.
+pub fn Crossover.set(mut c: Crossover, hz: f32, rate: f32) {
+    let (l, h) = (low_pass(hz, 0.707_106_8, rate), high_pass(hz, 0.707_106_8, rate))
+    for i in 0..2 { c.low[i].set(l); c.high[i].set(h) }
+}
+/// The low part and the high part.
+@inline
+pub fn Crossover.next(mut c: Crossover, x: f32) -> (f32, f32) {
+    let low = c.low[0].next(x)
+    let high = c.high[0].next(x)
+    (c.low[1].next(low), c.high[1].next(high))
+}
+
+/// Keeps two channels below a ceiling without distorting, by looking ahead: it turns down before a
+/// peak arrives. The sound comes out [[Limiter.latency]] frames late.
+pub struct Limiter {
+    priv sound: Vec<(f32, f32)>
+    priv at: u64
+    /// The least gain anything in the window needs is the first of these, each later one being larger.
+    priv need: Vec<(u64, f32)>
+    priv first: u64
+    priv count: u64
+    priv gain: f32
+    priv recent: Vec<f32>
+    priv total: f64
+    priv keep: f32
+    priv clock: u64
+}
+/// `ahead` is how long it turns down for before a peak, such as 0.003 seconds. `release` is how
+/// long it takes to come back.
+pub fn Limiter.new(rate: f32, ahead: f32, release: f32) -> Limiter {
+    let n = (rate * ahead).max(1.0).ceil().to_u64()
+    Limiter {
+        sound: Vec.filled(n, (0.0, 0.0)), at: 0, need: Vec.filled(n, (0, 1.0)), first: 0, count: 0, gain: 1.0
+        recent: Vec.filled(n, 1.0), total: n.to_f64(), keep: keep_for(rate, release), clock: 0
+    }
+}
+/// What to answer in `latency`.
+pub fn Limiter.latency(l: Limiter) -> u32 { (l.sound.len() - 1).to_u32() }
+/// How much it's turning down right now: 1 is not at all.
+pub fn Limiter.gain(l: Limiter) -> f32 { (l.total / l.sound.len().to_f64()).to_f32() }
+/// Nothing comes out above `ceiling`. For one channel, pass it twice.
+pub fn Limiter.next(mut l: Limiter, left: f32, right: f32, ceiling: f32) -> (f32, f32) {
+    let n = l.sound.len()
+    let peak = left.abs().max(right.abs())
+    let wants = if peak > ceiling { ceiling / peak } else { 1.0 }
+    if l.count > 0 && l.need[l.first].0 + n <= l.clock { l.first = if l.first + 1 == n { 0 } else { l.first + 1 }; l.count -= 1 }
+    while l.count > 0 && l.need[(l.first + l.count - 1) % n].1 >= wants { l.count -= 1 }
+    l.need[(l.first + l.count) % n] = (l.clock, wants)
+    l.count += 1
+    l.clock += 1
+    let least = l.need[l.first].1
+    l.gain = if least < l.gain { least } else { least + (l.gain - least) * l.keep }
+    // Averaging over the same stretch turns each step down into a ramp that ends on the peak.
+    l.total += l.gain.to_f64() - l.recent[l.at].to_f64()
+    l.recent[l.at] = l.gain
+    l.sound[l.at] = (left, right)
+    l.at = if l.at + 1 == n { 0 } else { l.at + 1 }
+    let g = l.gain()
+    let (a, b) = l.sound[l.at]
+    ((a * g).clamp(0.0 - ceiling, ceiling), (b * g).clamp(0.0 - ceiling, ceiling))
+}

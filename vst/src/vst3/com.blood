@@ -1,0 +1,141 @@
+/// What VST3 needs from memory: objects made of vtables, C strings and structs filled in by offset.
+///
+/// VST3 is C++ classes seen from C. An object is a pointer to a pointer to a table of functions. A
+/// plugin instance here is one block of C memory, a [[Cell]], with one *face* per interface:
+///
+/// ```text
+/// cell + 0    handle to the instance's Blood state
+/// cell + 8    the table of the first interface    <- the host's IComponent*
+/// cell + 16   the cell's own address
+/// cell + 24   the table of the second interface   <- the host's IAudioProcessor*
+/// ...
+/// ```
+///
+/// Nothing here comes from Steinberg's SDK. The layouts are those of the VST 3.8 ABI on 64-bit Linux.
+namespace vst.vst3
+
+/// What a `this` pointer points at.
+@repr(C) @derive(Copy)
+pub struct Face { table: u64, cell: u64 }
+
+pub const OK: i32 = 0
+pub const FALSE: i32 = 1
+pub const BAD_ARGUMENT: i32 = 2
+pub const NOT_IMPLEMENTED: i32 = 3
+pub const FAILED: i32 = 4
+pub const NO_INTERFACE: i32 = -1
+
+pub extern service Mem {
+    fn calloc(n: std.ffi.CSize, size: std.ffi.CSize) -> u64 = "calloc"
+    fn free(p: u64) = "free"
+    fn get_float_mode(p: u64) -> i32 = "fegetenv"
+    fn set_float_mode(p: u64) -> i32 = "fesetenv"
+    fn memset(to: u64, byte: i32, bytes: std.ffi.CSize) -> u64 = "memset"
+    fn memmove(to: u64, from: u64, bytes: std.ffi.CSize) -> u64 = "memmove"
+    /// Copies samples out of the host's memory, and back into it.
+    fn load(@ptr mut to: [f32], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
+    fn save(to: u64, @ptr from: [f32], bytes: std.ffi.CSize) -> u64 = "memcpy"
+}
+
+/// Calls through the host's vtables, named after the shape of their arguments.
+pub extern service Host {
+    @indirect fn unary(f: u64, this: u64) -> i32
+    @indirect fn index(f: u64, this: u64, i: i32) -> u64
+    @indirect fn ptr(f: u64, this: u64, p: u64) -> i32
+    @indirect fn item(f: u64, this: u64, i: i32, p: u64) -> i32
+    @indirect fn point(f: u64, this: u64, i: i32, offset: u64, value: u64) -> i32
+    @indirect fn bytes(f: u64, this: u64, p: u64, n: i32, done: u64) -> i32
+    @indirect fn query(f: u64, this: u64, iid: u64, out: u64) -> i32
+    @indirect fn id(f: u64, this: u64, id: u32) -> i32
+    @indirect fn edit(f: u64, this: u64, id: u32, value: f64) -> i32
+    @indirect fn resize(f: u64, this: u64, view: u64, rect: u64) -> i32
+    @indirect fn timer(f: u64, this: u64, handler: u64, ms: u64) -> i32
+}
+
+/// `n` as C's `size_t`.
+pub fn bytes_of(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
+pub fn peek<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
+pub fn poke<T: std.Copy>(at: u64, move x: T) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(at).write(move x) }
+
+/// The function in slot `slot` of `object`'s table.
+pub fn method(object: u64, slot: u64) -> u64 needs { std.Unsafe } { peek<u64>(peek<u64>(object) + 8 * slot) }
+
+/// An interface's id, as the two words it has in memory.
+@derive(Copy, Eq)
+pub struct Iid { a: u64, b: u64 }
+
+priv fn iid(a: u32, b: u32, c: u32, d: u32) -> Iid {
+    Iid { a: word(a, b), b: word(c, d) }
+}
+/// Eight bytes, big end first, as the number a little-endian machine reads.
+priv fn word(hi: u32, lo: u32) -> u64 {
+    let n = (hi.to_u64() << 32) | lo.to_u64()
+    let out: u64 = 0
+    for i in 0..8 { out = (out << 8) | ((n >> (8 * i)) & 255) }
+    out
+}
+pub fn read_iid(at: u64) -> Iid needs { std.Unsafe } { Iid { a: peek(at), b: peek(at + 8) } }
+pub fn write_iid(at: u64, x: Iid) needs { std.Unsafe } { poke(at, x.a); poke(at + 8, x.b) }
+
+pub const UNKNOWN: Iid = iid(0x00000000, 0x00000000, 0xC0000000, 0x00000046)
+pub const PLUGIN_BASE: Iid = iid(0x22888DDB, 0x156E45AE, 0x8358B348, 0x08190625)
+pub const COMPONENT: Iid = iid(0xE831FF31, 0xF2D54301, 0x928EBBEE, 0x25697802)
+pub const PROCESSOR: Iid = iid(0x42043F99, 0xB7DA453C, 0xA569E79D, 0x9AAEC33D)
+pub const CONTROLLER: Iid = iid(0xDCD7BBE3, 0x7742448D, 0xA874AACC, 0x979C759E)
+pub const MIDI_MAPPING: Iid = iid(0xDF0FF9F7, 0x49B74669, 0xB63AB732, 0x7ADBF5E5)
+pub const UNIT_INFO: Iid = iid(0x3D4BD6B5, 0x913A4FD2, 0xA886E768, 0xA5EB92C1)
+pub const NOTE_EXPRESSION: Iid = iid(0xB7F8F859, 0x41234872, 0x91169581, 0x4F3721A3)
+pub const PHYSICAL_MAPPING: Iid = iid(0xB03078FF, 0x94D24AC8, 0x90CCD303, 0xD4133324)
+pub const CONTEXT_NEEDS: Iid = iid(0x2A654303, 0xEF764E3D, 0x95B5FE83, 0x730EF6D0)
+pub const HANDLER_2: Iid = iid(0xF040B4B3, 0xA36045EC, 0xABCDC045, 0xB4D5A2CC)
+pub const FACTORY: Iid = iid(0x7A4D811C, 0x52114A1F, 0xAED9D2EE, 0x0B43BF9F)
+pub const FACTORY_2: Iid = iid(0x0007B650, 0xF24B4C0B, 0xA464EDB9, 0xF00B2ABB)
+pub const FACTORY_3: Iid = iid(0x4555A2AB, 0xC1234E57, 0x9B122910, 0x36878931)
+pub const VIEW: Iid = iid(0x5BC32507, 0xD06049EA, 0xA6151B52, 0x2B755B29)
+pub const RUN_LOOP: Iid = iid(0x18C35366, 0x97764F1A, 0x9C5B8385, 0x7A871389)
+pub const TIMER: Iid = iid(0x10BDD94F, 0x41424774, 0x821FAD8F, 0xECA72CA9)
+
+/// Writes `text` as a C string into `room` bytes, cutting it at a character if it's too long.
+pub fn poke_text(at: u64, room: u64, text: str) needs { std.Unsafe } {
+    let n = text.floor_char_boundary(std.num.min(text.len(), room - 1))
+    for i in 0..n { poke<u8>(at + i, text.byte(i)) }
+    poke<u8>(at + n, 0)
+}
+/// Writes `text` as UTF-16 into `room` units.
+pub fn poke_wide(at: u64, room: u64, text: str) needs { std.Unsafe } {
+    let i: u64 = 0
+    for c in text.chars() {
+        let pair = c >= 0x10000
+        if i + (if pair { 2 } else { 1 }) >= room { break }
+        if pair {
+            let v = c - 0x10000
+            poke<u16>(at + 2 * i, (0xD800 + (v >> 10)).to_u16())
+            poke<u16>(at + 2 * i + 2, (0xDC00 + (v & 0x3FF)).to_u16())
+            i += 2
+        } else {
+            poke<u16>(at + 2 * i, c.to_u16())
+            i += 1
+        }
+    }
+    poke<u16>(at + 2 * i, 0)
+}
+/// Reads up to 128 units of UTF-16. Only what a typed value can hold: anything past ASCII but the
+/// degree sign ends it.
+pub fn peek_wide(at: u64) -> str needs { std.Unsafe } {
+    let out: str = ""
+    for i in 0..128 {
+        let c = peek<u16>(at + 2 * i)
+        if c == 0 { break }
+        if c < 128 { out.push(std.text.from_utf8([c.to_u8()]) ?? "") } else if c == 0xB0 { out.push("°") } else { break }
+    }
+    out
+}
+pub fn peek_text(at: u64, room: u64) -> str needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    for i in 0..room {
+        let c = peek<u8>(at + i)
+        if c == 0 { break }
+        out.push(c)
+    }
+    std.text.from_utf8(out) ?? ""
+}

@@ -1,0 +1,33 @@
+/// Sound files.
+namespace studio
+
+pub struct Sound { pub rate: u32, pub channels: u64, pub samples: Vec<f32> }
+pub fn Sound.frames(s: Sound) -> u64 { if s.channels == 0 { 0 } else { s.samples.len() / s.channels } }
+
+/// Reads a WAV file of 16, 24 or 32 bits, or 32-bit floats.
+pub fn read_wav(b: [u8]) -> Sound fails { std.Malformed } {
+    let s = vst.read_wav(b)?
+    let n = s.frames()
+    // One frame after the other, as a file has them.
+    Sound { rate: s.rate.to_u32(), channels: s.channels, samples: [s.samples[(i % s.channels) * n + i / s.channels] for i in 0..n * s.channels] }
+}
+
+/// Writes 32-bit floats, so nothing is lost and nothing clips.
+pub fn write_wav(s: Sound) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.samples.len() * 4 + 64)
+    let size = (s.samples.len() * 4).to_u32()
+    out.push_str("RIFF")
+    out.push_u32_le(size + 36)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(3)
+    out.push_u16_le(s.channels.to_u16())
+    out.push_u32_le(s.rate)
+    out.push_u32_le(s.rate * (s.channels * 4).to_u32())
+    out.push_u16_le((s.channels * 4).to_u16())
+    out.push_u16_le(32)
+    out.push_str("data")
+    out.push_u32_le(size)
+    for x in s.samples { out.push_u32_le(x.to_bits()) }
+    out
+}

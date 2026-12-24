@@ -1,0 +1,63 @@
+namespace orbit
+
+priv fn listen(r: vst.Rehearsal<Orbit, Params>, wanted: u8) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in r.sent() { if s.event is .NoteOn { note, .. } { if note == wanted { out.push(s.frame) } } }
+    out
+}
+priv fn only(ring: u64) -> vst.Rehearsal<Orbit, Params> {
+    let r = vst.Rehearsal.new<Orbit, Params>(48000.0, 2)
+    for k in 0..4 { if k != ring { r.set(vst.at(Params.Id.Rings, k, Ring.Id.On), 0.0) } }
+    r
+}
+
+test "four in sixteen is a beat every 24000 frames" {
+    let r = only(0)
+    r.song_plays(true)
+    let _ = r.play(96000) { i, c => 0.0 }
+    assert listen(r, 36) == [0, 24000, 48000, 72000]
+}
+
+test "silent while the song is stopped, unless it runs on its own" {
+    let r = only(0)
+    r.song_plays(false)
+    let _ = r.play(48000) { i, c => 0.0 }
+    assert listen(r, 36).len() == 0
+    r.set(Params.Id.Run, 1.0)
+    let _ = r.play(48000) { i, c => 0.0 }
+    assert listen(r, 36).len() == 2
+}
+
+test "triplets and sixteenths keep their own time, and a key moves them" {
+    let r = vst.Rehearsal.new<Orbit, Params>(48000.0, 2)
+    r.song_plays(true)
+    for k in 0..4 { r.set(vst.at(Params.Id.Rings, k, Ring.Id.Chance), 1.0) }
+    for i in [0u64, 3] { r.set(vst.at(Params.Id.Rings, i, Ring.Id.Hits), 32.0) }
+    r.press(62, 1.0)
+    let _ = r.play(48000) { i, c => 0.0 }
+    // B plays 40 now, on steps 4 and 12, and only the first fits in two beats. D's eighth triplets come every 8000 frames.
+    assert listen(r, 40) == [24000]
+    assert listen(r, 48) == [0, 8000, 16000, 24000, 32000, 40000]
+}
+
+test "swing delays every other step by its share" {
+    let r = only(0)
+    r.song_plays(true)
+    r.set(vst.at(Params.Id.Rings, 0, Ring.Id.Hits), 32.0)
+    r.set(vst.at(Params.Id.Rings, 0, Ring.Id.Swing), 0.5)
+    let _ = r.play(24000) { i, c => 0.0 }
+    assert listen(r, 36) == [0, 9000, 12000, 21000]
+}
+
+test "every note that starts also ends" {
+    let r = vst.Rehearsal.new<Orbit, Params>(48000.0, 2)
+    r.song_plays(true)
+    r.set(Params.Id.Loose, 0.03)
+    let _ = r.play(192000) { i, c => 0.0 }
+    let (on, off) = (0u64, 0u64)
+    for s in r.sent() { match s.event { .NoteOn { .. } => on += 1, .NoteOff { .. } => off += 1, _ => {} } }
+    r.song_plays(false)
+    let _ = r.play(96000) { i, c => 0.0 }
+    for s in r.sent() { match s.event { .NoteOn { .. } => on += 1, .NoteOff { .. } => off += 1, _ => {} } }
+    assert on > 20 && on == off
+}

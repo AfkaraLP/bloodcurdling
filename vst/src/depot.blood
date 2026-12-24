@@ -1,0 +1,216 @@
+/// How sounds get from the background to the audio thread, and file names from the window to the
+/// background. Atomics hold handles to boxes, so whoever swaps one out owns it, and nobody waits.
+namespace vst
+
+/// A finished sound on its way. `epoch` says which start of the plugin it was made for.
+pub struct Parcel { pub epoch: u64, pub sound: Sound
+    /// Nothing new: it fetches what [[Block.sound_before]] has.
+    pub retires: bool = false }
+
+/// How a slot's file is doing.
+@derive(Copy, Eq)
+pub enum FileState { None, Loading, Ready, Failed }
+
+/// How many peaks the window sees of a sound, unless [[Plugin.picture]] says something else.
+pub const OVERVIEW: u64 = 256
+/// The largest sample in each of [[OVERVIEW]] pieces.
+pub fn Sound.overview(s: Sound) -> Vec<f32> {
+    let n = s.frames()
+    let out: Vec<f32> = Vec.filled(OVERVIEW, 0.0)
+    for k in 0..OVERVIEW {
+        // A sound of fewer frames than pieces shows each frame in several.
+        let (from, to) = (k * n / OVERVIEW, std.num.min(std.num.max((k + 1) * n / OVERVIEW, k * n / OVERVIEW + 1), n))
+        for ch in 0..s.channels { for x in s.channel(ch)[from..to] { out[k] = out[k].max(x.abs()) } }
+    }
+    out
+}
+
+pub struct Depot {
+    priv count: u64
+    /// Finished and not picked up, by slot. And what the audio thread is done with.
+    priv fresh: Vec<std.sync.Atomic<u64>>
+    priv stale: Vec<std.sync.Atomic<u64>>
+    /// Handles to the files' paths. The audio thread never looks at them.
+    priv paths: Vec<std.sync.Atomic<u64>>
+    priv states: Vec<std.sync.Atomic<u64>>
+    /// Handles to what the window sees. The audio thread never looks at these either.
+    priv pictures: Vec<std.sync.Atomic<u64>>
+    priv wanted: std.sync.Atomic<u64>
+    priv epoch: std.sync.Atomic<u64>
+    priv version: std.sync.Atomic<u64>
+    priv quit: std.sync.Atomic<u64>
+}
+pub fn Depot.new(sounds: u64) -> Depot {
+    let count = std.num.min(sounds, MOST_SOUNDS)
+    Depot {
+        count, fresh: Vec.zeroed_atomic_u64(count), stale: Vec.zeroed_atomic_u64(count), paths: Vec.zeroed_atomic_u64(count)
+        states: Vec.zeroed_atomic_u64(count), pictures: Vec.zeroed_atomic_u64(count)
+        wanted: std.sync.Atomic.new(0), epoch: std.sync.Atomic.new(0), version: std.sync.Atomic.new(0), quit: std.sync.Atomic.new(0)
+    }
+}
+pub fn Depot.count(d: Depot) -> u64 { d.count }
+pub fn Depot.epoch(d: Depot) -> u64 { d.epoch.load(.Acquire) }
+/// The plugin starts afresh: what is being made for the old one is of no use.
+pub fn Depot.restart(d: Depot) -> u64 {
+    let _ = d.wanted.swap(0, .AcqRel)
+    d.epoch.fetch_add(1, .AcqRel) + 1
+}
+/// Another number whenever a file, its state or the picture changed.
+pub fn Depot.version(d: Depot) -> u64 { d.version.load(.Acquire) }
+pub fn Depot.quit(d: Depot) { d.quit.store(1, .Release) }
+pub fn Depot.is_quitting(d: Depot) -> bool { d.quit.load(.Acquire) == 1 }
+
+// Files.
+
+/// Picks a file for a slot, and `""` for none.
+pub fn Depot.choose(d: Depot, slot: u64, path: str) {
+    if slot >= d.count { return }
+    let paths = d.paths.view_of()
+    let old = paths[slot].swap(std.hot.box_new_shared<str>(path.clone()), .AcqRel)
+    if old != 0 { drop_text(old) }
+    d.set_state(slot, if path == "" { .None } else { .Loading })
+    d.want(1u64 << slot)
+}
+/// Somebody may be reading it this very moment.
+priv fn drop_text(h: u64) { for _ in 0..200_000 { if std.hot.try_box_drop<str>(h) { return } } }
+pub fn Depot.path(d: Depot, slot: u64) -> str {
+    if slot >= d.count { return "" }
+    let paths = d.paths.view_of()
+    // Another thread may hold it, or have replaced it since it was looked up.
+    for _ in 0..200_000 {
+        let h = paths[slot].load(.Acquire)
+        if h == 0 { return "" }
+        if std.hot.try_with_box<str, str>(h, { p => p.clone() }) is .Some(p) { return p }
+    }
+    ""
+}
+pub fn Depot.set_state(d: Depot, slot: u64, s: FileState) {
+    let states = d.states.view_of()
+    states[slot].store(match s { .None => 0, .Loading => 1, .Ready => 2, .Failed => 3 }, .Release)
+    let _ = d.version.fetch_add(1, .Release)
+}
+pub fn Depot.state(d: Depot, slot: u64) -> FileState {
+    if slot >= d.count { return .None }
+    let states = d.states.view_of()
+    match states[slot].load(.Acquire) { 1 => .Loading, 2 => .Ready, 3 => .Failed, _ => .None }
+}
+/// Shows the window what a sound looks like.
+pub fn Depot.show(d: Depot, slot: u64, move picture: Vec<f32>) {
+    let pictures = d.pictures.view_of()
+    let old = pictures[slot].swap(std.hot.box_new_shared<Vec<f32>>(move picture), .AcqRel)
+    if old != 0 { drop_picture(old) }
+    let _ = d.version.fetch_add(1, .Release)
+}
+priv fn drop_picture(h: u64) { for _ in 0..200_000 { if std.hot.try_box_drop<Vec<f32>>(h) { return } } }
+pub fn Depot.picture(d: Depot, slot: u64) -> Vec<f32> {
+    if slot >= d.count { return [] }
+    let pictures = d.pictures.view_of()
+    for _ in 0..200_000 {
+        let h = pictures[slot].load(.Acquire)
+        if h == 0 { return [] }
+        if std.hot.try_with_box<Vec<f32>, Vec<f32>>(h, { p => p.clone() }) is .Some(p) { return p }
+    }
+    []
+}
+
+// Between the background and the audio.
+
+/// Asks for slots, a bit for each.
+pub fn Depot.want(d: Depot, slots: u64) { if slots != 0 { let _ = d.wanted.fetch_or(slots, .Release) } }
+pub fn Depot.take_wanted(d: Depot) -> u64 { if d.wanted.load(.Relaxed) == 0 { 0 } else { d.wanted.swap(0, .AcqRel) } }
+/// Leaves a finished sound for the audio thread. One it never picked up is thrown away.
+pub fn Depot.deliver(d: Depot, slot: u64, epoch: u64, move sound: Sound) {
+    d.deliver_wrapped(slot, wrap(epoch, move sound))
+}
+/// The handle to a finished sound, for [[Depot.deliver_wrapped]].
+pub fn wrap(epoch: u64, move sound: Sound) -> u64 { std.hot.box_new_shared<Parcel>(Parcel { epoch, sound: move sound }) }
+pub fn Depot.deliver_wrapped(d: Depot, slot: u64, parcel: u64) {
+    let fresh = d.fresh.view_of()
+    let old = fresh[slot].swap(parcel, .AcqRel)
+    if old != 0 { let _ = std.hot.try_box_drop<Parcel>(old) }
+}
+/// Whether the audio thread still has to pick up what was left for it.
+pub fn Depot.is_waiting(d: Depot, slot: u64) -> bool {
+    let fresh = d.fresh.view_of()
+    fresh[slot].load(.Acquire) != 0
+}
+/// Has the audio thread give back what was in a slot before the sound that is there now.
+pub fn Depot.retire(d: Depot, slot: u64, epoch: u64) {
+    d.deliver_wrapped(slot, std.hot.box_new_shared<Parcel>(Parcel { epoch, sound: Sound.silent(), retires: true }))
+}
+/// Frees what the audio thread is done with.
+pub fn Depot.sweep(d: Depot) {
+    let stale = d.stale.view_of()
+    for slot in 0..d.count {
+        if stale[slot].load(.Relaxed) == 0 { continue }
+        let h = stale[slot].swap(0, .AcqRel)
+        if h != 0 { let _ = std.hot.try_box_drop<Parcel>(h) }
+    }
+}
+/// For the audio thread: picks up what is finished. The old sounds go back in the same boxes, so
+/// this neither allocates nor frees.
+pub fn Depot.bring(d: Depot, mut s: Stage) {
+    let fresh = d.fresh.view_of()
+    let stale = d.stale.view_of()
+    for slot in 0..d.count {
+        // Until the last one is swept there is nowhere to put another.
+        if fresh[slot].load(.Relaxed) == 0 || stale[slot].load(.Acquire) != 0 { continue }
+        let h = fresh[slot].swap(0, .AcqRel)
+        if h == 0 { continue }
+        let epoch = d.epoch()
+        let _ = std.hot.try_with_box_mut<Parcel, ()>(h) { p =>
+            if p.epoch == epoch && p.retires { p.sound = s.drop_before(slot) }
+            else if p.epoch == epoch { p.sound = s.swap_sound(slot, std.mem.replace(mut p.sound, Sound.silent())) }
+        }
+        stale[slot].store(h, .Release)
+    }
+}
+/// Throws away everything, once no other thread uses it.
+pub fn Depot.empty(d: Depot) {
+    d.sweep()
+    let fresh = d.fresh.view_of()
+    let paths = d.paths.view_of()
+    for slot in 0..d.count {
+        let h = fresh[slot].swap(0, .AcqRel)
+        if h != 0 { let _ = std.hot.try_box_drop<Parcel>(h) }
+        let p = paths[slot].swap(0, .AcqRel)
+        if p != 0 { drop_text(p) }
+        let pictures = d.pictures.view_of()
+        let seen = pictures[slot].swap(0, .AcqRel)
+        if seen != 0 { drop_picture(seen) }
+    }
+}
+
+test "a sound reaches the audio, and the old one comes back" {
+    let setup = Setup { rate: 48000.0, max_frames: 64, channels: 1 }
+    let d = Depot.new(2)
+    let s = Stage.new(setup, 0, false).sounding([Sound.silent(), Sound.of(1.0, [9.0])])
+    let e = d.restart()
+    d.deliver(1, e, Sound.of(48000.0, [0.5]))
+    // Made for an earlier start, so it isn't used.
+    d.deliver(0, e - 1, Sound.of(48000.0, [0.7]))
+    d.bring(mut s)
+    assert s.io.sound(1).at(0, 0) == 0.5 && s.io.sound(0).is_empty()
+    // The next one waits for the sweep.
+    d.deliver(1, e, Sound.of(48000.0, [0.25]))
+    d.bring(mut s)
+    assert s.io.sound(1).at(0, 0) == 0.5
+    d.sweep()
+    d.bring(mut s)
+    assert s.io.sound(1).at(0, 0) == 0.25
+    // The one before stays for a fade, until it's fetched.
+    assert s.io.sound_before(1).at(0, 0) == 0.5
+    d.sweep()
+    assert !d.is_waiting(1)
+    d.retire(1, e)
+    d.bring(mut s)
+    assert s.io.sound_before(1).is_empty() && s.io.sound(1).at(0, 0) == 0.25
+    d.show(1, [1.0, 2.0])
+    d.show(1, [3.0])
+    assert d.picture(1) == [3.0] && d.picture(0).is_empty()
+    d.choose(1, "/a/b.wav")
+    assert d.path(1) == "/a/b.wav" && d.state(1) == .Loading && d.take_wanted() == 2 && d.take_wanted() == 0
+    d.choose(1, "")
+    assert d.path(1) == "" && d.state(1) == .None
+    d.empty()
+}

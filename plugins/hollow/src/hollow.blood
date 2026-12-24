@@ -1,0 +1,352 @@
+/// Hollow: a convolution reverb that makes its own rooms. The knobs describe an impulse response up
+/// to 2.4 seconds long. It's written while playing, a piece at a time, and faded in when it's done.
+namespace hollow
+
+pub type Decay = f32 where self >= 0.1 && self <= 2.4
+pub type Damp = f32 where self >= 500.0 && self <= 20_000.0
+pub type LowCut = f32 where self >= 20.0 && self <= 1000.0
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Wait = f32 where self >= 0.0 && self <= 0.25
+pub type Level = f32 where self >= -24.0 && self <= 12.0
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Shape { Hall, Plate, Gate, Reverse }
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    shape: Shape = .Hall
+    @vst.Params(default: "1.8 s", curve: .Log)
+    decay: Decay
+    /// How high the end of the tail still reaches.
+    @vst.Params(default: "3 kHz", curve: .Log)
+    damp: Damp
+    @vst.Params(default: "120 Hz", curve: .Log)
+    low_cut: LowCut
+    @vst.Params(default: "80 %")
+    density: Percent
+    /// The first reflections, against the tail.
+    @vst.Params(default: "40 %")
+    early: Percent
+    @vst.Params(default: "10 ms")
+    pre_delay: Wait
+    @vst.Params(default: "100 %")
+    width: Percent
+    @vst.Params(default: "30 %")
+    mix: Percent
+    @vst.Params(default: "0 dB")
+    output: Level
+}
+
+@derive(Copy, vst.Choice)
+pub enum Meter { Wet, Written }
+
+/// Frames in a piece. The sound comes out this much late.
+priv const N: u64 = 1024
+/// Frequencies in a piece, rounded up to whole groups of eight.
+priv const ROW: u64 = 1032
+priv const LONGEST: f32 = 2.4
+/// The compiler plays every plugin at 192 kHz too, with 64 MB for all of it. That fits half a room.
+priv fn longest(rate: f32) -> f32 { if rate > 100_000.0 { LONGEST / 2.0 } else { LONGEST } }
+priv const TAPS: u64 = 14
+
+/// What a room depends on. Another one of these is another room.
+@derive(Copy) priv struct Plan { shape: Shape, decay: f32, damp: f32, low_cut: f32, density: f32, early: f32 }
+priv fn plan(p: Params, rate: f32) -> Plan { Plan { shape: p.shape, decay: p.decay.min(longest(rate)), damp: p.damp, low_cut: p.low_cut, density: p.density, early: p.early } }
+priv fn same(a: Plan, b: Plan) -> bool { a.shape == b.shape && a.decay == b.decay && a.damp == b.damp && a.low_cut == b.low_cut && a.density == b.density && a.early == b.early }
+
+/// How loud the tail is after `t` seconds, starting at 1. The window draws this too.
+priv fn tail_at(s: Shape, decay: f32, t: f32) -> f32 {
+    let x = t / decay
+    if x >= 1.0 { return 0.0 }
+    let close = ((1.0 - x) * 20.0).min(1.0)
+    match s {
+        .Hall => dsp.exp2(-9.97 * x) * close * (t / 0.03).min(1.0)
+        .Plate => dsp.exp2(-9.97 * x) * close
+        .Gate => close * (1.0 - 0.3 * x)
+        .Reverse => x * x * x * close
+    }
+}
+/// What evens out the loudness of long rooms and short ones.
+priv fn evened(p: Plan, rate: f32) -> f32 {
+    let energy: f32 = 0.0
+    for i in 0..200 {
+        let y = tail_at(p.shape, p.decay, p.decay * (i.to_f32() + 0.5) / 200.0)
+        energy += y * y / 200.0
+    }
+    1.0 / (energy * p.decay * rate).max(1.0).sqrt()
+}
+
+/// An impulse response as the frequencies of its pieces, one row per piece and channel.
+priv struct Room { re: Vec<f32>, im: Vec<f32>, plan: Plan, pieces: u64, written: u64 }
+priv fn pieces_for(p: Plan, rate: f32) -> u64 { (p.decay * rate / N.to_f32()).ceil().to_u64() }
+priv fn Room.new(p: Plan, rows: u64, rate: f32) -> Room { Room { re: Vec.filled(rows * ROW, 0.0), im: Vec.filled(rows * ROW, 0.0), plan: p, pieces: pieces_for(p, rate), written: 0 } }
+
+/// Writes rooms, from the front to the back.
+priv struct Writer { fft: dsp.RealFft, bins: dsp.Bins, piece: Vec<f32>, noise: [dsp.Noise; 2], damp: [dsp.Gentle; 2], cut: [dsp.Gentle; 2], rate: f32 }
+
+/// The next piece, for every channel. Whatever plays `room` already reads only the pieces before.
+priv fn Writer.write(mut w: Writer, mut room: Room, channels: u64) {
+    let p = room.plan
+    let k = room.written
+    let gain = evened(p, w.rate)
+    if k == 0 {
+        w.noise = [dsp.Noise.new(11), dsp.Noise.new(23)]
+        for ch in 0..2 { w.damp[ch] = dsp.Gentle.new(18_000.0, w.rate); w.cut[ch] = dsp.Gentle.new(p.low_cut, w.rate) }
+    }
+    let open = dsp.log2(p.damp / 18_000.0)
+    let thin = 0.02 + 0.98 * p.density
+    let louder = gain / thin.sqrt()
+    for ch in 0..channels {
+        for i in 0..N {
+            let t = (k * N + i).to_f32() / w.rate
+            if i % 32 == 0 { w.damp[ch].set(18_000.0 * dsp.exp2(open * (t / p.decay).min(1.0)), w.rate) }
+            let x = w.noise[ch].next()
+            let kept = w.noise[ch].next() * 0.5 + 0.5 < thin
+            let y = if kept { x * louder * tail_at(p.shape, p.decay, t) } else { 0.0 }
+            w.piece[i] = w.cut[ch].high(w.damp[ch].low(y)) * 1.7
+        }
+        for i in 0..TAPS {
+            // Between 3 and 90 ms, another set for each side.
+            let far = 0.003 + 0.087 * (vst.noise(i * 2 + ch + 40) * 0.5 + 0.5) * (0.4 + 0.2 * p.decay)
+            let at = (far * w.rate).to_u64()
+            if at / N == k { w.piece[at % N] = w.piece[at % N] + p.early * 0.35 * vst.noise(i * 2 + ch + 90) * (1.0 - far * 6.0) }
+        }
+        for i in N..2 * N { w.piece[i] = 0.0 }
+        w.fft.forward(w.piece, mut w.bins)
+        let row = (k * channels + ch) * ROW
+        for b in 0..=N { room.re[row + b] = w.bins.re[b]; room.im[row + b] = w.bins.im[b] }
+    }
+    room.written += 1
+}
+
+/// Adds one row of `a` times one row of `b` to `sum`.
+priv fn multiply(mut re: Vec<f32>, mut im: Vec<f32>, a_re: [f32], a_im: [f32], a: u64, b_re: [f32], b_im: [f32], b: u64) {
+    let i: u64 = 0
+    while i < ROW {
+        let (xr, xi) = (std.simd.f32x8.load_slice(a_re, a + i), std.simd.f32x8.load_slice(a_im, a + i))
+        let (yr, yi) = (std.simd.f32x8.load_slice(b_re, b + i), std.simd.f32x8.load_slice(b_im, b + i))
+        let r = std.simd.f32x8.load_slice(re, i)
+        let m = std.simd.f32x8.load_slice(im, i)
+        std.simd.f32x8.store_slice(xr.fma(yr, r - xi * yi), mut re, i)
+        std.simd.f32x8.store_slice(xr.fma(yi, xi.fma(yr, m)), mut im, i)
+        i += 8
+    }
+}
+
+/// One channel: what it heard, as frequencies, and what it's about to say.
+priv struct Lane {
+    heard: Vec<f32>
+    re: Vec<f32>
+    im: Vec<f32>
+    /// Sums for each of the two rooms, and the sound they become.
+    sums: [dsp.Bins; 2]
+    says: [Vec<f32>; 2]
+    whole: Vec<f32>
+}
+priv fn row() -> dsp.Bins { dsp.Bins { re: Vec.filled(ROW, 0.0), im: Vec.filled(ROW, 0.0) } }
+priv fn Lane.new(pieces: u64) -> Lane {
+    Lane { heard: Vec.filled(2 * N, 0.0), re: Vec.filled(pieces * ROW, 0.0), im: Vec.filled(pieces * ROW, 0.0), sums: [row(), row()], says: [Vec.filled(N, 0.0), Vec.filled(N, 0.0)], whole: Vec.filled(2 * N, 0.0) }
+}
+
+@derive(vst.Prove)
+@vst.Prove(heavy: true)
+pub struct Hollow {
+    params: Params
+    writer: Writer
+    rooms: [Room; 2]
+    /// Which room plays, whether the other one is about to take over, and whether it is right now.
+    which: u64
+    both: bool
+    fading: bool
+    lanes: Vec<Lane>
+    most: u64
+    /// The newest row in `Lane.re`.
+    head: u64
+    /// How many rows there are so far. The rest is still silence.
+    filled: u64
+    at: u64
+    fft: dsp.RealFft
+    bins: dsp.Bins
+    wait: [dsp.Delay; 2]
+    dry: [dsp.Delay; 2]
+    pre_delay: dsp.Smooth
+    width: dsp.Smooth
+    mix: dsp.Smooth
+    output: dsp.Smooth
+}
+
+/// Everything about the past that the next piece needs, a little of it every 8 frames.
+priv fn Hollow.gather(mut h: Hollow, part: u64) {
+    for set in 0..2 {
+        if set != h.which && !h.both { continue }
+        let n = h.rooms[set].pieces - 1
+        let steps = N / 8
+        for j in part * n / steps..(part + 1) * n / steps {
+            if j >= h.filled { break }
+            let k = j + 1
+            let from = (h.head + h.most - j) % h.most
+            for ch in 0..h.lanes.len() {
+                let sums = std.mem.replace(mut h.lanes[ch].sums[set], dsp.Bins { re: [], im: [] })
+                multiply(mut sums.re, mut sums.im, h.lanes[ch].re, h.lanes[ch].im, from * ROW, h.rooms[set].re, h.rooms[set].im, (k * h.lanes.len() + ch) * ROW)
+                h.lanes[ch].sums[set] = move sums
+            }
+        }
+    }
+}
+/// The piece is full: turns it into the next stretch of sound.
+priv fn Hollow.turn(mut h: Hollow) {
+    h.head = (h.head + 1) % h.most
+    h.filled = std.num.min(h.filled + 1, h.most)
+    let channels = h.lanes.len()
+    for ch in 0..channels {
+        h.fft.forward(h.lanes[ch].heard, mut h.bins)
+        for b in 0..=N { h.lanes[ch].re[h.head * ROW + b] = h.bins.re[b]; h.lanes[ch].im[h.head * ROW + b] = h.bins.im[b] }
+        for i in 0..N { h.lanes[ch].heard[i] = h.lanes[ch].heard[N + i] }
+        for set in 0..2 {
+            if set != h.which && !h.both { continue }
+            for b in 0..=N {
+                let (xr, xi) = (h.bins.re[b], h.bins.im[b])
+                let (yr, yi) = (h.rooms[set].re[ch * ROW + b], h.rooms[set].im[ch * ROW + b])
+                h.lanes[ch].sums[set].re[b] += xr * yr - xi * yi
+                h.lanes[ch].sums[set].im[b] += xr * yi + xi * yr
+            }
+        }
+    }
+    let shown = [h.which, 1 - h.which]
+    for ch in 0..channels {
+        for set in shown {
+            if set != h.which && !h.both { continue }
+            // Borrowing the row as `Bins` of the size the transform wants.
+            for b in 0..=N {
+                h.bins.re[b] = h.lanes[ch].sums[set].re[b]
+                h.bins.im[b] = h.lanes[ch].sums[set].im[b]
+                h.lanes[ch].sums[set].re[b] = 0.0
+                h.lanes[ch].sums[set].im[b] = 0.0
+            }
+            h.fft.backward(h.bins, mut h.lanes[ch].whole)
+            for i in 0..N { h.lanes[ch].says[set][i] = h.lanes[ch].whole[N + i] }
+        }
+    }
+    h.fading = h.both
+    if h.both { h.which = 1 - h.which; h.both = false }
+}
+
+impl vst.Plugin<Params> for Hollow {
+    fn info() -> vst.Info { vst.Info { name: "Hollow", vendor: "Clay Audio", category: "Fx|Reverb" } }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let rate = setup.rate
+        let p = plan(params, rate)
+        let most = (longest(rate) * rate / N.to_f32()).ceil().to_u64() + 1
+        let gentle = dsp.Gentle.new(1000.0, rate)
+        let longest = 0.26
+        Hollow {
+            params, writer: Writer { fft: dsp.RealFft.new(2 * N), bins: dsp.Bins.new(2 * N), piece: Vec.filled(2 * N, 0.0), noise: [dsp.Noise.new(1), dsp.Noise.new(2)], damp: [gentle, gentle], cut: [gentle, gentle], rate }
+            rooms: [Room.new(p, most * setup.channels, rate), Room.new(p, most * setup.channels, rate)], which: 0, both: false, fading: false
+            lanes: [Lane.new(most) for _ in 0..setup.channels], most, head: 0, filled: 0, at: 0, fft: dsp.RealFft.new(2 * N), bins: dsp.Bins.new(2 * N)
+            wait: [dsp.Delay.new(rate, longest), dsp.Delay.new(rate, longest)], dry: [dsp.Delay.new(rate, 1100.0 / rate), dsp.Delay.new(rate, 1100.0 / rate)]
+            pre_delay: dsp.Smooth.new(rate, 0.05, params.pre_delay * rate), width: dsp.Smooth.new(rate, 0.02, params.width)
+            mix: dsp.Smooth.new(rate, 0.02, params.mix), output: dsp.Smooth.new(rate, 0.02, dsp.gain(params.output))
+        }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let rate = io.rate()
+        let channels = io.channels()
+        let want = plan(p, rate)
+        let loudest: f32 = 0.0
+        for i in 0..io.frames() {
+            let at = plugin.at
+            // The first room is written just ahead of when it's heard. A later one goes in the other
+            // place, and takes over at the start of a piece.
+            if at % 256 == 255 {
+                let other = 1 - plugin.which
+                if plugin.rooms[plugin.which].written < plugin.rooms[plugin.which].pieces { plugin.writer.write(mut plugin.rooms[plugin.which], channels) }
+                else if plugin.both {}
+                else if !same(want, plugin.rooms[plugin.which].plan) {
+                    if !same(want, plugin.rooms[other].plan) || plugin.rooms[other].written == 0 {
+                        plugin.rooms[other].plan = want
+                        plugin.rooms[other].pieces = pieces_for(want, rate)
+                        plugin.rooms[other].written = 0
+                    }
+                    if plugin.rooms[other].written < plugin.rooms[other].pieces { plugin.writer.write(mut plugin.rooms[other], channels) }
+                }
+            }
+            if at == 0 && !plugin.both && same(want, plugin.rooms[1 - plugin.which].plan) && !same(want, plugin.rooms[plugin.which].plan) && plugin.rooms[1 - plugin.which].written == plugin.rooms[1 - plugin.which].pieces { plugin.both = true }
+            if at % 8 == 0 { plugin.gather(at / 8) }
+
+            let wait = plugin.pre_delay.next(p.pre_delay * rate)
+            let wide = plugin.width.next(p.width)
+            let mix = plugin.mix.next(p.mix)
+            let level = plugin.output.next(dsp.gain(p.output))
+            let wet: [f32; 2] = [0.0, 0.0]
+            for ch in 0..channels {
+                let x = io.get(ch, i)
+                plugin.wait[ch].push(x)
+                plugin.dry[ch].push(x)
+                plugin.lanes[ch].heard[N + at] = plugin.wait[ch].read(wait)
+                let y = plugin.lanes[ch].says[plugin.which][at]
+                if plugin.fading { y = dsp.mix(plugin.lanes[ch].says[1 - plugin.which][at], y, at.to_f32() / N.to_f32()) }
+                wet[ch] = y
+                loudest = loudest.max(y.abs())
+            }
+            if channels == 2 {
+                let (mid, side) = ((wet[0] + wet[1]) * 0.5, (wet[0] - wet[1]) * 0.5 * wide)
+                wet = [mid + side, mid - side]
+            }
+            for ch in 0..channels { io.set(ch, i, dsp.mix(plugin.dry[ch].ago(N), wet[ch], mix) * level) }
+            plugin.at += 1
+            if plugin.at == N { plugin.turn(); plugin.at = 0 }
+        }
+        io.peak(Meter.Wet, dsp.decibels(loudest))
+        let now = if same(want, plugin.rooms[plugin.which].plan) { plugin.which } else { 1 - plugin.which }
+        io.meter(Meter.Written, plugin.rooms[now].written.to_f32() / plugin.rooms[now].pieces.to_f32())
+    }
+
+    fn latency(plugin: Self) -> u32 { N.to_u32() }
+    fn tail(plugin: Self) -> vst.Tail { .Seconds { length: plugin.params.decay + plugin.params.pre_delay } }
+}
+
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 680, height: 400 } }
+    fn new() -> Self { Face {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.light(0xC2553A)
+        let p = vst.Params.load<Params>([ui.value_at(i) for i in 0..ui.count()])
+        let area = ui.area().inset(12.0)
+        let head = area.cut_top(30.0)
+        ui.text(head.cut_left(120.0), 17.0, .Left, ui.theme.text, "Hollow")
+        ui.choice(head.cut_right(300.0), Params.Id.Shape)
+        let _ = area.cut_top(8.0)
+        let sky = area.cut_top(150.0)
+        ui.card(sky)
+        let graph = sky.inset(12.0)
+        let written = graph.cut_bottom(4.0)
+        let _ = graph.cut_bottom(6.0)
+
+        // The room itself, from end to end. Its color dulls as the high end goes.
+        let bars: u64 = 150
+        let w = graph.width / bars.to_f32()
+        let lit = ((ui.level(Meter.Wet) + 60.0) / 60.0).clamp(0.0, 1.0)
+        for k in 0..bars {
+            let t = k.to_f32() / bars.to_f32() * (LONGEST + 0.25) - p.pre_delay
+            if t < 0.0 { continue }
+            let tall = (1.0 + dsp.decibels(tail_at(p.shape, p.decay, t).max(0.000_1)) / 60.0).clamp(0.0, 1.0) * (0.75 + 0.25 * vst.noise(k).abs())
+            let dull = (t / p.decay).min(1.0) * (1.0 - dsp.log2(p.damp / 500.0) / 5.33)
+            let h = graph.height * tall
+            ui.canvas.fill(panel.rect(graph.x + k.to_f32() * w, graph.y + graph.height - h, w - 1.5, h), 1.0, ui.theme.accent.mix(ui.theme.dim, dull).fade(0.45 + 0.55 * lit))
+        }
+        ui.canvas.fill(written, 2.0, ui.theme.track)
+        ui.canvas.fill(panel.rect(written.x, written.y, written.width * ui.level(Meter.Written).clamp(0.0, 1.0), written.height), 2.0, ui.theme.accent)
+        if ui.drag("room", graph) is .Some(d) { ui.change(Params.Id.Decay, d, (d.x * (LONGEST + 0.25) - p.pre_delay).clamp(0.1, LONGEST)) }
+
+        let _ = area.cut_top(8.0)
+        ui.card(area)
+        let cells = area.inset(8.0).columns(9)
+        let ids: [Params.Id; 9] = [.Decay, .Damp, .LowCut, .Density, .Early, .PreDelay, .Width, .Mix, .Output]
+        for i in 0..9 { ui.knob(cells[i].inset(3.0), ids[i]) }
+    }
+}

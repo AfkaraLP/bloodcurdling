@@ -1,0 +1,274 @@
+# The guide
+
+VST3 plugins in Blood. A plugin is a struct, its parameters are a struct, and the compiler plays it before it lets you ship it.
+
+```sh
+mise install
+mise run new tape_echo             # or: mise run new my_synth instrument
+mise run check tape_echo           # types, proofs and a minute of hard playing
+mise run listen tape_echo song.wav # hear it, no host needed
+mise run install tape_echo         # into ~/.vst3
+```
+
+`plugins/tape_echo/src/tape_echo.blood` is the whole plugin. `entry.blood` beside it is fixed glue.
+
+## A plugin
+
+```blood
+pub type Level = f32 where self >= -60.0 && self <= 12.0
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    @vst.Params(default: "-6 dB")
+    level: Level
+}
+
+@derive(vst.Prove)
+pub struct Gain { params: Params }
+
+impl vst.Plugin<Params> for Gain {
+    fn info() -> vst.Info { vst.Info { name: "Gain", vendor: "Me" } }
+    fn new(setup: vst.Setup, params: Params) -> Self { Gain { params } }
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let g = dsp.gain(plugin.params.level)
+        io.map { _, x => x * g }
+    }
+}
+
+/// The window: a control for every parameter, until you write a `draw`.
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face { fn new() -> Self { Face {} } }
+```
+
+`event`, `grid`, `latency` and `tail` are optional. The framework updates `params` just before a change takes effect, and cuts the block there: notes and song steps land on their exact frame, parameters on the 16-frame step before. `process` may be called with any number of frames.
+
+### Parameters
+
+| Field | Control |
+|---|---|
+| `type X = f32 where self >= A && self <= B` | a range, with `@vst.Params(default: "...")` |
+| `type X = u32 where self >= A && self <= B`, or `i32` | whole steps, `count: X = X(3)`, or `@vst.Params(default: "-3 st")` for a unit |
+| `bool` | a switch, `on: bool = true` |
+| an enum with `@derive(Copy, vst.Choice)` | a list, `mode: Mode = .Warm`. `@vst.Choice(name: "1/8 D")` on a value names it |
+| `vst.Length` | a list of note lengths, `time: vst.Length = .Eighth` |
+| a struct with `@derive(Copy, vst.Params)`, or an array of them | a group: `bands: [Band; 4]` makes "Bands 1 Freq" and so on |
+
+The unit comes from the default: dB, Hz, kHz, ms, s, %, st, ct, °, :1, beats, or a key such as `"C3"` (60) for a whole number. Values are kept in one unit each: **times in seconds, 100 % as 1.0, hertz**. Other settings: `curve: .Log`, `name: "Colour"`, and `id: "old_field"` to keep saved sessions working after renaming a field. `Params.Id.Level` names a parameter in UI code, `vst.at(Params.Id.Bands, 2, Band.Id.Freq)` one in an array of groups, and `vst.within(Params.Id.Amp, Amp.Id.Attack)` one in a single group. To start a group elsewhere, write a function: `bands: [Band; 4] = my_bands()`, with `Band { freq: Freq(80.0), ..vst.Params.start<Band>() }`.
+
+`@vst.Params(names: "Kick, Snare") drums: [Drum; 2]` makes "Kick Decay" out of "Drums 1 Decay". For a row of single values, use a struct with one field that has no name:
+
+```blood
+@derive(Copy, vst.Params)
+pub struct Step { @vst.Params(default: "0 %", name: "") level: Percent }
+// "Step 1" to "Step 16":
+@vst.Params(name: "Step") steps: [Step; 16]
+```
+
+A range is its own type, and Blood doesn't turn one into another by itself. Read it into a number first: `let x: f32 = p.contact`, then `voice.contact = x`. The other way, `Contact(x)` traps if `x` is out of range, and `Contact.check(x)` gives an `Option`.
+
+An array field such as `[dsp.Filter; 2]` takes `[f, f]` or `[f; 2]`. `[f for _ in 0..2]` makes a `Vec`, which is what longer buffers should be.
+
+### Presets
+
+What differs from the start, written as people would type it. Hosts list them, and `ui.presets(rect)` is a menu for the window:
+
+```blood
+fn presets() -> Vec<vst.Preset> {
+    [
+        vst.Preset { name: "Glass", set: ["Wave=Triangle", "Cutoff=5 kHz", "Sustain=0 %"] }
+        vst.Preset { name: "Rubber Bass", set: ["Wave=Square", "Cutoff=180 Hz", "Decay=200 ms"] }
+    ]
+}
+```
+
+A misspelled name or a value out of range is refused by the compiler.
+
+### Notes, sidechain, meters, tempo
+
+- `role: .Instrument` in `Info`, or `takes_notes: true` for an effect. `vst.Voices` handles polyphony, the pedal, stealing, and mono with legato (`limit(1)`): implement `vst.Voice`, as `new my_synth instrument` shows.
+- `bends_notes: true` lets every held note bend on its own, for MPE keyboards and bends drawn on notes. `vst.Voice` gets them in `bend(lane, semitones)`, and `event` as `.NoteBend`. `poly` has it.
+- `sidechain: true`, then `io.side(channel)`.
+- `sends_notes: true`, then `io.play(0, vst.Note { note, velocity, lasts: io.frames_in(0.25) })`, in `event` or `process`. It ends the note by itself, on time, and with `after: frames` it starts later, however many blocks away that is. `io.send(frame, event)` sends anything else. The host gets it all in time order, and its bypass ends what was sent and lets incoming notes through.
+- **In time with the song:** `grid` says how far apart the steps are, and each one arrives as an event on its frame. Swing, loops, jumps and gliding tempos are taken care of:
+
+  ```blood
+  fn grid(plugin: Self) -> Option<vst.Grid> { .Some(vst.Grid { beats: plugin.params.rate.beats(), swing: plugin.params.swing }) }
+  fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+      if event is .Step { number, .. } { plugin.hit(vst.nth(number, 16)) }
+  }
+  ```
+
+  `always: true` keeps it going while the song is stopped, for an arpeggiator. For rows that each have their own rate, answer `grids(plugin, index)` instead: `.Step { number, grid }` says which row it was.
+- `io.peak(Meter.Level, x)` shows the largest value since the window last looked, `io.dip` the smallest, `io.meter` simply the last. `Meter` is a `vst.Choice` enum, and `ui.level(Meter.Level)` reads it.
+- `io.is_watched()` says whether the window is open. Skip the spectrum if it isn't.
+- `io.transport()` has the tempo and song position, and `io.transport().seconds(p.time.beats())` turns a `vst.Length` into a time.
+
+### Samples, and work that takes long
+
+`sounds: 1` in `Info` gives the plugin a slot for a whole sound: a sample, an impulse response, a wavetable. `prepare` fills it **in the background**, so it may allocate and take as long as it likes while the plugin plays on:
+
+```blood
+fn prepare(setup: vst.Setup, slot: u64, params: Params, move file: Option<vst.Sound>) -> vst.Sound {
+    let s = move file ?? my_own_pluck(setup.rate)
+    normalized(s)
+}
+```
+
+- `file` is the WAV file somebody picked, with its own `rate`, or `None`. A slot needn't be about files at all: a reverb can work out its impulse response there.
+- `io.sound(0)` is what `prepare` made, in `event` and `process`. `Event.Sound { slot }` says that a new one has arrived. Until then the old one stays, and afterwards `io.sound_before(0)` still has it for about two seconds, to fade from one to the other.
+- `remakes` says which parameters it depends on, and `prepare` runs again when they change. For any other reason, ask with `io.prepare(0)`:
+
+  ```blood
+  fn remakes(slot: u64, was: Params, now: Params) -> bool { was.size != now.size || was.reverse != now.reverse }
+  ```
+- `ui.file(rect, 0)` shows the wave, and lets people pick a file from a list on a click. It draws how loud each of 256 pieces is. For anything else, such as the cycle of a wavetable, answer `fn picture(slot: u64, sound: vst.Sound) -> Vec<f32>` with the numbers you want to draw, and read them with `ui.picture(0)`. The session remembers the path, not the sound.
+
+There can be 64 slots. `pocket` is a sampler built on this.
+
+### What isn't a parameter
+
+A curve drawn in the window, a recorded sound, a learned noise profile: anything that belongs in the song but not in the host's list of knobs. Say how many numbers it takes, and the framework saves them and carries them between the window and the audio, without either waiting. Old songs still load if you add more at the end:
+
+```blood
+fn info() -> vst.Info { vst.Info { name: "Scribble", vendor: "Me", keeps: vst.Kept { count: 256, low: -1.0, high: 1.0 } } }
+fn kept_at_first(index: u64) -> f32 { dsp.sine(index.to_f32() / 256.0) }
+```
+
+- The plugin reads `io.kept(i)` or `io.all_kept()`, and writes `io.keep(i, x)`.
+- The window does the same with `ui.kept(i)` and `ui.keep(i, x)`.
+- `Event.Kept` arrives before the first sound, and at the start of a block when the window or a session changed some: the place to work out a table.
+
+There can be 262,144 of them, five seconds of mono sound. `scribble` is a synthesizer whose wave you draw.
+
+### Sound
+
+`dsp` has filters (`low_pass`, `bell`, shelves...), `Delay`, `Osc`, `Lfo`, `Noise`, `pan`, `Envelope`, `Follower`, `Smooth`, `Limiter`, `Crossover`, `Fft`, `Spectral` for effects on frequencies, and `Twice`/`Four` for oversampling. For a delay that glides over more than a fraction of a second, `Glide` and `delay.read_far` stay exact. `dsp.wide` has the synthesizer parts eight at a time, delays for strings and filters with a frequency each included. `Spectral` hands out frequencies either way: `s.next(x) { bins => ... }`, or, when the change needs the rest of the plugin, `s.step(x)` and then `if s.is_ready() { ... s.bins ... }`. `mise run api` lists everything in `dsp`, `vst` and `panel`, and `mise run api Note` shows the fields and documentation of whatever has that in its name.
+
+## Fast by default
+
+Numbers are from one core of an i5-1135G7 at 48 kHz.
+
+| | before | after |
+|---|---|---|
+| FM synth, 8 notes of 4 operators, 2x oversampled | 9.6 % | 1.4 % |
+| `poly`, 8 notes with two filters each | 4.5 % | 0.5 % |
+
+What made the difference, most important first:
+
+1. **Work on eight notes at once.** One note's oscillator, filter and envelope each wait for the step before, so the processor idles. Eight notes don't wait for each other. Make the voice a group: `fn lanes() -> u64 { 8 }`, with fields from `dsp.wide` and `simd<f32, 8>`. The code reads the same: `v.filter.next(tone, v.osc.next(.Saw, step)) * v.env.next(steps)`.
+2. **Work things out once per block, not per sample.** `Adsr.steps(rate)`, `note_hz`, and filter settings that don't move belong above the frame loop. So do divisions: multiply by `1.0 / rate`.
+3. **Use `dsp.sine`, `dsp.exp2`, `dsp.log2`, `dsp.gain`** rather than `sin()`, `exp()`, `ln()` in the loop. They are close to exact for audio, and the compiler checks how close.
+4. **Loop over the voices with `for v in mut plugin.voices.all`,** and skip those where `vst.is_silent(v)`. The loop can use the rest of the plugin, which a closure can't.
+5. **In your own `simd` code,** avoid `.to_i32()`, `.floor()` and `if` per lane. `dsp.wide.pick(a < b, x, y)` chooses without a branch, and `a.fma(b, c)` does `a * b + c` in one step.
+6. **Make every buffer in `new`, and change it in place.** `check` refuses a plugin that allocates later. `let held = plugin.held[ch]` is free to read from, but changing `held` copies all of it: pass `mut plugin.held[ch]` to a function instead.
+
+`mise run speed NAME` measures, also in silence. `mise run profile NAME` shows which of your lines the time goes to. Measure first: in the FM synth 61 % was one line.
+
+## What is proved
+
+**By types and effects, for every input:** a plugin does no I/O, takes no lock, reads no clock, and never sees a parameter out of range.
+
+**By playing it,** at 48 kHz stereo and 192 kHz mono. In everything that was played, it didn't allocate or trap, made no NaN or infinity, didn't blow up, sounded the same however blocks were cut, and saved what it loaded. That happens twice:
+
+- The *compiler* plays 6 ms (three sets of parameters, noise, a chord, a pedal). A plugin that fails can't be built, by any command. It misses what takes longer to go wrong, and some copies that allocate.
+- *`mise run check`, `build` and `install`* also play it natively for a minute of sound or so: every pair of parameters at its extremes, each one alone at both ends, settings at random, what it [keeps](#what-isnt-a-parameter) at its limits, blocks from 1 to 4096 frames, 24 keys at once, three tempos, a song that stops and jumps back, long noise and then silence. It notices every allocation, notes that are only sent in some block sizes, and what grows slowly, such as a delay that feeds back too much. **`blood check` and `blood build` on their own skip this one, so ship with `mise run build` or `install`.** After an edit it takes 5 to 15 seconds, and longer the first time or for a heavy plugin.
+
+When something fails, you get the fact, your line, the frame and the settings. When block sizes differ, you also get what was played just before. For a NaN, the line is the first one that made something that isn't a number.
+
+**It is evidence, not a proof for every sound.** A trap that needs a rare combination can slip through. Nothing here knows what your plugin should sound like: clicks, wrong pitches and bad sound pass, so listen, and [test](#testing-your-own-plugin) what matters. `check` also warns, without refusing, about a `tail` or `latency` that doesn't match the sound, notes that are never ended, and notes or a sidechain that `Info` forgot to ask for.
+
+- `@vst.Prove(heavy: true)`: the compiler plays a third as much, for a plugin that does more per sample than it has the patience for. `check` says when you need it.
+- `@vst.Prove(huge: true)`: the compiler doesn't play it, and the native run does it all. The compiler has 64 MB for everything it copies and patience for some 400,000 simple steps in `new`. A stereo delay of 5 seconds fits, and one of 10 doesn't. Loopers, samplers and long reverbs need this.
+- `@vst.Prove(loud: true)`: the limit for "blows up" is +160 dB rather than +80, for an equalizer that can stack that much gain.
+- `@vst.Prove(block_size_matters: true)` drops the block-size fact for a plugin that needs to. A synthesizer usually fails it for one reason: a voice that didn't restart its oscillators when `key.fresh`.
+
+If a plugin traps in a host anyway, the host survives: the plugin passes sound through until restarted, and the reason is printed to stderr.
+
+## Testing your own plugin
+
+```blood
+test "12 dB is four times as loud" {
+    let r = vst.Rehearsal.new<Gain, Params>(48000.0, 2)
+    r.set(Params.Id.Level, 12.0)
+    let out = r.play(4800) { frame, channel => 0.1 }
+    assert (vst.peak(out[0]) - 0.398).abs() < 0.001
+}
+```
+
+For a sidechain, `r.play_with_side(4800, { frame, channel => 0.5 }) { frame, channel => 1.0 }`. **The song plays from the start unless you say `r.song_plays(false)`**, at 120 in 4/4. `tempo`, `time_signature(3, 4)`, `song_at(beat)` and `song_loops(from, to)` change that. It also has `press`, `release`, `event`, `bypass`, `watch`, `sent`, `meter`, `keep`, `kept`, `load` (a sound for a slot), `latency` and `tail`, and `Rehearsal.in_blocks` for blocks longer or shorter than 256. `mise run test NAME` runs them.
+
+## The window
+
+`panel` is a small immediate-mode UI: `draw` runs when something moved, and `ui.knob(rect, Params.Id.Drive)` is a working knob. Lay out by cutting rectangles. A click on the value under a knob or slider lets people type one. Widgets: `knob`, `slider`, `toggle`, `choice` (buttons, or a menu if they don't fit), `menu`, `control` (picks one), `controls` (all of them), `meter`, `curve`, `file`, `presets`, `text`, `card`. Most have a twin ending in `_at` that takes a number, for loops. `mise run look drive out.png` draws the window to a file, after a second of sound.
+
+A knob in a group shows the short name if "Bands 2 Threshold" doesn't fit, and then so does the rest of its group. `ui.label(id, "Thresh")` sets another, and `""` none.
+
+Build your own from `ui.canvas`. `ui.turn(rect, id)` makes any rectangle behave like a knob, with fine drag, wheel and double click, and `ui.normal(id)` says how far it's turned. `ui.scrolled(rect)` is the wheel on its own. `ui.drag` is for anything else, with a name for each, and `ui.drag_within` for a small handle on a large graph:
+
+```blood
+if ui.drag("threshold", graph) is .Some(d) { ui.change(Params.Id.Threshold, d, d.x * 60.0 - 60.0) }
+```
+
+`ui.params<Params>()` has all the settings as the plugin sees them, and `ui.rate()` the sample rate, so a filter's curve can be drawn with the code that filters.
+
+`ui.follow(id, d, d.x)` puts the parameter where the mouse is, along its own curve. One drag may move several parameters, at once or one after the other, as when painting over a row of steps. `ui.set` is for clicks. `ui.play(36, 0.8)` holds a key down for as long as it's called, for hearing a drum by pressing its name.
+
+**Testing it:** `panel.Rehearsal` is the window without a screen. Places are the ones `draw` lays out with:
+
+```blood
+test "the graph moves the threshold" {
+    let w = panel.Rehearsal.new<Face, Gate, Params>()
+    w.press(100.0, 60.0)
+    w.drag_to(100.0, 20.0)
+    w.release()
+    assert w.value(Params.Id.Threshold) > -20.0
+}
+```
+
+It also has `click`, `double_click`, `wheel`, `write` (types into the value that was clicked), `load` (a file) and `set`, and `w.edits` is what the host heard. `mise run look` shows what it all looks like.
+
+**Your own UI:** answer `call.editor()` in `entry.blood` yourself. It asks five things (`Size`, `Open`, `Tick`, `Resize`, `Close`) and gives you the host's window and a `vst.Link` to the parameters. `plugins/chord/src/window.blood` does it with nothing but X11.
+
+## Tools
+
+`mise tasks` lists them: `new api check test build validate install why params speed profile render listen look`. Parameters are set by name, and the world around the plugin the same way:
+
+```sh
+mise run render drive in.wav out.wav "Drive=24 dB"
+mise run render poly out.wav notes=48,60,64 velocity=0.3 wheel=1 bend=-1 tempo=90 rate=96000
+```
+
+`side=kick.wav` goes to the sidechain, `preset="Glass"` starts from a preset, `load=kick.wav` (or `load1=`, for the second slot) picks a file, and `keep=1,0,0.5` or `keep=melody.txt` sets what the plugin keeps. `look` takes all of these too, a sound file included: `mise run look drive in.wav out.png`. `speed` plays noise, and takes the rest.
+
+`"Drive=0 dB@1.5"` moves a knob after 1.5 seconds, and `seconds=8` sets the length. Notes can come from a MIDI file and go to one, so an arpeggiator can play a synth:
+
+```sh
+mise run render my_arp silent.wav notes=C2,G2,C3 sent=arp.mid
+mise run listen poly midi=arp.mid
+```
+
+`mise run validator` fetches and builds Steinberg's validator once, for `validate`.
+
+## Examples
+
+`examples/` has small ones that each show one thing, short enough to read in a minute:
+
+| | shows |
+|---|---|
+| `gain` | the least a plugin needs, and a test |
+| `tremolo` | time from the song, a list, presets, lamps in the window |
+| `echo` | a delay with a filter in its loop, and a tail |
+| `beep` | an instrument, one note at a time |
+| `arp` | sending notes on the beat |
+| `xy_filter` | a control of your own, and a test of the window |
+
+`plugins/` has bigger ones: `drive` (oversampled distortion), `poly` (16-voice synth), `duck` (sidechain compressor with lookahead), `chord` (sends notes, own UI), `strider` (arpeggiator), `kit` (drum machine), `scribble` (draw its wave), `pocket` (sampler), `fm_keys` (FM synth), `glacier` (reverb on frequencies), `chapel` (convolution reverb), `prism` (wavetable synth), `clave` (rhythms on six rings). The tasks take the name of any of them.
+
+## Limits
+
+- Linux x86-64 and VST3 only. Not yet tried in a real DAW.
+- 32-bit audio, mono or stereo. At most 512 meters.
+- Plugins live in this workspace, and their manifest needs `Dep { name: "vst", allow_ffi: true }`, which `new` writes. Blood doesn't let a downloaded package call C.
+- Files are WAV only, picked from a list in the window. They can't be dropped onto it, and a session holds the path, so a moved file has to be picked again.
+- Latency is fixed when the plugin starts. The tail may change while playing.

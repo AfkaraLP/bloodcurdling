@@ -1,0 +1,222 @@
+/// Orbit: four rings of steps, each with its own length, speed and note, that spread their hits as
+/// evenly as they can. Play it from the song, on its own, or while a key is held.
+namespace orbit
+
+pub type Steps = u32 where self >= 1 && self <= 32
+pub type Hits = u32 where self >= 0 && self <= 32
+pub type Turn = u32 where self >= 0 && self <= 31
+pub type Pitch = u32 where self >= 0 && self <= 127
+pub type Shift = i32 where self >= -24 && self <= 24
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Swing = f32 where self >= 0.0 && self <= 0.75
+pub type Gate = f32 where self >= 0.05 && self <= 2.0
+pub type Loose = f32 where self >= 0.0 && self <= 0.03
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Run { Song, Always, Keys }
+
+@derive(Copy, vst.Params)
+pub struct Ring {
+    on: bool = true
+    steps: Steps = Steps(16)
+    hits: Hits = Hits(4)
+    turn: Turn = Turn(0)
+    rate: vst.Length = .Sixteenth
+    note: Pitch = Pitch(36)
+    @vst.Params(default: "80 %")
+    level: Percent
+    /// How many of the hits are accents, spread the same way. The rest play softer.
+    accents: Hits = Hits(0)
+    @vst.Params(default: "50 %")
+    gate: Gate
+    @vst.Params(default: "100 %")
+    chance: Percent
+    @vst.Params(default: "0 %")
+    swing: Swing
+}
+priv fn rings() -> [Ring; 4] {
+    let r = vst.Params.start<Ring>()
+    [
+        Ring { ..r }
+        Ring { note: Pitch(38), hits: Hits(2), turn: Turn(4), ..r }
+        Ring { note: Pitch(42), hits: Hits(7), steps: Steps(12), level: Percent(0.6), accents: Hits(3), ..r }
+        Ring { note: Pitch(46), hits: Hits(3), steps: Steps(8), rate: .EighthTriplet, level: Percent(0.5), chance: Percent(0.7), ..r }
+    ]
+}
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    run: Run = .Song
+    /// Held keys move every ring by their distance from C3 (60).
+    follow_keys: bool = true
+    @vst.Params(default: "0 st")
+    shift: Shift
+    /// How far off the beat hits may land.
+    @vst.Params(default: "0 ms")
+    loose: Loose
+    /// Sends the wheel around with the first ring.
+    motion: bool = false
+    @vst.Params(names: "A, B, C, D")
+    rings: [Ring; 4] = rings()
+}
+
+/// Whether step `i` of `steps` is one of `hits` that are spread evenly.
+pub fn is_hit(i: u64, hits: u64, steps: u64) -> bool requires steps > 0 { i * std.num.min(hits, steps) % steps < std.num.min(hits, steps) }
+/// The same for the accents among the hits: whether hit number `n` is one.
+priv fn hit_number(i: u64, hits: u64, steps: u64) -> u64 requires steps > 0 { (i * std.num.min(hits, steps) + steps - 1) / steps }
+
+@derive(vst.Prove)
+pub struct Orbit { params: Params, down: Vec<u8> }
+
+/// Always the same number for the same moment of the song, so that a render is like what was heard.
+priv fn dice(step: i64, ring: u64, what: u64) -> f32 { vst.noise(vst.nth(step, 1 << 20) * 16 + ring * 2 + what) * 0.5 + 0.5 }
+
+/// Step `number` of ring `k`. Its swing is the grid's.
+priv fn Orbit.step(mut o: Orbit, mut io: vst.Block, k: u64, number: i64) {
+    let p = o.params
+    let r = p.rings[k]
+    let steps = r.steps.to_u64()
+    let at = vst.nth(number, steps)
+    io.meter_at(k, at.to_f32())
+    if k == 0 && p.motion { io.send(0, .Wheel { amount: at.to_f32() / steps.to_f32() }) }
+    let from = (at + r.turn.to_u64()) % steps
+    if !r.on || !is_hit(from, r.hits.to_u64(), steps) || dice(number, k, 0) >= r.chance { return }
+    let accented = r.accents == 0 || is_hit(hit_number(from, r.hits.to_u64(), steps), r.accents.to_u64(), std.num.max(r.hits.to_u64(), 1))
+    let velocity = r.level * (if accented { 1.0 } else { 0.6 })
+    if velocity <= 0.0 { return }
+    let move_ = p.shift + (if p.follow_keys && o.down.len() > 0 { o.down[o.down.len() - 1].to_i32() - 60 } else { 0 })
+    let note = std.num.clamp(r.note.to_i32() + move_, 0, 127).to_u8()
+    io.play(0, vst.Note { note, velocity, channel: k.to_u8(), lasts: io.frames_in(r.rate.beats() * r.gate.to_f64()), after: (dice(number, k, 1) * p.loose * io.rate()).to_u64() })
+}
+
+impl vst.Plugin<Params> for Orbit {
+    fn info() -> vst.Info { vst.Info { name: "Orbit", vendor: "Clay Audio", takes_notes: true, sends_notes: true } }
+
+    fn new(setup: vst.Setup, params: Params) -> Self { Orbit { params, down: Vec.with_capacity(128) } }
+
+    /// Each ring is a grid of its own.
+    fn grids(plugin: Self, index: u64) -> Option<vst.Grid> {
+        let run = plugin.params.run
+        if index >= 4 || (run == .Keys && plugin.down.len() == 0) { return .None }
+        let r = plugin.params.rings[index]
+        .Some(vst.Grid { beats: r.rate.beats(), swing: r.swing, always: run != .Song })
+    }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        match event {
+            .NoteOn { note, .. } => if plugin.down.len() < 128 { plugin.down.push(note) }
+            .NoteOff { note, .. } => {
+                let kept: u64 = 0
+                for i in 0..plugin.down.len() {
+                    if plugin.down[i] != note { plugin.down[kept] = plugin.down[i]; kept += 1 }
+                }
+                while plugin.down.len() > kept { let _ = plugin.down.pop() ?? break }
+            }
+            .Step { number, grid } => plugin.step(mut io, grid, number)
+            _ => {}
+        }
+    }
+
+    /// Notes only: what's on the track goes through as it is.
+    fn process(mut plugin: Self, mut io: vst.Block) {}
+}
+
+priv const COLORS: [u32; 4] = [0xFF7A6B, 0xFFC857, 0x5BD1A5, 0x6CA8FF]
+priv const NAMES: [str; 4] = ["A", "B", "C", "D"]
+
+@derive(Copy)
+pub struct Face { ring: u64, held: Option<u64>, from: f32, was: f32, moved: bool }
+
+/// How many turns, clockwise from the top, a point of the square is at, and how far out.
+priv fn polar(d: panel.Drag) -> (f32, f32) {
+    let (x, y) = (d.x - 0.5, d.y - 0.5)
+    let turn = x.atan2(y) / (2.0 * std.f32.PI)
+    (if turn < 0.0 { turn + 1.0 } else { turn }, (x * x + y * y).sqrt() * 2.0)
+}
+priv fn radius(k: u64) -> f32 { 0.92 - 0.2 * k.to_f32() }
+
+priv fn id(ring: u64, i: Ring.Id) -> vst.Inside { vst.at(Params.Id.Rings, ring, i) }
+
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 780, height: 420 } }
+    fn new() -> Self { Face { ring: 0, held: .None, from: 0.0, was: 0.0, moved: false } }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(COLORS[face.ring])
+        let area = ui.area().inset(12.0)
+        let sky = area.cut_left(396.0)
+        ui.card(sky)
+        let sky = sky.middle(376.0, 376.0)
+
+        // Drag a ring around to turn it. A click picks it.
+        if ui.drag("sky", sky) is .Some(d) {
+            let (turn, out) = polar(d)
+            if d.started {
+                face.held = .None
+                face.moved = false
+                for k in 0..4 { if (out - radius(k)).abs() < 0.1 { face.held = .Some(k); face.ring = k; face.from = turn; face.was = ui.value(id(k, .Turn)) } }
+            }
+            if face.held is .Some(k) {
+                let steps = ui.value(id(k, .Steps))
+                let moved = ((face.from - turn) * steps).round()
+                let to = face.was + moved
+                if moved != 0.0 { face.moved = true }
+                if face.moved { ui.change(id(k, .Turn), d, to - (to / steps).floor() * steps) }
+            }
+        }
+        let c = sky.center()
+        for k in 0..4 {
+            let (steps, hits) = (ui.value(id(k, .Steps)).to_u64(), ui.value(id(k, .Hits)).to_u64())
+            let turn = ui.value(id(k, .Turn)).to_u64()
+            let color = panel.hex(COLORS[k])
+            let shine: f32 = if ui.value(id(k, .On)) > 0.5 { 1.0 } else { 0.25 }
+            let r = radius(k) * 180.0
+            ui.canvas.arc(c, r, if k == face.ring { 2.0 } else { 1.0 }, 0.0, 1.0, color.fade(if k == face.ring { 0.6 } else { 0.25 }))
+            let now = ui.level_at(k).to_u64()
+            for i in 0..steps {
+                let on = panel.point_on(i.to_f32() / steps.to_f32())
+                let at = panel.Point { x: c.x + on.x * r, y: c.y + on.y * r }
+                let hit = is_hit((i + turn) % steps, hits, steps)
+                if i == now { ui.canvas.disc(at, 11.0, ui.theme.text.fade(0.35 * shine)) }
+                ui.canvas.disc(at, if hit { 6.5 } else { 2.5 }, if hit { color.fade(shine) } else { ui.theme.track.mix(color, 0.3) })
+            }
+        }
+
+        let _ = area.cut_left(8.0)
+        let foot = area.cut_bottom(96.0)
+        let _ = area.cut_bottom(8.0)
+        ui.card(area)
+        let inner = area.inset(8.0)
+        let tabs = inner.cut_top(28.0).columns(4)
+        for k in 0..4 {
+            let t = tabs[k].inset(2.0)
+            if ui.clicked_nth("tab", k, t) { face.ring = k }
+            ui.canvas.fill(t, 6.0, if k == face.ring { panel.hex(COLORS[k]) } else { ui.theme.track })
+            ui.text(t, 13.0, .Center, if k == face.ring { ui.theme.back } else { ui.theme.text }, NAMES[k])
+        }
+        let _ = inner.cut_top(6.0)
+        let rows = inner.rows(3)
+        let k = face.ring
+        let a = rows[0].columns(4)
+        ui.toggle(a[0].inset(6.0), id(k, .On))
+        ui.knob(a[1].inset(2.0), id(k, .Steps))
+        ui.knob(a[2].inset(2.0), id(k, .Hits))
+        ui.knob(a[3].inset(2.0), id(k, .Turn))
+        let b = rows[1].columns(4)
+        ui.menu(b[0].inset(4.0).middle(80.0, 30.0), id(k, .Rate))
+        ui.knob(b[1].inset(2.0), id(k, .Note))
+        ui.knob(b[2].inset(2.0), id(k, .Level))
+        ui.knob(b[3].inset(2.0), id(k, .Accents))
+        let e = rows[2].columns(4)
+        ui.knob(e[1].inset(2.0), id(k, .Gate))
+        ui.knob(e[2].inset(2.0), id(k, .Chance))
+        ui.knob(e[3].inset(2.0), id(k, .Swing))
+
+        ui.card(foot)
+        let f = foot.inset(6.0).columns(5)
+        ui.menu(f[0].middle(66.0, 28.0), Params.Id.Run)
+        ui.toggle(f[1].inset(4.0), Params.Id.FollowKeys)
+        ui.knob(f[2].inset(2.0), Params.Id.Shift)
+        ui.knob(f[3].inset(2.0), Params.Id.Loose)
+        ui.toggle(f[4].inset(4.0), Params.Id.Motion)
+    }
+}

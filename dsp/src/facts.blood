@@ -1,0 +1,313 @@
+/// What this package promises, worked out by the compiler. If one of these stops being true, it no
+/// longer builds.
+namespace dsp
+
+priv type Fact = bool where self
+
+priv fn near(a: f32, b: f32, slack: f32) -> bool { (a - b).abs() <= slack }
+
+/// How strong a sine of `hz` comes out of `f`, once it has settled. Compared with [[Tone.at]].
+priv fn measured(tone: Tone, hz: f32, rate: f32) -> f32 {
+    let f = Filter.new(tone)
+    let o = Osc.new(0.0)
+    let (re, im) = (0.0f32, 0.0f32)
+    for i in 0..600 {
+        let angle = std.f32.TAU * hz * i.to_f32() / rate
+        let y = f.next(o.next(.Sine, hz, rate))
+        // Adding up over a whole number of cycles leaves only the sine itself.
+        if i >= 400 { re += y * angle.sin(); im += y * angle.cos() }
+    }
+    (re * re + im * im).sqrt() / 100.0
+}
+@budget(max_steps: 50000000)
+priv fn curves_match() -> bool {
+    let rate: f32 = 48000.0
+    for tone in [low_pass(1000.0, 2.0, rate), high_pass(1000.0, 0.7, rate), band_pass(1500.0, 3.0, rate), bell(1000.0, 1.0, 12.0, rate), low_shelf(1000.0, 0.7, -9.0, rate), high_shelf(1000.0, 0.7, 9.0, rate), notch(700.0, 1.0, rate), all_pass(700.0, 1.0, rate)] {
+        for hz in [480.0f32, 1200.0, 4800.0] { if !near(measured(tone, hz, rate), tone.at(hz, rate), 0.02) { return false } }
+    }
+    true
+}
+/// The curve a panel draws is the one that's heard, for every kind of filter.
+priv const CURVES_MATCH: Fact = Fact(curves_match())
+
+priv fn shelves_reach() -> bool {
+    let rate: f32 = 48000.0
+    near(low_shelf(1000.0, 0.7, 6.0, rate).at(10.0, rate), gain(6.0), 0.01)
+        && near(high_shelf(1000.0, 0.7, 6.0, rate).at(23000.0, rate), gain(6.0), 0.02)
+        && near(bell(1000.0, 1.0, -12.0, rate).at(1000.0, rate), gain(-12.0), 0.01)
+        && near(low_pass(1000.0, 0.707, rate).at(1000.0, rate), gain(-3.0), 0.01)
+}
+/// `db` means decibels, and `hz` is where a filter is 3 dB down.
+priv const SHELVES_REACH: Fact = Fact(shelves_reach())
+
+@budget(max_steps: 50000000)
+priv fn sweeps_hold() -> bool {
+    // The worst a knob can do: full resonance, thrown from one end to the other all the time.
+    let f = Filter.new(low_pass(20.0, 20.0, 48000.0))
+    let n = Noise.new(1)
+    for i in 0..1200 {
+        if i % 16 == 0 { f.set(low_pass(if i % 32 == 0 { 0.0 } else { 1.0e9 }, 20.0, 48000.0)) }
+        if !(f.next(n.next()).abs() < 100.0) { return false }
+    }
+    true
+}
+priv const SWEEPS_HOLD: Fact = Fact(sweeps_hold())
+
+@budget(max_steps: 50000000)
+priv fn oversampling_is_clear() -> bool {
+    // Nothing done at the higher rate means nothing changes but the phase.
+    let (t, q, o) = (Twice.new(), Four.new(), Osc.new(0.0))
+    let (a, b) = (0.0f32, 0.0f32)
+    for i in 0..720 {
+        let x = o.next(.Sine, 1000.0, 48000.0)
+        let (y, z) = (t.next(x) { v => v }, q.next(x) { v => v })
+        if i >= 240 { a += y * y; b += z * z }
+    }
+    near((a / 240.0).sqrt(), 1.0, 0.01) && near((b / 240.0).sqrt(), 1.0, 0.01)
+}
+priv const OVERSAMPLING_IS_CLEAR: Fact = Fact(oversampling_is_clear())
+
+@budget(max_steps: 50000000, max_heap_allocs: 100)
+priv fn delays_line_up() -> bool {
+    let d = Delay.new(1000.0, 0.1)
+    for i in 0..500 { d.push(i.to_f32()) }
+    near(d.ago(0), 499.0, 0.0) && near(d.ago(100), 399.0, 0.0) && near(d.read(50.25), 448.75, 0.001) && near(d.read(-5.0), 499.0, 0.001) && d.read(1.0e9) > 0.0
+}
+priv const DELAYS_LINE_UP: Fact = Fact(delays_line_up())
+
+@budget(max_steps: 50000000)
+priv fn waves_stay_level() -> bool {
+    for wave in [Wave.Sine, Wave.Triangle, Wave.Saw, Wave.Square] {
+        for hz in [100.0f32, 1000.0, 8000.0] {
+            let o = Osc.new(0.0)
+            let (sum, top) = (0.0f32, 0.0f32)
+            for i in 0..960 {
+                let y = o.next(wave, hz, 48000.0)
+                if i >= 480 { sum += y; top = top.max(y.abs()) }
+            }
+            if !near(sum / 480.0, 0.0, 0.08) || top > 1.2 || top < 0.3 { return false }
+        }
+    }
+    true
+}
+/// Every wave is centered and about as tall as the others, from 100 Hz to 8 kHz.
+priv const WAVES_STAY_LEVEL: Fact = Fact(waves_stay_level())
+
+@budget(max_steps: 50000000)
+priv fn envelopes_finish() -> bool {
+    let e = Envelope.new()
+    let a = Adsr { attack: 0.01, decay: 0.05, sustain: 0.5, release: 0.05 }
+    e.press()
+    let top: f32 = 0.0
+    for _ in 0..500 { top = top.max(e.next(a, 1000.0)) }
+    let held = e.value()
+    e.release()
+    for _ in 0..100 { let _ = e.next(a, 1000.0) }
+    near(top, 1.0, 0.0) && near(held, 0.5, 0.001) && e.is_idle() && e.value() == 0.0
+}
+priv const ENVELOPES_FINISH: Fact = Fact(envelopes_finish())
+
+priv fn units_agree() -> bool {
+    near(gain(-6.0206), 0.5, 0.0001) && near(decibels(gain(-33.0)), -33.0, 0.001) && near(note_hz(57.0), 220.0, 0.01)
+        && near(soft_clip(1.0), 0.7616, 0.02) && near(soft_clip(99.0), 1.0, 0.0001)
+}
+priv const UNITS_AGREE: Fact = Fact(units_agree())
+
+priv fn fast_is_close() -> bool {
+    for i in 0..=400 {
+        let x = i.to_f32() / 400.0
+        if !near(sine(x * 3.0 - 1.0), ((x * 3.0 - 1.0) * std.f32.TAU).sin(), 0.000_002) { return false }
+        let t = x * 0.49
+        let true_tan = (t.to_f64() * std.f64.PI).tan().to_f32()
+        if !near(tan_half(t), true_tan, 0.000_01 * true_tan) { return false }
+        let e = x * 40.0 - 20.0
+        if !near(exp2(e), std.f32.exp2(e), 0.000_01 * std.f32.exp2(e)) { return false }
+        let l = 0.000_01 + x * x * 20.0
+        if !near(log2(l), std.f32.log2(l), 0.000_003) { return false }
+    }
+    true
+}
+/// The quick sine, tangent, power and logarithm are right to about 5 digits or better.
+priv const FAST_IS_CLOSE: Fact = Fact(fast_is_close())
+
+/// Runs a voice alone and in every lane, and compares.
+@budget(max_steps: 50000000)
+priv fn wide_is_the_same() -> bool {
+    let adsr = Adsr { attack: 0.002, decay: 0.01, sustain: 0.4, release: 0.005 }
+    let tone = low_pass(3000.0, 2.0, 48000.0)
+    for wave in [Wave.Sine, Wave.Triangle, Wave.Saw, Wave.Square] {
+        let (o, f, e) = (Osc.new(0.2), Filter.new(tone), Envelope.new())
+        let (wo, wf, we) = (dsp.wide.Osc.new(0.2), dsp.wide.Filter.new(), dsp.wide.Envelope.new())
+        e.press()
+        we.press(5)
+        for i in 0..900 {
+            if i == 600 { e.release(); we.release(5) }
+            let one = f.next(o.next(wave, 700.0, 48000.0)) * e.next(adsr, 48000.0)
+            let many = wf.next(tone.wide(), wo.next(wave, dsp.wide.all(700.0 / 48000.0))) * we.next(adsr.steps(48000.0))
+            if !near(one, many.lane(5), 0.0005) || many.lane(4) != 0.0 { return false }
+        }
+    }
+    let x = dsp.wide.low_pass(dsp.wide.all(3000.0 / 48000.0), 2.0)
+    near(x.a1.lane(0), tone.wide().a1.lane(0), 0.000_01) && near(dsp.wide.exp2(dsp.wide.all(-3.3)).lane(7), exp2(-3.3), 0.0)
+}
+/// Eight at once sounds the same as one at a time.
+priv const WIDE_IS_THE_SAME: Fact = Fact(wide_is_the_same())
+
+@budget(max_steps: 50000000)
+priv fn spectrum_is_invisible() -> bool {
+    let (s, n) = (Spectral.new(64, 3), Noise.new(5))
+    let xs: Vec<f32> = [n.next() for _ in 0..400]
+    for i in 0..400 {
+        let y = s.next(xs[i]) { b => if b.re.len() != 33 { b.scale(0, 0.0) } }
+        if i >= 128 && !near(y, xs[i - 64], 0.000_01) { return false }
+    }
+    true
+}
+/// Leaving the frequencies alone gives the same sound back, exactly `latency` frames later.
+priv const SPECTRUM_IS_INVISIBLE: Fact = Fact(spectrum_is_invisible())
+
+@budget(max_steps: 50000000)
+priv fn tone_has_its_bin() -> bool {
+    let f = Fft.new(64)
+    let re: Vec<f32> = [(std.f32.TAU * 5.0 * i.to_f32() / 64.0).cos() for i in 0..64]
+    let im: Vec<f32> = Vec.filled(64, 0.0)
+    f.forward(mut re, mut im)
+    for k in 0..=32 { if !near(re[k], if k == 5 { 32.0 } else { 0.0 }, 0.001) || !near(im[k], 0.0, 0.001) { return false } }
+    true
+}
+priv const TONE_HAS_ITS_BIN: Fact = Fact(tone_has_its_bin())
+
+@budget(max_steps: 50000000)
+priv fn bands_add_up() -> bool {
+    for hz in [240.0f32, 960.0, 1200.0, 4800.0] {
+        let (c, o) = (Crossover.new(1000.0, 48000.0), Osc.new(0.0))
+        let sum: f32 = 0.0
+        for i in 0..1000 {
+            let (low, high) = c.next(o.next(.Sine, hz, 48000.0))
+            if i >= 800 { sum += (low + high) * (low + high) }
+        }
+        if !near(sum, 100.0, 1.0) { return false }
+    }
+    true
+}
+priv const BANDS_ADD_UP: Fact = Fact(bands_add_up())
+
+@budget(max_steps: 50000000)
+priv fn limiter_holds() -> bool {
+    let (l, n) = (Limiter.new(48000.0, 0.0005, 0.01), Noise.new(9))
+    let late = l.latency().to_u64()
+    let xs: Vec<f32> = [n.next() * (if i / 100 % 2 == 0 { 0.3f32 } else { 4.0 }) for i in 0..1000]
+    for i in 0..1000 {
+        let (y, _) = l.next(xs[i], 0.0, 0.5)
+        if y.abs() > 0.5 { return false }
+        // The clamp is only for rounding: without it the gain alone already holds.
+        if i >= late && (xs[i - late] * l.gain()).abs() > 0.500_01 { return false }
+        if i >= late && i < 60 && !near(y, xs[i - late], 0.000_01) { return false }
+    }
+    true
+}
+/// The ceiling is never passed, and quiet sound comes through untouched.
+priv const LIMITER_HOLDS: Fact = Fact(limiter_holds())
+
+priv fn delay_is_smooth() -> bool {
+    let d = Delay.new(48000.0, 0.001)
+    for i in 0..40 { d.push(i.to_f32()) }
+    for k in 0..40 { if !near(d.read(k.to_f32() * 0.25), 39.0 - k.to_f32() * 0.25, 0.000_1) { return false } }
+    true
+}
+/// A delay reads what was there, between samples and all the way down to none.
+priv const DELAY_IS_SMOOTH: Fact = Fact(delay_is_smooth())
+
+@budget(max_steps: 50000000)
+priv fn real_is_complex() -> bool {
+    let (n, whole, half, bins) = (Noise.new(3), Fft.new(64), RealFft.new(64), Bins.new(64))
+    let xs: Vec<f32> = [n.next() for _ in 0..64]
+    let (re, im): (Vec<f32>, Vec<f32>) = (xs.clone(), Vec.filled(64, 0.0))
+    whole.forward(mut re, mut im)
+    half.forward(xs, mut bins)
+    for k in 0..=32 { if !near(re[k], bins.re[k], 0.000_1) || !near(im[k], bins.im[k], 0.000_1) { return false } }
+    let ys: Vec<f32> = Vec.filled(64, 0.0)
+    half.backward(bins, mut ys)
+    for i in 0..64 { if !near(xs[i], ys[i], 0.000_01) { return false } }
+    true
+}
+/// The quick transform for sound agrees with the general one, and undoes itself.
+priv const REAL_IS_COMPLEX: Fact = Fact(real_is_complex())
+
+priv fn oversampling_is_late() -> bool {
+    let (t, q) = (Twice.new(), Four.new())
+    let (a, b) = (0.0f32, 0.0f32)
+    for i in 0..400 { let x = i.to_f32() / 256.0; a = x - t.next(x) { v => v }; b = x - q.next(x) { v => v } }
+    near(a * 256.0, t.latency().to_f32(), 0.1) && near(b * 256.0, q.latency().to_f32(), 0.1)
+}
+/// The oversamplers are as late as they say.
+priv const OVERSAMPLING_IS_LATE: Fact = Fact(oversampling_is_late())
+
+@budget(max_steps: 50000000)
+priv fn wide_delay_is_the_same() -> bool {
+    let (d, w, n) = (Delay.new(1000.0, 0.05), dsp.wide.Delay.new(1000.0, 0.05), Noise.new(2))
+    for _ in 0..200 { let x = n.next(); d.push(x); w.push(dsp.wide.all(x)) }
+    let at = std.simd.f32x8.from_array([1.0, 1.5, 7.25, 12.0, 20.9, 33.3, 40.0, 50.0])
+    let ys = w.read(at)
+    for lane in 0..8 { if !near(ys.lane(lane), d.read(at.lane(lane)), 0.000_01) { return false } }
+    w.restart(3)
+    w.read(at).lane(3) == 0.0 && w.read(at).lane(2) != 0.0
+}
+priv const WIDE_DELAY_IS_THE_SAME: Fact = Fact(wide_delay_is_the_same())
+
+priv fn wide_filters_are_the_same() -> bool {
+    let turn = std.simd.f32x8.from_array([0.001, 0.005, 0.01, 0.03, 0.08, 0.15, 0.25, 0.4])
+    for (w, kind) in [(dsp.wide.low_pass(turn, 0.9), 0u64), (dsp.wide.high_pass(turn, 0.9), 1), (dsp.wide.band_pass(turn, 0.9), 2), (dsp.wide.notch(turn, 0.9), 3)] {
+        for lane in 0..8 {
+            let hz = turn.lane(lane) * 48000.0
+            let t = match kind { 0 => low_pass(hz, 0.9, 48000.0), 1 => high_pass(hz, 0.9, 48000.0), 2 => band_pass(hz, 0.9, 48000.0), _ => notch(hz, 0.9, 48000.0) }
+            let (f, g) = (Filter.new(t), dsp.wide.Filter.new())
+            for i in 0..6 {
+                let x: f32 = if i == 0 { 1.0 } else { 0.0 }
+                if !near(f.next(x), g.next(w, dsp.wide.all(x)).lane(lane), 0.000_1) { return false }
+            }
+        }
+    }
+    true
+}
+priv const WIDE_FILTERS_ARE_THE_SAME: Fact = Fact(wide_filters_are_the_same())
+
+@budget(max_steps: 50000000)
+priv fn far_is_near() -> bool {
+    // A straight line comes back exactly, however far back it's read.
+    let d = Delay.new(48000.0, 2.0)
+    let n: u64 = 100_000
+    for i in 0..n { d.push((i.to_f64() / 131072.0).to_f32()) }
+    let want = ((n - 1).to_f64() - 90_000.123) / 131072.0
+    (d.read_far(90_000.123).to_f64() - want).abs() < 0.000_000_01 && near(d.read_far(0.5), d.read(0.5), 0.0)
+}
+/// Two seconds back is as exact as two frames.
+priv const FAR_IS_NEAR: Fact = Fact(far_is_near())
+
+@budget(max_steps: 20000000)
+priv fn helpers_agree() -> bool {
+    for p in [-1.0f32, -0.3, 0.0, 0.7, 1.0] {
+        let (l, r) = pan(p)
+        if !near(l * l + r * r, 2.0, 0.001) || (p < 0.0 && l <= r) || (p > 0.0 && r <= l) { return false }
+    }
+    if !near(pan(-1.0).1, 0.0, 0.001) || !near(pan(0.0).0, 1.0, 0.001) { return false }
+    if !near(dsp.wide.note_hz(dsp.wide.all(57.0)).lane(3), note_hz(57.0), 0.01) { return false }
+    let n = dsp.wide.Noise.new(5)
+    let (sum, power) = (0.0f32, 0.0f32)
+    for _ in 0..500 {
+        let x = n.next()
+        if x.lane(0) == x.lane(1) { return false }
+        for k in 0..8 { let y = x.lane(k); if y < -1.0 || y > 1.0 { return false }; sum += y; power += y * y }
+    }
+    // Centered, and as loud as noise is.
+    if !near(sum / 4000.0, 0.0, 0.05) || !near(power / 4000.0, 0.333, 0.03) { return false }
+    // A triangle starts at 0 and goes up, and every shape stays within its bounds.
+    for shape in [Sway.Sine, Sway.Triangle, Sway.Saw, Sway.Square, Sway.Random] {
+        let o = Lfo.new(0.0)
+        for _ in 0..200 { if o.next(shape, 3.0, 100.0).abs() > 1.0001 { return false } }
+    }
+    let t = Lfo.new(0.0)
+    near(t.next(.Triangle, 1.0, 100.0), 0.0, 0.001) && near(t.next(.Triangle, 1.0, 100.0), 0.04, 0.001)
+}
+/// Panning keeps its loudness, and the eight at a time match their twins.
+priv const HELPERS_AGREE: Fact = Fact(helpers_agree())

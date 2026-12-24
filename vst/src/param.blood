@@ -1,0 +1,85 @@
+/// What a parameter is, and how its value moves between the host, the screen and the audio code.
+///
+/// A host only knows numbers from 0 to 1 (*normalized*). Audio code wants hertz and decibels
+/// (*plain*). [[ParamSpec.plain]] and [[ParamSpec.normal]] convert, and they are the only place
+/// that does. Plugins never build a [[ParamSpec]] by hand: `@derive(vst.Params)` writes them.
+namespace vst
+
+/// What a number is measured in. It decides how the value is shown and typed: times are kept in
+/// seconds and shown as `5 ms` or `1.20 s`, and percentages are kept from 0 to 1.
+@derive(Copy, Eq)
+pub enum Unit { None, Decibels, Hertz, Seconds, Percent, Semitones, Cents, Degrees, Ratio, Beats, Note }
+
+/// How a knob's travel maps to its range.
+@derive(Copy, Eq)
+pub enum Curve {
+    /// Equal travel is an equal step. Right for decibels, percent and semitones.
+    Linear
+    /// Equal travel is an equal ratio. Right for hertz and times. The range must start above 0.
+    Log
+}
+
+/// How many distinct values a parameter has.
+@derive(Copy, Eq)
+pub enum Kind { Continuous, Stepped, Toggle, Choice }
+
+/// One parameter, as the host and the editor see it.
+pub struct ParamSpec {
+    /// What saved sessions and automation refer to. It comes from [[ParamSpec.key]], never from
+    /// the order of the fields, so parameters can be moved around freely.
+    pub id: u32
+    /// The field's name, or `id:` if the attribute sets one.
+    pub key: str
+    pub name: str
+    /// The name without its groups: "Threshold" for "Bands 2 Threshold".
+    pub short: str
+    pub unit: Unit
+    pub curve: Curve
+    pub kind: Kind
+    pub min: f32
+    pub max: f32
+    pub default: f32
+    /// The names of a [[Kind.Choice]]'s values, in order.
+    pub labels: Vec<str>
+}
+
+/// The gaps between a parameter's values, which is what hosts count: 0 for a continuous one.
+pub fn ParamSpec.steps(s: ParamSpec) -> u32 {
+    if s.kind is .Continuous { 0 } else { (s.max - s.min).to_u32() }
+}
+
+/// The plain value at `normal`. Always inside `min..=max`, whatever the host sends (even NaN), so
+/// building the field's refined type from it can't trap.
+pub fn ParamSpec.plain(s: ParamSpec, normal: f64) -> f32 {
+    let n: f64 = if normal >= 0.0 { if normal <= 1.0 { normal } else { 1.0 } } else { 0.0 }
+    let lo = s.min.to_f64()
+    let hi = s.max.to_f64()
+    let raw: f64 = match s.kind {
+        .Continuous => match s.curve {
+            .Linear => lo + (hi - lo) * n
+            .Log => lo * (n * (hi / lo).ln()).exp()
+        }
+        .Stepped | .Toggle | .Choice => lo + (n * (hi - lo) + 0.5).floor()
+    }
+    raw.to_f32().clamp(s.min, s.max)
+}
+
+/// Where `plain` sits between 0 and 1.
+pub fn ParamSpec.normal(s: ParamSpec, plain: f32) -> f64 {
+    let x = plain.clamp(s.min, s.max).to_f64()
+    let lo = s.min.to_f64()
+    let hi = s.max.to_f64()
+    let n: f64 = match s.curve {
+        .Linear => (x - lo) / (hi - lo)
+        .Log => (x / lo).ln() / (hi / lo).ln()
+    }
+    n.clamp(0.0, 1.0)
+}
+
+/// The id a key stands for: FNV-1a, kept below 2^30. Hosts reserve everything from 2^31, and the
+/// framework's own parameters (bypass, bend wheel...) sit in between.
+pub fn param_id(key: str) -> u32 {
+    let h: u32 = 0x811c_9dc5
+    for i in 0..key.len() { h = (h ^ key.byte(i).to_u32()).wrapping_mul(0x0100_0193) }
+    h & 0x3fff_ffff
+}

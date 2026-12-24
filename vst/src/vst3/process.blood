@@ -1,0 +1,246 @@
+/// One block of sound, from the host's memory through the plugin and back.
+namespace vst.vst3
+
+/// Processes `d`. Returns false if the plugin isn't running or just trapped.
+pub fn play(mut a: Audio, d: ProcessData, scratch: u64) -> bool needs { std.Unsafe, Mem, Host, Code } {
+    if a.engine == 0 || a.stage == 0 { return false }
+    let frames = d.frames.to_u64()
+    let offset: u64 = 0
+    // Hosts promise never to send more than they said. This keeps one that does from being fatal.
+    loop {
+        let n = std.num.min(frames - offset, a.setup.max_frames)
+        let filled = std.hot.try_with_box_mut<Box<vst.Stage>, ()>(a.stage) { b =>
+            let s = b.view_of_mut()
+            fill(mut s[0], a, d, offset, n)
+            if offset == 0 { cue(mut s[0], mut a, d, scratch) }
+        }
+        if filled is .None { return false }
+        if Code.ask(vst.Call.run(a.plugin, a.engine, a.stage, n)) == 0 {
+            // It trapped, and whatever it held is lost with it. Nothing is safe to reuse.
+            a.board.with { b => b.set_fault(std.num.max(Code.trap_code().to_u64(), 1)) }
+            a.engine = 0
+            a.stage = 0
+            say_trap()
+            return false
+        }
+        let _ = std.hot.try_with_box_mut<Box<vst.Stage>, ()>(a.stage) { b =>
+            let s = b.view_of_mut()
+            drain(mut s[0], a, d, offset, n, scratch)
+        }
+        offset += n
+        if offset >= frames { break }
+    }
+    true
+}
+
+/// Where channel `ch` of a bus is, or 0 if the host left it out.
+priv fn channel_at(buses: u64, count: i32, bus: u64, ch: u64) -> u64 needs { std.Unsafe } {
+    if buses == 0 || bus.to_i32() >= count { return 0 }
+    let b = peek<AudioBus>(buses + 24 * bus)
+    if ch.to_i32() >= b.channels || b.samples == 0 { return 0 }
+    peek<u64>(b.samples + 8 * ch)
+}
+
+priv fn copy_in(mut to: [f32], from: u64, offset: u64) needs { Mem } {
+    if from == 0 {
+        for i in 0..to.len() { to[i] = 0.0 }
+    } else {
+        let bytes = bytes_of(4 * to.len())
+        let _ = Mem.load(mut to, from + 4 * offset, bytes)
+    }
+}
+
+/// Copies the host's input in.
+priv fn fill(mut s: vst.Stage, a: Audio, d: ProcessData, offset: u64, n: u64) needs { std.Unsafe, Mem } {
+    for ch in 0..a.setup.channels {
+        let from = if a.effect { channel_at(d.inputs, d.num_inputs, 0, ch) } else { 0 }
+        copy_in(mut s.whole(ch, n), from, offset)
+    }
+    let bus: u64 = if a.effect { 1 } else { 0 }
+    for ch in 0..2 {
+        let from = channel_at(d.inputs, d.num_inputs, bus, ch)
+        // A mono sidechain is heard on both sides.
+        copy_in(mut s.whole_side(ch, n), if from == 0 && ch == 1 { channel_at(d.inputs, d.num_inputs, bus, 0) } else { from }, offset)
+    }
+    if d.context != 0 { s.set_transport(transport(d.context, offset)) }
+    a.board.with { b => b.bring_kept(mut s) }
+    a.board.with { b => b.depot.bring(mut s) }
+    s.watch(a.board.with { b => b.is_watched() })
+    a.board.with { b => for i in 0..s.meters().len() { if b.take_seen(i) { s.forget_meter(i) } } }
+}
+
+priv fn transport(at: u64, offset: u64) -> vst.Transport needs { std.Unsafe } {
+    let state = peek<u32>(at)
+    let t = vst.Transport { playing: state & 2 != 0, recording: state & 8 != 0, frame: peek<i64>(at + 16) + offset.to_i64() }
+    if state & 1024 != 0 { t.tempo = peek<f64>(at + 72) }
+    if state & 512 != 0 { t.beat = peek<f64>(at + 40) }
+    if state & 2048 != 0 { t.bar = peek<f64>(at + 48) }
+    if state & 8192 != 0 {
+        t.beats_per_bar = peek<u32>(at + 80)
+        t.beat_unit = peek<u32>(at + 84)
+    }
+    t
+}
+
+/// Queues everything that changes during the block.
+priv fn cue(mut s: vst.Stage, mut a: Audio, d: ProcessData, scratch: u64) needs { std.Unsafe, Host } {
+    let touched = a.board.with { b => b.take_touch() }
+    if touched {
+        for i in 0..a.ids.len() { s.push(0, .Param { index: i, normal: a.board.with { b => b.get(i) } }) }
+        s.push(0, .Bypass { on: a.board.with { b => b.bypassed() } })
+    }
+    loop {
+        let .Some(event) = a.board.with { b => b.take_key() } else { break }
+        s.push(0, .Event { event })
+    }
+    let last: u64 = if d.frames > 0 { d.frames.to_u64() - 1 } else { 0 }
+    if d.params_in != 0 {
+        let count = Host.unary(method(d.params_in, 3), d.params_in)
+        for q in 0..count {
+            let queue = Host.index(method(d.params_in, 4), d.params_in, q)
+            if queue != 0 { cue_param(mut s, a, queue, last, scratch) }
+        }
+    }
+    if d.events_in != 0 {
+        let count = Host.unary(method(d.events_in, 3), d.events_in)
+        for i in 0..count {
+            if Host.item(method(d.events_in, 4), d.events_in, i, scratch) != OK { continue }
+            let e = peek<NoteEvent>(scratch)
+            let frame = std.num.min(std.num.max(e.frame, 0).to_u64(), last)
+            if e.kind == EVENT_EXPRESSION {
+                if bend_from(a, e) is .Some(event) { s.push(frame, .Event { event }) }
+                continue
+            }
+            let .Some(event) = note_from(e) else { continue }
+            s.push(frame, .Event { event })
+            if event is .NoteOn { note, channel, id, .. } {
+                if id >= 0 {
+                    a.named[a.next_name] = Named { id, note, channel }
+                    a.next_name = (a.next_name + 1) % a.named.len()
+                }
+                // Some notes start out of tune, by this many cents.
+                let cents = std.f32.from_bits(high(e.a))
+                if cents != 0.0 && cents.is_finite() { s.push(frame, .Event { event: .NoteBend { note, semitones: cents / 100.0, channel, id } }) }
+            }
+        }
+    }
+}
+
+priv fn cue_param(mut s: vst.Stage, a: Audio, queue: u64, last: u64, scratch: u64) needs { std.Unsafe, Host } {
+    let id = unsigned(Host.unary(method(queue, 3), queue))
+    let index: Option<u64> = for i in 0..a.ids.len() { if a.ids[i] == id { break .Some(i) } } else { .None }
+    let points = Host.unary(method(queue, 4), queue)
+    for p in 0..points {
+        if Host.point(method(queue, 5), queue, p, scratch, scratch + 8) != OK { continue }
+        let frame = std.num.min(std.num.max(peek<i32>(scratch), 0).to_u64(), last)
+        let x = peek<f64>(scratch + 8)
+        if index is .Some(i) {
+            s.push(frame, .Param { index: i, normal: x })
+            a.board.with { b => b.set(i, x.clamp(0.0, 1.0)) }
+        } else if id == vst.PRESET_ID {
+            if a.board.with({ b => b.other_preset(x) }) is .Some(k) {
+                a.board.with { b => b.load_preset(k) }
+                for i in 0..a.ids.len() { s.push(frame, .Param { index: i, normal: a.board.with { b => b.get(i) } }) }
+            }
+        } else if id == BYPASS_ID {
+            s.push(frame, .Bypass { on: x > 0.5 })
+            a.board.with { b => b.set_bypassed(x > 0.5) }
+        } else if id >= CONTROLLER_ID && id < CONTROLLER_ID + 130 {
+            s.push(frame, .Event { event: controller_event(id - CONTROLLER_ID, x) })
+        }
+    }
+}
+
+priv fn low(x: u64) -> u32 { (x & 0xFFFF_FFFF).to_u32() }
+priv fn high(x: u64) -> u32 { (x >> 32).to_u32() }
+
+/// The same 32 bits, read as signed and as unsigned.
+priv fn signed(x: u32) -> i32 { if x < 0x8000_0000 { x.to_i32() } else { -(~x).to_i32() - 1 } }
+priv fn unsigned(x: i32) -> u32 { if x >= 0 { x.to_u32() } else { ~(-(x + 1)).to_u32() } }
+
+/// Reads a note event. All three kinds start with the channel and the key.
+priv fn note_from(e: NoteEvent) -> Option<vst.Event> {
+    let channel = (e.a & 15).to_u8()
+    let note = std.num.min((e.a >> 16) & 0xFFFF, 127).to_u8()
+    if e.kind == EVENT_ON {
+        let velocity = std.f32.from_bits(low(e.b))
+        let id = signed(low(e.c))
+        // Some hosts pass MIDI's "note on at velocity 0" along, which means off.
+        return if velocity <= 0.0 { .Some(.NoteOff { note, velocity: 0.0, channel, id }) } else { .Some(.NoteOn { note, velocity, channel, id }) }
+    }
+    let x = std.f32.from_bits(high(e.a))
+    let id = signed(low(e.b))
+    if e.kind == EVENT_OFF { return .Some(.NoteOff { note, velocity: x, channel, id }) }
+    if e.kind == EVENT_PRESSURE { return .Some(.NotePressure { note, amount: x, channel, id }) }
+    .None
+}
+
+/// A note's own tuning, from the host.
+priv fn bend_from(a: Audio, e: NoteEvent) -> Option<vst.Event> {
+    let id = signed(high(e.a))
+    let x = std.f64.from_bits(e.b)
+    if low(e.a) != TUNING || id < 0 || !x.is_finite() { return .None }
+    let semitones = (240.0 * (x.clamp(0.0, 1.0) - 0.5)).to_f32()
+    // From the newest back: hosts use ids again.
+    for i in 1..=a.named.len() {
+        let n = a.named[(a.next_name + a.named.len() - i) % a.named.len()]
+        if n.id == id { return .Some(.NoteBend { note: n.note, semitones, channel: n.channel, id }) }
+    }
+    .None
+}
+
+priv fn join(lo: u32, hi: u32) -> u64 { lo.to_u64() | (hi.to_u64() << 32) }
+priv fn note_to(frame: u64, e: vst.Event) -> Option<NoteEvent> {
+    let blank = NoteEvent { bus: 0, frame: frame.to_i32(), beat: 0.0, flags: 0, kind: 0, pad: 0, a: 0, b: 0, c: 0 }
+    match e {
+        .NoteOn { note, velocity, channel, id } => {
+            .Some(NoteEvent { kind: EVENT_ON, a: channel.to_u64() | (note.to_u64() << 16), b: velocity.to_bits().to_u64(), c: unsigned(id).to_u64(), ..blank })
+        }
+        .NoteOff { note, velocity, channel, id } => {
+            .Some(NoteEvent { kind: EVENT_OFF, a: join(channel.to_u32() | (note.to_u32() << 16), velocity.to_bits()), b: unsigned(id).to_u64(), ..blank })
+        }
+        .NotePressure { note, amount, channel, id } => {
+            .Some(NoteEvent { kind: EVENT_PRESSURE, a: join(channel.to_u32() | (note.to_u32() << 16), amount.to_bits()), b: unsigned(id).to_u64(), ..blank })
+        }
+        _ => .None
+    }
+}
+
+/// Copies the plugin's output out, with its meters and notes.
+priv fn drain(mut s: vst.Stage, a: Audio, d: ProcessData, offset: u64, n: u64, scratch: u64) needs { std.Unsafe, Mem, Host } {
+    for ch in 0..a.setup.channels {
+        let to = channel_at(d.outputs, d.num_outputs, 0, ch)
+        if to != 0 { let _ = Mem.save(to + 4 * offset, s.whole(ch, n), bytes_of(4 * n)) }
+    }
+    if d.outputs != 0 && d.num_outputs > 0 { poke<u64>(d.outputs + 8, 0) }
+    let now = s.transport()
+    let tail = s.tail().frames(a.setup.rate)
+    let meters = s.meters()
+    a.board.with { b =>
+        for i in 0..meters.len() { b.set_meter(i, meters[i]) }
+        if d.context != 0 { b.set_transport(now) }
+        b.set_tail(tail)
+    }
+    a.board.with { b => b.fetch_kept(mut s) }
+    a.board.with { b => b.depot.want(s.take_wanted()) }
+    if a.sends_notes && d.events_out != 0 {
+        for sent in s.sent() {
+            let .Some(e) = note_to(offset + sent.frame, sent.event) else { continue }
+            poke<NoteEvent>(scratch, e)
+            let _ = Host.ptr(method(d.events_out, 5), d.events_out, scratch)
+        }
+    }
+}
+
+/// What a plugin that isn't running does: an effect lets its input through, an instrument is
+/// silent. It runs on the audio thread, so it takes no box.
+pub fn pass_through(cell: u64, d: ProcessData) needs { std.Unsafe, Mem } {
+    let effect = peek<u64>(cell + EFFECT_AT) == 1
+    let bytes = bytes_of(4 * d.frames.to_u64())
+    for ch in 0..2 {
+        let to = channel_at(d.outputs, d.num_outputs, 0, ch)
+        let from = if effect { channel_at(d.inputs, d.num_inputs, 0, ch) } else { 0 }
+        if to == 0 || to == from { continue }
+        let _ = if from == 0 { Mem.memset(to, 0, bytes) } else { Mem.memmove(to, from, bytes) }
+    }
+}

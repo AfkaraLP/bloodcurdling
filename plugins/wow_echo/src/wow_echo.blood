@@ -1,0 +1,237 @@
+/// Wow Echo: a stereo tape delay. The loop is filtered and saturated, the tape wobbles, and the
+/// echoes can step aside while you play.
+namespace wow_echo
+
+pub type Time = f32 where self >= 0.01 && self <= 2.0
+pub type Feedback = f32 where self >= 0.0 && self <= 1.1
+pub type LowCut = f32 where self >= 20.0 && self <= 2000.0
+pub type HighCut = f32 where self >= 500.0 && self <= 20_000.0
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Amount = f32 where self >= 0.0 && self <= 24.0
+
+/// Note values, as a share of a quarter note.
+@derive(Copy, Eq, vst.Choice)
+pub enum Division { Half, HalfTriplet, DottedQuarter, Quarter, QuarterTriplet, DottedEighth, Eighth, EighthTriplet, DottedSixteenth, Sixteenth }
+
+/// How many beats each lasts.
+priv fn Division.beats(d: Division) -> f32 {
+    match d {
+        .Half => 2.0, .HalfTriplet => 4.0 / 3.0, .DottedQuarter => 1.5, .Quarter => 1.0, .QuarterTriplet => 2.0 / 3.0
+        .DottedEighth => 0.75, .Eighth => 0.5, .EighthTriplet => 1.0 / 3.0, .DottedSixteenth => 0.375, .Sixteenth => 0.25
+    }
+}
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    @vst.Params(default: "380 ms", curve: .Log)
+    time: Time
+    /// Takes the time from the song's tempo and `note` instead.
+    sync: bool = false
+    note: Division = .DottedEighth
+    @vst.Params(default: "45 %")
+    feedback: Feedback
+    @vst.Params(default: "120 Hz", curve: .Log)
+    low_cut: LowCut
+    @vst.Params(default: "5 kHz", curve: .Log)
+    high_cut: HighCut
+    @vst.Params(default: "6 dB")
+    drive: Amount
+    @vst.Params(default: "25 %")
+    wow: Percent
+    @vst.Params(default: "15 %")
+    flutter: Percent
+    ping_pong: bool = false
+    /// How far the echoes drop while something plays.
+    @vst.Params(default: "0 dB")
+    ducking: Amount
+    @vst.Params(default: "35 %")
+    mix: Percent
+}
+
+/// What the panel can't work out itself: `Time` in seconds (it depends on the tempo), and levels.
+@derive(Copy, vst.Choice)
+pub enum Meter { Time, Ducked, Echo }
+
+/// Room for the longest time, and for the wobble on top.
+priv const LONGEST: f32 = 4.0
+priv const WOW_DEPTH: f32 = 0.004
+priv const FLUTTER_DEPTH: f32 = 0.0004
+
+/// One channel's tape.
+priv struct Tape { line: dsp.Delay, over: dsp.Twice, low: dsp.Filter, high: dsp.Filter }
+priv fn Tape.new(p: Params, rate: f32) -> Tape {
+    Tape {
+        line: dsp.Delay.new(rate, LONGEST + 0.02), over: dsp.Twice.new()
+        low: dsp.Filter.new(dsp.high_pass(p.low_cut, 0.7, rate)), high: dsp.Filter.new(dsp.low_pass(p.high_cut, 0.7, rate))
+    }
+}
+
+@derive(vst.Prove)
+pub struct WowEcho {
+    params: Params
+    tapes: [Tape; 2]
+    glide: dsp.Smooth
+    wow: dsp.Osc
+    flutter: dsp.Osc
+    heard: dsp.Follower
+    feedback: dsp.Smooth
+    drive: dsp.Smooth
+    mix: dsp.Smooth
+    /// Whether the tape has found its speed. `new` can't know the tempo yet.
+    settled: bool
+    /// Far below hearing. Without it the filters fade into numbers so small that silence costs the
+    /// processor seven times as much as sound.
+    hush: dsp.Noise
+}
+
+/// How long one echo takes, in seconds. A note too long for the tape is halved until it fits.
+priv fn seconds(p: Params, tempo: f64) -> f32 {
+    if !p.sync { return p.time }
+    let t = p.note.beats() * 60.0 / tempo.to_f32().max(20.0)
+    while t > LONGEST { t *= 0.5 }
+    t
+}
+
+impl vst.Plugin<Params> for WowEcho {
+    fn info() -> vst.Info { vst.Info { name: "Wow Echo", vendor: "Blood VST", category: "Fx|Delay" } }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let rate = setup.rate
+        WowEcho {
+            params, tapes: [Tape.new(params, rate), Tape.new(params, rate)]
+            glide: dsp.Smooth.new(rate, 0.12, params.time)
+            wow: dsp.Osc.new(0.0), flutter: dsp.Osc.new(0.3)
+            heard: dsp.Follower.new(rate, 0.005, 0.25)
+            feedback: dsp.Smooth.new(rate, 0.01, params.feedback)
+            drive: dsp.Smooth.new(rate, 0.01, dsp.gain(params.drive))
+            mix: dsp.Smooth.new(rate, 0.01, params.mix)
+            settled: false, hush: dsp.Noise.new(1)
+        }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let rate = io.rate()
+        let target = seconds(p, io.transport().tempo)
+        if !plugin.settled { plugin.glide = dsp.Smooth.new(rate, 0.12, target); plugin.settled = true }
+        let low = dsp.high_pass(p.low_cut, 0.7, rate)
+        let high = dsp.low_pass(p.high_cut, 0.7, rate)
+        let drive_to = dsp.gain(p.drive)
+        let bounce = p.ping_pong && io.channels() == 2
+        for ch in 0..2 { plugin.tapes[ch].low.set(low); plugin.tapes[ch].high.set(high) }
+        let (most, loudest) = (0.0f32, 0.0f32)
+        for i in 0..io.frames() {
+            let wobble = p.wow * WOW_DEPTH * (1.0 + plugin.wow.next(.Sine, 0.55, rate))
+                + p.flutter * FLUTTER_DEPTH * (1.0 + plugin.flutter.next(.Sine, 7.3, rate))
+            let ago = (plugin.glide.next(target) + wobble) * rate
+            let k = plugin.drive.next(drive_to)
+            let feedback = plugin.feedback.next(p.feedback)
+            let mix = plugin.mix.next(p.mix)
+
+            let hush = plugin.hush.next() * 1.0e-10
+            let dry: [f32; 2] = [0.0, 0.0]
+            for ch in 0..io.channels() { dry[ch] = io.get(ch, i) }
+            let level = plugin.heard.next(dry[0].abs().max(dry[1].abs()))
+            let down = p.ducking * ((dsp.decibels(level) + 40.0) / 24.0).clamp(0.0, 1.0)
+            most = most.max(down)
+
+            let wet: [f32; 2] = [0.0, 0.0]
+            for ch in 0..io.channels() {
+                // Read before this frame goes in, so the last one in is already a frame old.
+                let y = plugin.tapes[ch].line.read(ago - 1.0)
+                y = plugin.tapes[ch].over.next(y) { v => dsp.soft_clip(v * k) / k }
+                wet[ch] = plugin.tapes[ch].high.next(plugin.tapes[ch].low.next(y))
+            }
+            let into = if bounce { [(dry[0] + dry[1]) * 0.5 + wet[1] * feedback, wet[0] * feedback] }
+                else { [dry[0] + wet[0] * feedback, dry[1] + wet[1] * feedback] }
+            let quiet = dsp.gain(-down)
+            for ch in 0..io.channels() {
+                plugin.tapes[ch].line.push(into[ch] + hush)
+                loudest = loudest.max(wet[ch].abs())
+                io.set(ch, i, dsp.mix(dry[ch], wet[ch] * quiet, mix))
+            }
+        }
+        io.meter(Meter.Time, target)
+        io.meter(Meter.Ducked, most)
+        io.meter(Meter.Echo, dsp.decibels(loudest))
+    }
+
+    fn tail(plugin: Self) -> vst.Tail { .Endless }
+}
+
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 640, height: 400 } }
+    fn new() -> Self { Face {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0xF2A65A)
+        let area = ui.area().inset(12.0)
+        let head = area.cut_top(24.0)
+        ui.text(head, 15.0, .Left, ui.theme.text, "Wow Echo")
+        ui.meter(head.cut_right(90.0).middle(90.0, 6.0), Meter.Echo, -48.0, 0.0)
+
+        let graph = area.cut_top(130.0)
+        let _ = area.cut_top(8.0)
+        ui.card(graph)
+        echoes(mut ui, graph.inset(12.0))
+
+        let rows = area.rows(2)
+        let a = rows[0]
+        let _ = a.cut_bottom(4.0)
+        ui.card(a)
+        let b = rows[1]
+        let _ = b.cut_top(4.0)
+        ui.card(b)
+        let top = a.inset(6.0).columns(6)
+        let synced = ui.value(Params.Id.Sync) > 0.5
+        // Both must be the same kind of widget: `panel` tells controls apart by the order they're drawn in.
+        ui.knob(top[0], if synced { Params.Id.Note } else { Params.Id.Time })
+        ui.toggle(top[1].inset(6.0), Params.Id.Sync)
+        ui.knob(top[2], Params.Id.Feedback)
+        ui.knob(top[3], Params.Id.Drive)
+        ui.knob(top[4], Params.Id.LowCut)
+        ui.knob(top[5], Params.Id.HighCut)
+        let low = b.inset(6.0).columns(5)
+        ui.knob(low[0], Params.Id.Wow)
+        ui.knob(low[1], Params.Id.Flutter)
+        ui.toggle(low[2].inset(6.0), Params.Id.PingPong)
+        ui.knob(low[3], Params.Id.Ducking)
+        ui.knob(low[4], Params.Id.Mix)
+    }
+}
+
+/// The dry hit and every echo after it, over four seconds. Left goes up, right goes down. Dragging
+/// sets the time and the feedback.
+priv fn echoes(mut ui: panel.Ui, r: panel.Rect) {
+    let span = 4.0f32
+    let middle = r.y + r.height * 0.5
+    let synced = ui.value(Params.Id.Sync) > 0.5
+    if ui.drag("tape", r) is .Some(d) {
+        if !synced { ui.change(Params.Id.Time, d, d.x * span) }
+        ui.change(Params.Id.Feedback, d, (d.y - 0.5).abs() * 2.0)
+    }
+    // The tempo only reaches the panel through a meter, which is 0 until something plays.
+    let heard = ui.level(Meter.Time)
+    let time = if !synced { ui.value(Params.Id.Time) } else if heard > 0.0 { heard } else { 0.375 }
+    let feedback = ui.value(Params.Id.Feedback)
+    let bounce = ui.value(Params.Id.PingPong) > 0.5
+    ui.canvas.line(panel.Point { x: r.x, y: middle }, panel.Point { x: r.x + r.width, y: middle }, 1.0, ui.theme.track)
+    for s in 1..4 {
+        let x = r.x + r.width * s.to_f32() / span
+        ui.canvas.line(panel.Point { x, y: r.y }, panel.Point { x, y: r.y + r.height }, 1.0, ui.theme.track.fade(0.5))
+    }
+    let half = r.height * 0.5 - 2.0
+    loop (n: u64 = 0, loud: f32 = 1.0) {
+        let at = n.to_f32() * time
+        if at > span || loud < 0.01 { break }
+        let x = r.x + r.width * at / span
+        let color = if n == 0 { ui.theme.text } else { ui.theme.accent.fade(0.35 + 0.65 * loud.min(1.0)) }
+        let tall = half * loud.min(1.0)
+        let left = !bounce || n == 0 || n % 2 == 1
+        let right = !bounce || n == 0 || n % 2 == 0
+        if left { ui.canvas.line(panel.Point { x, y: middle }, panel.Point { x, y: middle - tall }, 4.0, color) }
+        if right { ui.canvas.line(panel.Point { x, y: middle }, panel.Point { x, y: middle + tall }, 4.0, color) }
+        continue(n + 1, if n == 0 { 1.0 } else { loud * feedback })
+    }
+}

@@ -1,0 +1,133 @@
+/// Pocket: plays a sound file up and down the keyboard.
+///
+/// The file is a slot, `sounds: 1`. `prepare` works on it in the background, for as long as it likes,
+/// and `io.sound(0)` is what came out. Without a file it makes a pluck of its own.
+namespace pocket
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Seconds = f32 where self >= 0.001 && self <= 5.0
+pub type Tune = f32 where self >= -24.0 && self <= 24.0
+pub type Root = u32 where self >= 0 && self <= 127
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    /// The key that plays the file as it is.
+    @vst.Params(default: "C3")
+    root: Root
+    @vst.Params(default: "0 st")
+    tune: Tune
+    @vst.Params(default: "0 %")
+    start: Percent
+    reverse: bool = false
+    @vst.Params(default: "1 ms", curve: .Log)
+    attack: Seconds
+    @vst.Params(default: "300 ms", curve: .Log)
+    release: Seconds
+}
+
+@derive(Copy)
+pub struct Note {
+    /// Where in the sound it is, in the sound's own frames.
+    at: f64 = 0.0
+    note: f32 = 60.0
+    velocity: f32 = 0.0
+    /// Set by `press`: `process` knows where the sound starts, and this doesn't.
+    fresh: bool = false
+    done: bool = true
+    env: dsp.Envelope = dsp.Envelope.new()
+}
+impl vst.Voice for Note {
+    fn press(mut voice: Self, key: vst.Key) {
+        voice.note = key.note.to_f32()
+        voice.velocity = key.velocity
+        voice.fresh = true
+        voice.done = false
+        voice.env.press()
+    }
+    fn release(mut voice: Self, lane: u64) { voice.env.release() }
+    fn is_idle(voice: Self, lane: u64) -> bool { voice.done || voice.env.is_idle() }
+}
+
+@derive(vst.Prove)
+@vst.Prove(huge: true)
+pub struct Pocket {
+    params: Params
+    voices: vst.Voices<Note>
+}
+
+impl vst.Plugin<Params> for Pocket {
+    fn info() -> vst.Info { vst.Info { name: "Pocket", vendor: "Blood VST", role: .Instrument, sounds: 1 } }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        Pocket { params, voices: vst.Voices.new([Note {} for _ in 0..16]) }
+    }
+
+    fn prepare(setup: vst.Setup, slot: u64, params: Params, move file: Option<vst.Sound>) -> vst.Sound {
+        let s = move file ?? pluck(setup.rate)
+        // As loud as it gets, whatever the file was.
+        let top = vst.peak(s.samples)
+        let gain = if top > 0.0001 { 0.8 / top } else { 0.0 }
+        let n = s.frames()
+        vst.Sound { rate: s.rate, channels: s.channels, samples: [gain * s.at(i / n, if params.reverse { n - 1 - i % n } else { i % n }) for i in 0..n * s.channels] }
+    }
+
+    /// Only turning it around needs the sound to be made again.
+    fn remakes(slot: u64, was: Params, now: Params) -> bool { was.reverse != now.reverse }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        plugin.voices.event(event)
+        // What the notes were reading is gone.
+        if event is .Sound { .. } { for v in mut plugin.voices.all { v.done = true } }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let steps = dsp.Adsr { attack: p.attack, decay: 1.0, sustain: 1.0, release: p.release }.steps(io.rate())
+        let n = io.sound(0).frames().to_f64()
+        let own = io.sound(0).rate / io.rate()
+        for v in mut plugin.voices.all {
+            if vst.is_silent(v) { continue }
+            if v.fresh { v.fresh = false; v.at = p.start.to_f64() * n }
+            let step = (own * dsp.exp2((v.note - p.root.to_f32() + p.tune) / 12.0)).to_f64()
+            for i in 0..io.frames() {
+                if v.at >= n { v.done = true; break }
+                let k = v.at.to_u64()
+                let part = (v.at - k.to_f64()).to_f32()
+                let gain = v.env.move_on(steps) * v.velocity * 0.5
+                for ch in 0..io.channels() {
+                    let (a, b) = (io.sound(0).at(ch, k), io.sound(0).at(ch, k + 1))
+                    io.add(ch, i, (a + (b - a) * part) * gain)
+                }
+                v.at += step
+            }
+        }
+    }
+}
+/// A second and a half of a plucked string.
+priv fn pluck(rate: f32) -> vst.Sound {
+    vst.Sound.of(rate, [dsp.sine((261.63 * i.to_f64() / rate.to_f64()).fract().to_f32()) * dsp.exp2(-6.0 * i.to_f32() / rate) for i in 0..(rate * 1.5).to_u64()])
+}
+
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 520, height: 250 } }
+    fn new() -> Self { Face {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0x5FD0A8)
+        let area = ui.area().inset(12.0)
+        ui.text(area.cut_top(26.0), 15.0, .Left, ui.theme.text, "Pocket")
+        let wave = area.cut_top(100.0)
+        ui.file(wave, 0)
+        let x = wave.x + 6.0 + (wave.width - 12.0) * ui.value(Params.Id.Start)
+        ui.canvas.line(panel.Point { x, y: wave.y + 4.0 }, panel.Point { x, y: wave.y + 78.0 }, 1.5, ui.theme.text)
+        let _ = area.cut_top(8.0)
+        let cells = area.columns(6)
+        ui.knob(cells[0], Params.Id.Root)
+        ui.knob(cells[1], Params.Id.Tune)
+        ui.knob(cells[2], Params.Id.Start)
+        ui.toggle(cells[3].inset(6.0), Params.Id.Reverse)
+        ui.knob(cells[4], Params.Id.Attack)
+        ui.knob(cells[5], Params.Id.Release)
+    }
+}

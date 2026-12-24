@@ -1,0 +1,47 @@
+/// What a vocoder promises: silence unless both halves are there, and the voice's shape on the notes.
+namespace parrot
+
+priv fn tone(frame: u64, hz: f32) -> f32 { dsp.sine((frame % 48000).to_f32() * hz / 48000.0 % 1.0) * 0.5 }
+priv fn rehearse() -> vst.Rehearsal<Parrot, Params> { vst.Rehearsal.new<Parrot, Params>(48000.0, 2) }
+
+test "a voice without notes is silent, and so are notes without a voice" {
+    let r = rehearse()
+    let out = r.play(9600) { i, _ => tone(i, 440.0) }
+    assert vst.peak(out[0]) < 0.0001
+    let r = rehearse()
+    r.press(48, 1.0)
+    let out = r.play(9600) { _, _ => 0.0 }
+    assert vst.peak(out[0]) < 0.0001
+}
+/// How much of a sound is steps from one sample to the next: more when it's bright.
+priv fn edge(xs: Vec<f32>) -> f32 { vst.loudness([xs[i] - xs[i - 1] for i in 1..xs.len()]) / vst.loudness(xs) }
+test "a high voice makes a low note bright" {
+    let low = rehearse()
+    let high = rehearse()
+    low.press(36, 1.0)
+    high.press(36, 1.0)
+    let a = low.play(24000) { i, _ => tone(i, 200.0) }
+    let b = high.play(24000) { i, _ => tone(i, 3000.0) }
+    assert vst.loudness(a[0]) > 0.01
+    assert vst.loudness(b[0]) > 0.001
+    assert edge(b[0]) > 3.0 * edge(a[0])
+}
+test "hold keeps the mouth open after the voice stops" {
+    for hold in [0.0f32, 1.0] {
+        let r = rehearse()
+        r.press(48, 1.0)
+        let _ = r.play(24000) { i, _ => tone(i, 500.0) }
+        r.set(Params.Id.Hold, hold)
+        let _ = r.play(48000) { _, _ => 0.0 }
+        let out = r.play(4800) { _, _ => 0.0 }
+        assert (vst.loudness(out[0]) > 0.01) == (hold > 0.5)
+    }
+}
+test "the sidechain can be the carrier" {
+    let r = rehearse()
+    r.set(Params.Id.Carrier, 1.0)
+    let out = r.play_with_side(24000, { i, _ => tone(i, 700.0) }) { i, _ => vst.noise(i) * 0.3 }
+    assert vst.loudness(out[0]) > 0.01
+    let out = r.play(48000) { i, _ => tone(i, 700.0) }
+    assert vst.loudness([out[0][i] for i in 40000..48000]) < 0.001
+}

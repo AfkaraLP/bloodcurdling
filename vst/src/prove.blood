@@ -1,0 +1,576 @@
+/// What is known about a plugin before anybody can load it.
+///
+/// **Proved by its types and effects, for every possible input:** a plugin does no I/O, takes no
+/// lock and reads no clock (its functions are pure), and its parameters are always in range.
+///
+/// **Played by the compiler:** it runs the plugin for a moment, every parameter at its start, all
+/// low and all high, and refuses to build it if something goes wrong, naming the fact that failed:
+///
+/// | constant | what it says |
+/// |---|---|
+/// | `Gain_PLAYS_IN_STEREO` | `event` and `process` don't allocate or trap, at 48 kHz |
+/// | `Gain_PLAYS_IN_MONO` | the same with one channel, at 192 kHz |
+/// | `Gain_SOUND_IS_FINITE` | no NaN and no infinity comes out |
+/// | `Gain_SOUND_STAYS_SANE` | nothing comes out above +80 dB, as when a filter blows up |
+/// | `Gain_BLOCK_SIZE_IS_INAUDIBLE` | cutting the same sound into other blocks changes nothing |
+/// | `Gain_KNOBS_ROUND_TRIP` | a saved session loads the values that were saved |
+/// | `Gain_PRESETS_CAN_BE_READ` | every [[Preset]] sets parameters there are, to values they can have |
+///
+/// **Played for real:** the compiler only has time for milliseconds, so `mise run check`, `build`
+/// and `why` also play the same facts natively for a minute of sound or so: every pair of
+/// parameters at every extreme, each one alone at both of its ends, settings picked at random, blocks
+/// from 1 to 4096 frames, two dozen keys at once, changing tempos, a song that stops and jumps, long
+/// stretches of noise and then silence. See [[Trial]].
+namespace vst
+
+pub type True = bool where self
+
+/// Evidence that every fact holds for `T`. Only `@derive(vst.Prove)` makes one, and a plugin can't
+/// be exported without it.
+pub struct Proven<T, P> { priv ok: True }
+
+/// `@derive(vst.Prove)` on a plugin with a `params` field. It writes `Gain_PROVEN`, which
+/// [[export]] asks for, and the constants listed at the top of this file.
+@deriver(
+    vst.derive_prove
+    attrs: vst.ProveAttrs
+    outputs: [
+        "default", "const {T}_PLAYS_IN_STEREO", "const {T}_PLAYS_IN_MONO", "const {T}_SOUND_IS_FINITE"
+        "const {T}_SOUND_STAYS_SANE", "const {T}_BLOCK_SIZE_IS_INAUDIBLE", "const {T}_KNOBS_ROUND_TRIP", "const {T}_PRESETS_CAN_BE_READ", "const {T}_PROVEN"
+    ]
+    uses: [
+        vst.Params,         vst.internal.play_stereo, vst.internal.play_mono, vst.internal.finite, vst.internal.sane, vst.internal.seamless
+        vst.internal.round_trip, vst.internal.presets_read, vst.Proven.from_facts, vst.True, vst.Played, vst.Proven
+    ]
+)
+pub trait Prove {
+    /// Hands the plugin new parameter values.
+    fn load(mut plugin: Self, plain: [f32])
+    /// Whether it has to sound the same however blocks are cut: see [[ProveAttrs]].
+    fn is_seamless() -> bool
+    /// Whether more than +80 dB can be right for it.
+    fn is_loud() -> bool
+    /// Whether the compiler leaves playing it to the native run.
+    fn is_huge() -> bool
+}
+pub struct ProveAttrs {
+    /// `@vst.Prove(block_size_matters: true)` drops `BLOCK_SIZE_IS_INAUDIBLE`, for a plugin that
+    /// works in chunks of whatever length it's given.
+    pub block_size_matters: bool = false
+    /// `@vst.Prove(heavy: true)` has the compiler play only the starting values, for a plugin that
+    /// does more per sample than it has the patience for. The native run still plays everything.
+    pub heavy: bool = false
+    /// `@vst.Prove(huge: true)` has the compiler not play it at all, for a plugin with buffers of
+    /// many seconds or a lot to work out in `new`: a looper, a sampler, a long reverb. Its types and
+    /// effects are still proved. The rest is up to the native run, which `mise run check`, `build`
+    /// and `install` never skip, and `blood build` on its own does.
+    pub huge: bool = false
+    /// `@vst.Prove(loud: true)` moves the limit of `SOUND_STAYS_SANE` from +80 to +160 dB, for a
+    /// plugin that can really be turned up that far, such as an equalizer with many bands at once.
+    pub loud: bool = false
+}
+
+/// How one run through the cases went.
+@derive(Copy)
+pub struct Played { pub finite: bool, pub sane: bool, pub seamless: bool }
+
+
+/// Louder than this (+80 dB) from a full-scale input is a filter blowing up.
+priv const LIMIT: f32 = 10000.0
+
+/// How a [[Trial]] goes. It's a list of cases, each held for `hold` frames without restarting the
+/// plugin in between, so it also has to survive the jumps.
+pub struct Plan {
+    pub setup: Setup
+    /// Frames per case, a multiple of 96.
+    pub hold: u64
+    /// Two ways of cutting a case into blocks. Each adds up to `hold`.
+    pub whole: Vec<u64>
+    pub pieces: Vec<u64>
+    /// How many of the mixes of extremes to play: 0 plays them all.
+    pub mixes: u64
+    /// How many cases, about, for turning one parameter at a time all the way down and up.
+    pub alone: u64
+    /// How many cases of settings picked at random. In some of them the song stands still or jumps
+    /// back, or two dozen keys are held.
+    pub wander: u64
+    /// How many more cases of steady noise, ending in silence, at the starting values and again with
+    /// everything high.
+    pub steady: u64
+}
+/// What the compiler plays.
+priv fn quick(setup: Setup, mixes: u64) -> Plan { Plan { setup, hold: 96, whole: [64, 32], pieces: [1, 31, 7, 25, 32], mixes, alone: 0, wander: 0, steady: 0 } }
+/// What the native run plays.
+pub fn thorough(rate: f32, channels: u64) -> Plan {
+    let pieces: Vec<u64> = [1, 31, 7, 25, 64, 512, 3, 1021, 2048, 480, 608]
+    Plan { setup: Setup { rate, max_frames: 4096, channels }, hold: 4800, whole: [4096, 704], pieces, mixes: 0, alone: 160, wander: 96, steady: 80 }
+}
+
+/// How many mixes of extremes it takes for every two of `n` parameters to meet at every pair of ends.
+priv fn mix_count(n: u64) -> u64 {
+    let bits: u64 = 0
+    while (1u64 << bits) < n { bits += 1 }
+    3 + 2 * bits
+}
+/// Where parameter `index` sits in mix number `mix`: at its start, all low, all high, and then
+/// some high and some low.
+priv fn mixed(mix: u64, index: u64, start: f64) -> f64 {
+    if mix == 0 { return start }
+    if mix <= 2 { return (mix - 1).to_f64() }
+    let bit = (index >> ((mix - 3) / 2)) & 1
+    if bit == (mix - 3) % 2 { 1.0 } else { 0.0 }
+}
+
+/// What a case is about.
+@derive(Copy, Eq)
+priv enum Case {
+    Mix { mix: u64 }
+    /// One parameter at an end, and the rest at their start.
+    Alone { index: u64, high: bool }
+    /// Everything somewhere: `seed` says where, and `turn` which case it is of those with that seed.
+    Wander { seed: u64, turn: u64 }
+    /// One of the plugin's own, from 1.
+    Preset { index: u64 }
+    /// `at` cases into a stretch of noise.
+    Steady { high: bool, at: u64 }
+}
+/// How many cases in a row share the same random settings.
+priv const TURNS: u64 = 4
+priv fn Case.place(c: Case, index: u64, start: f64) -> f64 {
+    match c {
+        .Mix { mix } => mixed(mix, index, start)
+        // It starts from the preset's own values: see [[Trial.from]].
+        .Preset { .. } => start
+        .Alone { index: one, high } => if index == one { if high { 1.0 } else { 0.0 } } else { start }
+        .Steady { high, .. } => if high { 1.0 } else { start }
+        .Wander { seed, .. } => {
+            // One in four stays where it starts, and one in four is at an end.
+            let what = noise(seed * 4096 + index * 2 + 1)
+            let where_ = noise(seed * 4096 + index * 2)
+            if what < -0.5 { start } else if what < 0.0 { if where_ < 0.0 { 0.0 } else { 1.0 } } else { (where_ * 0.5 + 0.5).to_f64() }
+        }
+    }
+}
+/// Every fourth random setting is played with the song stopped.
+priv fn Case.is_stopped(c: Case) -> bool { c is .Wander { seed, .. } && seed % 4 == 2 }
+
+/// White noise from -1 to 1: the same number for the same `n`, every time.
+@inline
+pub fn noise(n: u64) -> f32 {
+    let h = (n + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let h = (h ^ (h >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    ((h ^ (h >> 32)) & 0xFF_FFFF).to_f32() / 8388608.0 - 1.0
+}
+
+/// Two dozen keys at once, let go of at the end of the case.
+priv fn crowd_event(part: u64) -> Option<Event> {
+    if part < 48 && part % 2 == 0 { .Some(.NoteOn { note: (36 + part).to_u8(), velocity: 0.7, channel: 0, id: -1 }) }
+    else if part >= 48 && part % 2 == 0 { .Some(.NoteOff { note: (part - 12).to_u8(), velocity: 0.5, channel: 0, id: -1 }) }
+    else { .None }
+}
+/// What the keyboard does in part `part` of 96 of a case: a chord that overlaps the next one, a
+/// retrigger and a pedal.
+priv fn test_event(index: u64, part: u64) -> Option<Event> {
+    let note = (36 + (index * 7) % 60).to_u8()
+    match part {
+        0 => .Some(.NoteOn { note, velocity: 1.0, channel: 0, id: -1 })
+        8 => .Some(.NoteOn { note: note + 7, velocity: 0.01, channel: 0, id: -1 })
+        16 => .Some(.Bend { amount: 1.0 })
+        20 => .Some(.NoteBend { note, semitones: 7.0, channel: 0, id: -1 })
+        24 => .Some(.Wheel { amount: 1.0 })
+        32 => .Some(.Sustain { down: true })
+        40 => .Some(.NoteOff { note, velocity: 0.5, channel: 0, id: -1 })
+        48 => .Some(.NoteOn { note, velocity: 0.5, channel: 0, id: -1 })
+        56 => .Some(.Pressure { amount: 1.0 })
+        64 => .Some(.Sustain { down: false })
+        72 => .Some(.Bend { amount: -1.0 })
+        80 => .Some(.Wheel { amount: 0.0 })
+        88 => .Some(.NoteOff { note, velocity: 0.0, channel: 0, id: -1 })
+        92 => .Some(.NoteOff { note: note + 7, velocity: 0.0, channel: 0, id: -1 })
+        _ => .None
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn play_quietly<T: Plugin<P> + Prove, P: Params>(mut e: Engine<T, P>, mut s: Stage, frames: u64) { e.run(mut s, frames) }
+
+/// A sample as it came out of both ways of cutting blocks.
+@derive(Copy)
+pub struct Heard { pub frame: u64, pub channel: u64, pub whole: f32, pub pieces: f32, priv loud: bool }
+
+@inline priv fn is_sane(x: f32, loud: bool) -> bool { x.abs() < (if loud { LIMIT * LIMIT } else { LIMIT }) }
+/// The two ways of cutting blocks add the same numbers in the same order, so they should agree
+/// closely. The slack is for code that ramps across a block.
+@inline priv fn is_seamless(h: Heard) -> bool { (h.whole - h.pieces).abs() <= 0.001 * h.whole.abs().max(1.0) }
+
+/// What's wrong with a sample.
+@derive(Copy, Eq)
+pub enum Verdict { Fine, NotFinite, Insane, Seam }
+pub fn Heard.judge(h: Heard) -> Verdict {
+    // What isn't a number fails the first fact only, so the build names the real problem.
+    if !h.whole.is_finite() || !h.pieces.is_finite() { .NotFinite }
+    else if !is_sane(h.whole, h.loud) || !is_sane(h.pieces, h.loud) { .Insane }
+    else if !is_seamless(h) { .Seam }
+    else { .Fine }
+}
+
+/// A plan being played, twice side by side: once in large blocks and once in small ones.
+pub struct Trial<T, P> {
+    priv plan: Plan
+    priv specs: Vec<ParamSpec>
+    priv starts: Vec<f64>
+    priv presets: Vec<Ready>
+    priv a: Engine<T, P>
+    priv b: Engine<T, P>
+    priv whole: Stage
+    priv part: Stage
+    /// The first way's result, while the second is being played.
+    priv first: Vec<f32>
+    /// What was sent, both ways.
+    priv notes: (Vec<Sent>, Vec<Sent>)
+    priv stray: Option<(Sent, bool)>
+    priv next: u64
+    priv beat: f64
+}
+pub fn Trial.new<T: Plugin<P> + Prove, P: Params>(plan: Plan) -> Trial<T, P> {
+    let specs = Params.specs<P>()
+    let starts = [specs[i].normal(specs[i].default) for i in 0..specs.len()]
+    let setup = plan.setup
+    let a = Engine.start<T, P>(setup, starts)
+    let b = Engine.start<T, P>(setup, starts)
+    let whole = Stage.new(setup, a.latency().to_u64(), false).keeping(Plugin.info<T>().keeps, first_kept<T, P>()).sounding(first_sounds<T, P>(setup, starts))
+    let part = Stage.new(setup, b.latency().to_u64(), false).keeping(Plugin.info<T>().keeps, first_kept<T, P>()).sounding(first_sounds<T, P>(setup, starts))
+    let first: Vec<f32> = Vec.filled(setup.channels * plan.hold, 0.0)
+    let own = Plan { setup, hold: plan.hold, whole: plan.whole.clone(), pieces: plan.pieces.clone(), mixes: plan.mixes, alone: plan.alone, wander: plan.wander, steady: plan.steady }
+    Trial { plan: own, specs, starts, presets: ready_presets<T, P>(), a, b, whole, part, first, notes: ([], []), stray: .None, next: 0, beat: 0.0 }
+}
+/// Which case is next, from 0.
+pub fn Trial.case<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>) -> u64 { t.next }
+priv fn Trial.mixes<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>) -> u64 {
+    let all = mix_count(t.specs.len())
+    if t.plan.mixes == 0 { all } else { std.num.min(all, t.plan.mixes) }
+}
+/// For how many cases one parameter stays turned: longer if there are few, for what takes a while.
+priv fn Trial.stay<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>) -> u64 {
+    let ends = 2 * t.specs.len()
+    if ends == 0 || t.plan.alone == 0 { 0 } else { std.num.clamp(t.plan.alone / ends, 1, 20) }
+}
+priv fn Trial.kind<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, index: u64) -> Case {
+    let at = index
+    if at < t.mixes() { return .Mix { mix: at } }
+    at -= t.mixes()
+    let stay = t.stay()
+    let alone = 2 * t.specs.len() * stay
+    if at < alone { return .Alone { index: at / stay / 2, high: at / stay % 2 == 1 } }
+    at -= alone
+    if at < t.plan.wander { return .Wander { seed: at / TURNS, turn: at % TURNS } }
+    at -= t.plan.wander
+    if at < t.own() { return .Preset { index: at / 2 + 1 } }
+    at -= t.own()
+    .Steady { high: at >= t.plan.steady, at: at % t.plan.steady }
+}
+priv fn Trial.cases<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>) -> u64 { t.mixes() + 2 * t.specs.len() * t.stay() + t.plan.wander + t.own() + 2 * t.plan.steady }
+/// How many cases there are for the plugin's presets: two for each, if there's time.
+priv fn Trial.own<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>) -> u64 { if t.plan.steady == 0 { 0 } else { 2 * t.presets.len().saturating_sub(1) } }
+/// The values a case starts from.
+priv fn Trial.from<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, kind: Case) -> Vec<f64> { if kind is .Preset { index } { t.presets[index].normal.clone() } else { t.starts.clone() } }
+priv fn Trial.own_kept<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, kind: Case) -> Vec<f32> { if kind is .Preset { index } { t.presets[index].kept.clone() } else { [] } }
+/// How far case `index` is into a stretch of steady noise.
+pub fn Trial.steady<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, index: u64) -> Option<u64> { if t.kind(index) is .Steady { at, .. } { .Some(at) } else { .None } }
+/// A note that the last case sent with one way of cutting blocks and not with the other, and whether
+/// the large blocks sent it. Its frame counts from the start of the case.
+pub fn Trial.stray<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>) -> Option<(Sent, bool)> { t.stray }
+/// The first of `these` that isn't in `those`. One frame off is rounding, and at the ends of a case
+/// that can put a note in the next one.
+priv fn find_stray(these: Vec<Sent>, those: Vec<Sent>, hold: u64) -> Option<Sent> {
+    for s in these {
+        if s.frame < 2 || s.frame + 2 >= hold { continue }
+        let found = for o in those { if o.frame + 1 >= s.frame && o.frame <= s.frame + 1 && same(o.event, s.event) { break true } } else { false }
+        if !found { return .Some(s) }
+    }
+    .None
+}
+priv fn same(a: Event, b: Event) -> bool {
+    match (a, b) {
+        (.NoteOn { note, channel, velocity, .. }, .NoteOn { note: n, channel: c, velocity: v, .. }) => note == n && channel == c && (velocity - v).abs() < 0.01
+        (.NoteOff { note, channel, .. }, .NoteOff { note: n, channel: c, .. }) => note == n && channel == c
+        _ => a == b
+    }
+}
+/// Where the parameters are in case `index`, in words.
+pub fn Trial.settings<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, index: u64) -> str {
+    if t.specs.len() == 0 { return "no parameters" }
+    let kind = t.kind(index)
+    let mix = match kind {
+        .Mix { mix } => mix
+        .Preset { index: one } => return "the preset ${t.presets[one].name}"
+        .Steady { high, .. } => if high { 2 } else { 0 }
+        .Alone { index: one, high } => return "${t.specs[one].name} at its ${if high { "highest" } else { "lowest" }} (${t.specs[one].show(t.specs[one].plain(if high { 1.0 } else { 0.0 }))}), and the rest where it starts"
+        .Wander { .. } => {
+            let moved = [i for i in 0..t.specs.len() if kind.place(i, t.starts[i]) != t.starts[i]]
+            let shown = ["${t.specs[i].name}=${t.specs[i].show(t.specs[i].plain(kind.place(i, t.starts[i])))}" for i in moved]
+            let first = [shown[i].clone() for i in 0..std.num.min(shown.len(), 24)]
+            let more: str = if shown.len() > 24 { " and ${shown.len() - 24} more" } else { "" }
+            return "${std.text.join(first, ", ")}$more${if kind.is_stopped() { ", in a stopped song" } else { "" }}"
+        }
+    }
+    if mix == 0 { return "everything where it starts" }
+    if mix == 1 { return "everything at its lowest" }
+    if mix == 2 { return "everything at its highest" }
+    let high = [t.specs[i].name.clone() for i in 0..t.specs.len() if mixed(mix, i, t.starts[i]) > 0.5]
+    if high.len() == 0 { return "everything at its lowest" }
+    let shown = [high[i].clone() for i in 0..std.num.min(high.len(), 12)]
+    let more: str = if high.len() > 12 { " and ${high.len() - 12} more" } else { "" }
+    "${std.text.join(shown, ", ")}$more at the highest, the rest at the lowest"
+}
+
+/// Queues what happens in the `n` frames that start `at` frames into case `t.next`.
+priv fn cue(mut s: Stage, specs: Vec<ParamSpec>, starts: Vec<f64>, kept: Vec<f32>, plan: Plan, index: u64, kind: Case, beat: f64, at: u64, n: u64) {
+    let from = index * plan.hold + at
+    // Three quarters of a steady stretch are noise. Any other case ends with a click and silence.
+    let steady = kind is .Steady { .. }
+    let loud = if kind is .Steady { at: step, .. } { if step < plan.steady * 3 / 4 { plan.hold } else { 0 } } else { plan.hold * 2 / 3 }
+    let click = if steady { plan.hold } else { plan.hold * 3 / 4 }
+    for ch in 0..plan.setup.channels {
+        let xs = s.whole(ch, n)
+        for i in 0..n { xs[i] = if at + i < loud { noise(2 * (from + i) + ch) } else if at + i == click { 1.0 } else { 0.0 } }
+    }
+    for ch in 0..2 {
+        let xs = s.whole_side(ch, n)
+        for i in 0..n { xs[i] = if at + i < loud { noise(2 * (from + i + 7) + ch) } else { 0.0 } }
+    }
+    if at == 0 && index > 0 && s.io.limits.count > 0 {
+        // What a session or a window can put there, after what it starts with: nothing, the limits, and anything between them.
+        let k = s.io.limits
+        let some = if plan.steady == 0 { std.num.min(k.count, 1024) } else { k.count }
+        for i in 0..some {
+            s.put_kept(i, match kind { .Preset { .. } => kept[i], .Mix { mix: 0 } | .Alone { .. } | .Steady { high: false, .. } => k.rest(), .Mix { mix: 1 } => k.low, .Mix { mix: 2 } | .Steady { .. } => k.high, _ => k.low + (k.high - k.low) * (noise(i + index) * 0.5 + 0.5) })
+        }
+        s.tell_kept()
+    }
+    if at == 0 { for p in 0..specs.len() { s.push(0, .Param { index: p, normal: kind.place(p, starts[p]) }) } }
+    if loud > 0 {
+        let part = plan.hold / 96
+        let crowd = kind is .Wander { turn: 1, .. }
+        for i in 0..n { if (at + i) % part == 0 { if (if crowd { crowd_event((at + i) / part) } else { test_event(index, (at + i) / part) }) is .Some(event) { s.push(i, .Event { event }) } } }
+    }
+    let tempo = tempo_in(index)
+    let playing = !kind.is_stopped()
+    let now = if playing { beat + at.to_f64() * tempo / (60.0 * plan.setup.rate.to_f64()) } else { beat }
+    // Every other case has the window closed.
+    s.watch(index % 2 == 0)
+    s.set_transport(Transport { playing, tempo, beat: now, bar: (now / 4.0).floor() * 4.0, frame: from.to_i64() })
+}
+priv fn tempo_in(index: u64) -> f64 { if index % 3 == 0 { 120.0 } else if index % 3 == 1 { 63.0 } else { 187.0 } }
+
+/// What happened last before frame `frame` of the case that was just played, how many frames earlier,
+/// and how far into one of the small blocks the frame is.
+pub fn Trial.before<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, frame: u64) -> (Option<(Event, u64)>, u64) {
+    let index = t.next.saturating_sub(1)
+    let kind = t.kind(index)
+    let part = t.plan.hold / 96
+    let from: u64 = 0
+    for n in t.plan.pieces { if from + n > frame { break }; from += n }
+    let loud = if kind is .Steady { at: step, .. } { step < t.plan.steady * 3 / 4 } else { true }
+    if !loud { return (.None, frame - from) }
+    let k = frame / part + 1
+    while k > 0 {
+        k -= 1
+        let event = if kind is .Wander { turn: 1, .. } { crowd_event(k) } else { test_event(index, k) }
+        if event is .Some(e) { return (.Some((e, frame - k * part)), frame - from) }
+    }
+    (.None, frame - from)
+}
+
+/// Makes the sounds the plugin asked for, and picks files now and then: half a second of noise, or
+/// one with nothing in it. Between two cases, so that both ways of cutting blocks get them at once.
+priv fn Trial.prepare<T: Plugin<P> + Prove, P: Params>(mut t: Trial<T, P>, kind: Case) {
+    if t.whole.sounds() == 0 { return }
+    let wanted = t.whole.take_wanted() | t.part.take_wanted()
+    let starts = t.from(kind)
+    let normal = [kind.place(i, starts[i]) for i in 0..starts.len()]
+    for slot in 0..t.whole.sounds() {
+        let pick = if kind is .Wander { seed, turn: 0 } { (seed + slot) % 3 } else { 3 }
+        if pick == 3 && (wanted >> slot) & 1 == 0 {
+            let _ = t.whole.drop_before(slot)
+            let _ = t.part.drop_before(slot)
+            continue
+        }
+        let file: Option<Sound> = match pick {
+            0 => .Some(Sound { rate: 44100.0, channels: 2, samples: [noise(i) for i in 0..44100] })
+            1 => .Some(Sound { rate: 8000.0, channels: 1, samples: [] })
+            _ => .None
+        }
+        let made = prepared<T, P>(t.plan.setup, slot, normal, move file)
+        let _ = t.whole.swap_sound(slot, made.clone())
+        let _ = t.part.swap_sound(slot, move made)
+    }
+}
+
+/// Plays the next case and hands `each` every sample. Returns false once every case is played.
+pub fn Trial.step<T: Plugin<P> + Prove, P: Params>(mut t: Trial<T, P>, each: (Heard) -> ()) -> bool {
+    if t.next >= t.cases() { return false }
+    let index = t.next
+    let kind = t.kind(index)
+    let (starts, kept) = (t.from(kind), t.own_kept(kind))
+    // A loop in the song, back to its start.
+    if kind is .Wander { seed, turn: 0 } && seed % 4 == 1 { t.beat = 0.0 }
+    let hold = t.plan.hold
+    // The compiler copies a cloned buffer when it's first written to, which would count as allocating.
+    // The native run doesn't, so it watches from the first frame.
+    let loud = Prove.is_loud<T>()
+    let settling = index == 0 && t.plan.steady == 0
+    t.notes.0.clear()
+    t.notes.1.clear()
+    let full = false
+    let at: u64 = 0
+    for n in t.plan.whole {
+        cue(mut t.whole, t.specs, starts, kept, t.plan, index, kind, t.beat, at, n)
+        if settling { t.a.run(mut t.whole, n) } else { play_quietly(mut t.a, mut t.whole, n) }
+        for ch in 0..t.plan.setup.channels {
+            let ys = t.whole.whole(ch, n)
+            for i in 0..n { t.first[ch * hold + at + i] = ys[i] }
+        }
+        full = full || t.whole.sent().len() >= SENDS
+        for s in t.whole.sent() { t.notes.0.push(Sent { frame: at + s.frame, event: s.event }) }
+        at += n
+    }
+    at = 0
+    for n in t.plan.pieces {
+        cue(mut t.part, t.specs, starts, kept, t.plan, index, kind, t.beat, at, n)
+        if settling { t.b.run(mut t.part, n) } else { play_quietly(mut t.b, mut t.part, n) }
+        for ch in 0..t.plan.setup.channels {
+            let ys = t.part.whole(ch, n)
+            for i in 0..n { each(Heard { frame: index * hold + at + i, channel: ch, whole: t.first[ch * hold + at + i], pieces: ys[i], loud }) }
+        }
+        for s in t.part.sent() { t.notes.1.push(Sent { frame: at + s.frame, event: s.event }) }
+        at += n
+    }
+    t.stray = .None
+    if !full {
+        if find_stray(t.notes.0, t.notes.1, hold) is .Some(s) { t.stray = .Some((s, true)) }
+        else if find_stray(t.notes.1, t.notes.0, hold) is .Some(s) { t.stray = .Some((s, false)) }
+    }
+    t.prepare(kind)
+    if !kind.is_stopped() { t.beat += hold.to_f64() * tempo_in(index) / (60.0 * t.plan.setup.rate.to_f64()) }
+    t.next += 1
+    true
+}
+
+/// Off in the copy of this package that `scripts/dev.py` builds its tools from, so that they can
+/// run a plugin the compiler refuses. Nothing built there leaves `.cache`.
+priv const PLAY: bool = true
+
+priv const STEREO: Setup = Setup { rate: 48000.0, max_frames: 64, channels: 2 }
+priv const MONO: Setup = Setup { rate: 192000.0, max_frames: 64, channels: 1 }
+
+priv fn played<T: Plugin<P> + Prove, P: Params>(setup: Setup, mixes: u64) -> Played {
+    let out = Played { finite: true, sane: true, seamless: true }
+    if !PLAY || Prove.is_huge<T>() { return out }
+    let t = Trial.new<T, P>(quick(setup, mixes))
+    while t.step({ h =>
+        match h.judge() {
+            .Fine => {}
+            .NotFinite => out.finite = false
+            .Insane => out.sane = false
+            .Seam => out.seamless = false
+        }
+    }) { if t.stray().is_some() { out.seamless = false } }
+    out
+}
+
+/// Whether every value a host could save for `spec` comes back as it was.
+pub fn round_trips(spec: ParamSpec) -> bool {
+    for i in 0..=32 {
+        let plain = spec.plain(i.to_f64() / 32.0)
+        let again = spec.plain(spec.normal(plain))
+        if (again - plain).abs() > 0.0001 * plain.abs().max(1.0) { return false }
+    }
+    let start = spec.plain(spec.normal(spec.default))
+    (start - spec.default).abs() <= 0.0001 * start.abs().max(1.0)
+}
+
+@budget(max_steps: 500000000, max_heap_allocs: 1000000)
+pub fn vst.internal.play_stereo<T: Plugin<P> + Prove, P: Params>(mixes: u64) -> Played { played<T, P>(STEREO, mixes) }
+@budget(max_steps: 500000000, max_heap_allocs: 1000000)
+pub fn vst.internal.play_mono<T: Plugin<P> + Prove, P: Params>(mixes: u64) -> Played { played<T, P>(MONO, mixes) }
+pub fn vst.internal.finite(a: Played, b: Played) -> True { True(a.finite && b.finite) }
+pub fn vst.internal.sane(a: Played, b: Played) -> True { True(a.sane && b.sane) }
+pub fn vst.internal.seamless(a: Played, b: Played) -> True { True(a.seamless && b.seamless) }
+@budget(max_steps: 50000000, max_heap_allocs: 100000)
+pub fn vst.internal.round_trip<P: Params>() -> True {
+    if !PLAY { return True(true) }
+    let ok = true
+    for spec in Params.specs<P>() { if !round_trips(spec) { ok = false } }
+    True(ok)
+}
+@budget(max_steps: 50000000, max_heap_allocs: 1000000)
+pub fn vst.internal.presets_read<T: Plugin<P> + Prove, P: Params>() -> True { True(!PLAY || wrong_preset<T, P>() is .None) }
+/// For derived code.
+pub fn Proven.from_facts<T, P>(finite: True, sane: True, seamless: True, knobs: True, presets: True) -> Proven<T, P> {
+    Proven { ok: True(finite && sane && seamless && knobs && presets) }
+}
+
+priv fn emitted(mut b: std.meta.Builder, item: u64) -> std.meta.Expr {
+    std.meta.push_expr(mut b, .Def { target: std.meta.emitted_def(item) })
+}
+
+priv fn prove_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let .Struct { linear: false, fields } = info.shape else { fail no("", "`vst.Prove` goes on the struct that implements `vst.Plugin`") }
+    let found: Option<std.meta.Ty> = .None
+    for f in fields { if f.name == "params" { found = .Some(f.ty) } }
+    let .Some(own) = found else { fail no("", "`${info.name}` needs a field for its parameters: `params: Params`") }
+    let free: bool = std.meta.attr_bool(std.meta.def_attrs(s, s.target), "block_size_matters")?
+    let heavy: bool = std.meta.attr_bool(std.meta.def_attrs(s, s.target), "heavy")?
+    let huge: bool = std.meta.attr_bool(std.meta.def_attrs(s, s.target), "huge")?
+    let loud: bool = std.meta.attr_bool(std.meta.def_attrs(s, s.target), "loud")?
+    if huge && heavy { fail no("", "`huge` already has the compiler play nothing, so `heavy` has nothing to add") }
+
+    let b = std.meta.builder(s)
+    let me = std.meta.named_ty(mut b, s.target)
+    let truth = std.meta.named_ty(mut b, std.meta.declared_use(s, "vst.True")?)
+    let run = std.meta.named_ty(mut b, std.meta.declared_use(s, "vst.Played")?)
+    let token = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "vst.Proven")?, args: [me, own] })
+
+    let stereo = std.meta.declared_use(s, "vst.internal.play_stereo")?
+    let mono = std.meta.declared_use(s, "vst.internal.play_mono")?
+    let finite = std.meta.declared_use(s, "vst.internal.finite")?
+    let sane = std.meta.declared_use(s, "vst.internal.sane")?
+    let seamless = std.meta.declared_use(s, "vst.internal.seamless")?
+    let round_trip = std.meta.declared_use(s, "vst.internal.round_trip")?
+    let proven = std.meta.declared_use(s, "vst.Proven.from_facts")?
+    let presets_read = std.meta.declared_use(s, "vst.internal.presets_read")?
+    // The constants written below, by their place in the list.
+    let a = emitted(mut b, 1)
+    let z = emitted(mut b, 2)
+    let c = emitted(mut b, 3)
+    let d = emitted(mut b, 4)
+    let e = emitted(mut b, 5)
+    let k = emitted(mut b, 6)
+    let r = emitted(mut b, 7)
+
+    let plugin = std.meta.param(mut b, 0)
+    let plain = std.meta.param(mut b, 1)
+    let knobs = std.meta.declared_use(s, "vst.Params")?
+    let load = quote { $plugin.params = $knobs.load::<$own>($plain) }
+    let seams = std.meta.push_expr(mut b, .Lit { lit: .Bool { value: !free } })
+    let high = std.meta.push_expr(mut b, .Lit { lit: .Bool { value: loud } })
+    let alone = std.meta.push_expr(mut b, .Lit { lit: .Bool { value: huge } })
+    let name = info.name
+    std.meta.items(b, [
+        .Impl { trait_def: s.trait_def, self_type: me, fns: [std.meta.ImplFn { name: "load", overflow: .Default, body: load }, std.meta.ImplFn { name: "is_seamless", overflow: .Default, body: seams }, std.meta.ImplFn { name: "is_loud", overflow: .Default, body: high }, std.meta.ImplFn { name: "is_huge", overflow: .Default, body: alone }] },
+        .Const { name: "${name}_PLAYS_IN_STEREO", ty: run, value: if heavy { quote { $stereo::<$me, $own>(1) } } else { quote { $stereo::<$me, $own>(3) } } },
+        .Const { name: "${name}_PLAYS_IN_MONO", ty: run, value: if heavy { quote { $mono::<$me, $own>(1) } } else { quote { $mono::<$me, $own>(3) } } },
+        .Const { name: "${name}_SOUND_IS_FINITE", ty: truth, value: quote { $finite($a, $z) } },
+        .Const { name: "${name}_SOUND_STAYS_SANE", ty: truth, value: quote { $sane($a, $z) } },
+        .Const { name: "${name}_BLOCK_SIZE_IS_INAUDIBLE", ty: truth, value: if free { quote { $sane($a, $z) } } else { quote { $seamless($a, $z) } } },
+        .Const { name: "${name}_KNOBS_ROUND_TRIP", ty: truth, value: quote { $round_trip::<$own>() } },
+        .Const { name: "${name}_PRESETS_CAN_BE_READ", ty: truth, value: quote { $presets_read::<$me, $own>() } },
+        .Const { name: "${name}_PROVEN", ty: token, value: quote { $proven::<$me, $own>($c, $d, $e, $k, $r) } },
+    ])
+}
+@budget(max_steps: 5000000)
+pub fn derive_prove(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { prove_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}

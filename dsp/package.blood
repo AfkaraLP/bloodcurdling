@@ -1,0 +1,6 @@
+/// Building blocks for audio code: filters, oscillators, envelopes, delays. Pure Blood, no services.
+Package {
+    name: "dsp"
+    src: "src"
+    caps: []
+}

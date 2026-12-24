@@ -1,0 +1,52 @@
+/// The Fourier transform, for sizes that are a power of two. `dsp` doesn't have one.
+namespace carve
+
+pub struct Fft { priv size: u64, priv cos: Vec<f32>, priv sin: Vec<f32>, priv swap: Vec<u64> }
+
+pub fn Fft.new(size: u64) -> Fft {
+    let bits: u64 = 0
+    while (1u64 << bits) < size { bits += 1 }
+    let swap: Vec<u64> = Vec.with_capacity(size)
+    for i in 0..size {
+        let back: u64 = 0
+        for b in 0..bits { if (i >> b) & 1 == 1 { back = back | (1u64 << (bits - 1 - b)) } }
+        swap.push(back)
+    }
+    let turn = std.f32.TAU / size.to_f32()
+    Fft {
+        size, swap: move swap
+        cos: [(i.to_f32() * turn).cos() for i in 0..size / 2], sin: [(i.to_f32() * turn).sin() for i in 0..size / 2]
+    }
+}
+
+/// Transforms in place, without scaling. Backwards it's the inverse, `size` times too loud.
+pub fn Fft.run(f: Fft, mut re: Vec<f32>, mut im: Vec<f32>, back: bool) {
+    for i in 0..f.size {
+        let j = f.swap[i]
+        if j > i {
+            let (a, b) = (re[i], im[i])
+            re[i] = re[j]; im[i] = im[j]
+            re[j] = a; im[j] = b
+        }
+    }
+    let sign: f32 = if back { 1.0 } else { -1.0 }
+    let half: u64 = 1
+    while half < f.size {
+        let jump = f.size / (2 * half)
+        let at: u64 = 0
+        while at < f.size {
+            for k in 0..half {
+                let (c, s) = (f.cos[k * jump], sign * f.sin[k * jump])
+                let (i, j) = (at + k, at + k + half)
+                let x = re[j] * c - im[j] * s
+                let y = re[j] * s + im[j] * c
+                re[j] = re[i] - x
+                im[j] = im[i] - y
+                re[i] += x
+                im[i] += y
+            }
+            at += 2 * half
+        }
+        half *= 2
+    }
+}

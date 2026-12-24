@@ -1,0 +1,514 @@
+/// Golem: a wavetable synthesizer. Four tables of shapes to slide through, up to four copies in
+/// unison, a filter, two envelopes, a synced LFO, and four routes from anything to anything.
+namespace golem
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Both = f32 where self >= -1.0 && self <= 1.0
+pub type Cutoff = f32 where self >= 30.0 && self <= 18_000.0
+pub type Seconds = f32 where self >= 0.001 && self <= 8.0
+pub type Glide = f32 where self >= 0.0 && self <= 2.0
+pub type Cents = f32 where self >= 0.0 && self <= 100.0
+pub type Copies = u32 where self >= 1 && self <= 4
+pub type Notes = u32 where self >= 1 && self <= 16
+pub type Octave = i32 where self >= -3 && self <= 3
+pub type Level = f32 where self >= -48.0 && self <= 6.0
+pub type Drive = f32 where self >= 0.0 && self <= 30.0
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Table { Classic, Vowels, Bells, Teeth }
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Source { @vst.Choice(name: "-") Nothing, @vst.Choice(name: "LFO") Lfo, @vst.Choice(name: "Mod Env") Env, Velocity, Wheel, Pressure, Key, Random }
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Target { Position, Cutoff, Pitch, Level, Pan, Detune }
+
+@derive(Copy, vst.Params)
+pub struct Env {
+    @vst.Params(default: "5 ms", curve: .Log)
+    attack: Seconds
+    @vst.Params(default: "600 ms", curve: .Log)
+    decay: Seconds
+    @vst.Params(default: "70 %")
+    sustain: Percent
+    @vst.Params(default: "400 ms", curve: .Log)
+    release: Seconds
+}
+priv fn Env.steps(e: Env, rate: f32) -> dsp.Steps { dsp.Adsr { attack: e.attack, decay: e.decay, sustain: e.sustain, release: e.release }.steps(rate) }
+priv fn mod_env() -> Env { Env { decay: Seconds(1.2), sustain: Percent(0.0), ..vst.Params.start<Env>() } }
+
+@derive(Copy, vst.Params)
+pub struct Route {
+    from: Source = .Nothing
+    to: Target = .Position
+    @vst.Params(default: "0 %")
+    amount: Both
+}
+priv fn routes() -> [Route; 4] {
+    let none = vst.Params.start<Route>()
+    [Route { from: .Env, to: .Position, amount: Both(0.6) }, Route { from: .Lfo, to: .Position, amount: Both(0.15) }, Route { from: .Env, to: .Cutoff, amount: Both(0.4) }, none]
+}
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    table: Table = .Classic
+    @vst.Params(default: "20 %")
+    position: Percent
+    octave: Octave = Octave(0)
+    unison: Copies = Copies(2)
+    @vst.Params(default: "14 ct")
+    detune: Cents
+    @vst.Params(default: "70 %")
+    width: Percent
+    @vst.Params(default: "20 %")
+    sub: Percent
+    @vst.Params(default: "2.5 kHz", curve: .Log)
+    cutoff: Cutoff
+    @vst.Params(default: "20 %")
+    resonance: Percent
+    @vst.Params(default: "50 %")
+    tracking: Percent
+    @vst.Params(name: "Amp")
+    amp: Env
+    @vst.Params(name: "Mod")
+    shape: Env = mod_env()
+    lfo: vst.Length = .Half
+    routes: [Route; 4] = routes()
+    @vst.Params(default: "0 ms")
+    glide: Glide
+    voices: Notes = Notes(16)
+    @vst.Params(default: "0 dB")
+    drive: Drive
+    @vst.Params(default: "-6 dB")
+    level: Level
+}
+
+// The tables. Each shape is stored once per octave, with only the harmonics that fit.
+
+priv const SHAPES: u64 = 5
+priv const OCTAVES: u64 = 9
+/// The longest cycle, for the lowest octave. Each octave up halves it, down to 64.
+priv const SIZE: u64 = 1024
+/// Where each octave starts within a shape, and how long its cycle is.
+priv const STARTS: [u64; 9] = [0, 1024, 1536, 1792, 1920, 1984, 2048, 2112, 2176]
+priv const SIZES: [u64; 9] = [1024, 512, 256, 128, 64, 64, 64, 64, 64]
+priv const SHAPE: u64 = 2240
+priv const PIECES: u64 = SHAPES * OCTAVES
+
+/// How strong harmonic `h` is in shape `s` of table `t`, as sine and cosine.
+priv fn harmonic(t: u64, s: u64, h: u64) -> (f32, f32) {
+    let (n, x) = (h.to_f32(), s.to_f32() / (SHAPES - 1).to_f32())
+    match t {
+        // From a sine through a triangle and a square to a saw.
+        0 => {
+            let odd: f32 = if h % 2 == 1 { 1.0 } else { 0.0 }
+            let sign: f32 = if h % 4 == 1 { 1.0 } else { -1.0 }
+            match s {
+                0 => (if h == 1 { 1.0 } else { 0.0 }, 0.0)
+                1 => (odd * sign * 0.81 / (n * n), 0.0)
+                2 => (odd / n, 0.0)
+                3 => ((odd + 1.0) * 0.5 / n, 0.0)
+                _ => (0.8 / n, 0.0)
+            }
+        }
+        // A buzz through the mouths of A, E, I, O, U, as if sung at 110 Hz.
+        1 => {
+            let mouths: [[f32; 3]; 5] = [[730.0, 1090.0, 2440.0], [530.0, 1840.0, 2480.0], [270.0, 2290.0, 3010.0], [570.0, 840.0, 2410.0], [300.0, 870.0, 2240.0]]
+            let hz = n * 110.0
+            let sum: f32 = 0.0
+            for k in 0..3 {
+                let off = (hz - mouths[s][k]) / (60.0 + 40.0 * k.to_f32())
+                sum += 1.0 / (1.0 + off * off) / (1.0 + k.to_f32())
+            }
+            (sum + 0.15 / n, 0.0)
+        }
+        // A few lonely harmonics, that climb.
+        2 => {
+            let peak = 1.0 + x * 12.0
+            let near = (n - peak).abs()
+            let far = (n - peak * 2.7).abs()
+            ((if h == 1 { 0.6 } else { 0.0 }) + 0.5 * dsp.exp2(-near * near * 2.0), 0.3 * dsp.exp2(-far * far))
+        }
+        // A saw heard through a comb.
+        _ => {
+            let comb = dsp.sine(n * (0.08 + 0.17 * x)).abs()
+            (0.7 * comb / n.sqrt(), 0.0)
+        }
+    }
+}
+
+/// Makes tables. One table is all that fits in what the compiler lets `new` do, so when another is
+/// picked it's made while playing, a small piece every 32 frames, and swapped in when it's whole.
+pub struct Maker { ffts: Vec<dsp.RealFft>, bins: Vec<dsp.Bins>, waves: Vec<Vec<f32>>, tables: [Vec<f32>; 2], which: u64, made: u64, table: u64, scale: f32, wait: u64 }
+priv fn Maker.new(table: u64) -> Maker {
+    let sizes: [u64; 5] = [1024, 512, 256, 128, 64]
+    let m = Maker {
+        ffts: [dsp.RealFft.new(n) for n in sizes], bins: [dsp.Bins.new(n) for n in sizes], waves: [Vec.filled(n, 0.0f32) for n in sizes]
+        tables: [Vec.filled(SHAPES * SHAPE, 0.0f32), Vec.filled(SHAPES * SHAPE, 0.0f32)], which: 1, made: 0, table, scale: 1.0, wait: 0
+    }
+    for _ in 0..PIECES { m.piece() }
+    m.which = 0
+    m
+}
+/// Makes the next octave of the next shape, in the table that isn't playing.
+priv fn Maker.piece(mut m: Maker) {
+    let (s, o) = (m.made / OCTAVES, m.made % OCTAVES)
+    let most = (SIZE / 2 - 1) >> o
+    let f = std.num.min(o, 4)
+    for k in 1..m.bins[f].re.len() {
+        let (a, b) = if k > most { (0.0f32, 0.0f32) } else { harmonic(m.table, s, k) }
+        m.bins[f].re[k] = b
+        m.bins[f].im[k] = -a
+    }
+    m.ffts[f].backward(m.bins[f], mut m.waves[f])
+    // The transform divides by its size, so a smaller one comes out louder.
+    if o == 0 { m.scale = 1.0 / vst.peak(m.waves[f]).max(0.000_001) }
+    let scale = m.scale * SIZES[o].to_f32() / SIZE.to_f32()
+    let (from, to) = (s * SHAPE + STARTS[o], 1 - m.which)
+    for i in 0..SIZES[o] { m.tables[to][from + i] = m.waves[f][i] * scale }
+    m.made += 1
+}
+/// Once per frame.
+@inline
+priv fn Maker.tick(mut m: Maker, table: u64) {
+    if m.made == PIECES && table == m.table { return }
+    if m.made == PIECES { m.table = table; m.made = 0; m.wait = 0 }
+    m.wait += 1
+    if m.wait % 32 == 0 { m.piece() }
+    if m.made == PIECES { m.which = 1 - m.which }
+}
+
+/// Eight notes, side by side.
+pub struct Group {
+    phases: [simd<f32, 8>; 4]
+    sub: dsp.wide.Osc
+    filters: [dsp.wide.Filter; 2]
+    amp: dsp.wide.Envelope
+    shape: dsp.wide.Envelope
+    /// In semitones: where the pitch is, and where it's gliding to.
+    pitch: simd<f32, 8>
+    goal: simd<f32, 8>
+    velocity: simd<f32, 8>
+    pressure: simd<f32, 8>
+    pressed: simd<f32, 8>
+    dice: simd<f32, 8>
+    /// How many notes it has played, for a different roll each time.
+    played: u64
+}
+priv const PHASES: [f32; 4] = [0.0, 0.31, 0.62, 0.17]
+priv fn Group.silent() -> Group {
+    let none = dsp.wide.all(0.0)
+    Group {
+        phases: [none; 4], sub: dsp.wide.Osc.new(0.0), filters: [dsp.wide.Filter.new(), dsp.wide.Filter.new()]
+        amp: dsp.wide.Envelope.new(), shape: dsp.wide.Envelope.new(), pitch: dsp.wide.all(60.0), goal: dsp.wide.all(60.0)
+        velocity: none, pressure: none, pressed: none, dice: none, played: 0
+    }
+}
+impl vst.Voice for Group {
+    fn lanes() -> u64 { 8 }
+    fn press(mut voice: Self, key: vst.Key) {
+        let lane = key.lane
+        if key.fresh {
+            for u in 0..4 { dsp.wide.put(mut voice.phases[u], lane, PHASES[u]) }
+            voice.sub.restart(lane, 0.0)
+            for i in 0..2 { voice.filters[i].restart(lane) }
+            voice.shape.stop(lane)
+            dsp.wide.put(mut voice.pitch, lane, key.note.to_f32())
+            dsp.wide.put(mut voice.pressure, lane, 0.0)
+        }
+        dsp.wide.put(mut voice.goal, lane, key.note.to_f32())
+        dsp.wide.put(mut voice.pressed, lane, 0.0)
+        dsp.wide.put(mut voice.velocity, lane, key.velocity)
+        voice.played += 1
+        dsp.wide.put(mut voice.dice, lane, vst.noise(voice.played * 8 + lane))
+        if !key.legato { voice.amp.press(lane); voice.shape.press(lane) }
+    }
+    fn release(mut voice: Self, lane: u64) { voice.amp.release(lane); voice.shape.release(lane) }
+    fn is_idle(voice: Self, lane: u64) -> bool { voice.amp.is_idle(lane) }
+    fn pressure(mut voice: Self, lane: u64, amount: f32) { dsp.wide.put(mut voice.pressed, lane, amount) }
+}
+
+@derive(Copy, vst.Choice)
+pub enum Meter { Voices, Position, Lfo, Left, Right }
+
+@derive(vst.Prove)
+@vst.Prove(heavy: true)
+pub struct Golem {
+    params: Params
+    maker: Maker
+    voices: vst.Voices<Group>
+    lfo: dsp.Osc
+    bend: f32
+    wheel: f32
+    wheel_now: dsp.Smooth
+    push: f32
+    cutoff: dsp.Smooth
+    position: dsp.Smooth
+    level: dsp.Smooth
+    drive: dsp.Smooth
+    bent: [dsp.Twice; 2]
+}
+
+/// Reads eight notes from a table, each at its own place in its own shape. `x` is how far along the
+/// shapes each is, from 0 to 4.
+@inline
+priv fn read(table: [f32], octaves: [u64; 8], x: simd<f32, 8>, phase: simd<f32, 8>) -> simd<f32, 8> {
+    let (xs, ps) = (x.to_array(), phase.to_array())
+    let none: [f32; 8] = [0.0; 8]
+    let (a, b, c, d, f, g) = (none, none, none, none, none, none)
+    for lane in 0..8 {
+        let size = SIZES[octaves[lane]]
+        let p = ps[lane] * size.to_f32()
+        let s = std.num.min(xs[lane].to_u64(), SHAPES - 2)
+        let i = p.to_u64()
+        g[lane] = xs[lane] - s.to_f32()
+        f[lane] = p - i.to_f32()
+        let low = STARTS[octaves[lane]] + s * SHAPE
+        let (i, j) = (i & (size - 1), (i + 1) & (size - 1))
+        a[lane] = table[low + i]
+        b[lane] = table[low + j]
+        c[lane] = table[low + SHAPE + i]
+        d[lane] = table[low + SHAPE + j]
+    }
+    let (a, b) = (std.simd.f32x8.from_array(a), std.simd.f32x8.from_array(b))
+    let (c, d) = (std.simd.f32x8.from_array(c), std.simd.f32x8.from_array(d))
+    let (f, g) = (std.simd.f32x8.from_array(f), std.simd.f32x8.from_array(g))
+    let low = (b - a).fma(f, a)
+    let high = (d - c).fma(f, c)
+    (high - low).fma(g, low)
+}
+
+impl vst.Plugin<Params> for Golem {
+    fn info() -> vst.Info { vst.Info { name: "Golem", vendor: "Clay Audio", role: .Instrument } }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let rate = setup.rate
+        Golem {
+            params, maker: Maker.new(vst.Choice.index(params.table)), voices: vst.Voices.new([Group.silent() for _ in 0..2]), lfo: dsp.Osc.new(0.0)
+            bend: 0.0, wheel: 0.0, wheel_now: dsp.Smooth.new(rate, 0.01, 0.0), push: 0.0
+            cutoff: dsp.Smooth.new(rate, 0.01, params.cutoff), position: dsp.Smooth.new(rate, 0.01, params.position)
+            level: dsp.Smooth.new(rate, 0.01, dsp.gain(params.level)), drive: dsp.Smooth.new(rate, 0.01, dsp.gain(params.drive)), bent: [dsp.Twice.new(), dsp.Twice.new()]
+        }
+    }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        plugin.voices.limit(plugin.params.voices.to_u64())
+        plugin.voices.event(event)
+        match event {
+            .Bend { amount } => plugin.bend = amount * 2.0
+            .Wheel { amount } => plugin.wheel = amount
+            .Pressure { amount } => plugin.push = amount
+            _ => {}
+        }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let rate = io.rate()
+        plugin.voices.limit(p.voices.to_u64())
+        let (amp, shape) = (p.amp.steps(rate), p.shape.steps(rate))
+        let copies = p.unison.to_u64()
+        let share = 0.35 / copies.to_f32().sqrt()
+        let q = 0.7 + 9.0 * p.resonance * p.resonance
+        let table = vst.Choice.index(p.table)
+        let slide = if p.glide <= 0.0 { 0.0 } else { dsp.keep_for(rate, p.glide * 0.33) }
+        let soft = dsp.keep_for(rate, 0.01)
+        let lfo_hz = 1.0 / io.transport().seconds(p.lfo.beats())
+        let channels = io.channels()
+        let shown: f32 = -1.0
+
+        // What moves for all notes together, kept so that every group sees the same.
+        for i in 0..io.frames() {
+            let cutoff = plugin.cutoff.next(p.cutoff)
+            let position = plugin.position.next(p.position)
+            let level = plugin.level.next(dsp.gain(p.level))
+            let wheel = plugin.wheel_now.next(plugin.wheel)
+            let lfo = dsp.sine(plugin.lfo.step(lfo_hz, rate))
+            let (left, right) = (0.0f32, 0.0f32)
+            plugin.maker.tick(table)
+            for v in mut plugin.voices.all {
+                if vst.is_silent(v) { continue }
+                v.pitch = v.goal + (v.pitch - v.goal) * slide
+                v.pressure = v.pressed + (v.pressure - v.pressed) * soft
+                let env = v.shape.next(shape)
+                let none = dsp.wide.all(0.0)
+                let moved: [simd<f32, 8>; 6] = [none; 6]
+                for r in p.routes {
+                    let from = match r.from {
+                        .Nothing => { continue }
+                        .Lfo => dsp.wide.all(lfo)
+                        .Env => env
+                        .Velocity => v.velocity
+                        .Wheel => dsp.wide.all(wheel)
+                        .Pressure => v.pressure.max(dsp.wide.all(plugin.push))
+                        .Key => (v.pitch - 60.0) * (1.0 / 60.0)
+                        .Random => v.dice
+                    }
+                    let to = vst.Choice.index(r.to)
+                    moved[to] = moved[to] + from * r.amount
+                }
+                let note = v.pitch + moved[2] * 12.0 + plugin.bend + (p.octave * 12).to_f32()
+                let x = (moved[0] + position).max(none).min(dsp.wide.all(1.0)) * (SHAPES - 1).to_f32()
+                let step = (dsp.wide.exp2((note - 69.0) * (1.0 / 12.0)) * (440.0 / rate)).min(dsp.wide.all(0.45))
+                // The highest octave whose harmonics all fit: (SIZE / 2) / 2^o * step < 1/2.
+                let octaves: [u64; 8] = [0; 8]
+                let steps = step.to_array()
+                for lane in 0..8 {
+                    let o: u64 = 0
+                    let fits = steps[lane] * SIZE.to_f32()
+                    while fits > 1.0 && o + 1 < OCTAVES { fits *= 0.5; o += 1 }
+                    octaves[lane] = o
+                }
+                let detune = (moved[5] * 50.0 + p.detune) * (1.0 / 1200.0)
+                let (l, r) = (none, none)
+                for u in 0..copies {
+                    // From -1 to 1 across the copies.
+                    let place: f32 = if copies == 1 { 0.0 } else { 2.0 * u.to_f32() / (copies - 1).to_f32() - 1.0 }
+                    let y = read(plugin.maker.tables[plugin.maker.which], octaves, x, v.phases[u])
+                    let next = v.phases[u] + step * dsp.wide.exp2(detune * place)
+                    v.phases[u] = dsp.wide.pick(next >= 1.0, next - 1.0, next)
+                    l = l + y * (1.0 - place * p.width)
+                    r = r + y * (1.0 + place * p.width)
+                }
+                let sub = v.sub.next(.Sine, step * 0.5) * p.sub * 2.0
+                let open = dsp.wide.exp2(moved[1] * 6.0 + (v.pitch - 60.0) * (p.tracking / 12.0)) * (cutoff / rate)
+                let tone = dsp.wide.low_pass(open, q)
+                let gain = v.amp.next(amp) * (v.velocity * 0.8 + 0.2) * (moved[3] + 1.0).max(none) * share
+                let pan = moved[4].max(dsp.wide.all(-1.0)).min(dsp.wide.all(1.0))
+                left += dsp.wide.sum(v.filters[0].next(tone, l + sub) * gain * (dsp.wide.all(1.0) - pan))
+                right += dsp.wide.sum(v.filters[1].next(tone, r + sub) * gain * (pan + 1.0))
+                if shown < 0.0 { shown = x.lane(0) / (SHAPES - 1).to_f32() }
+            }
+            // Louder into the bend and softer after it, so that Drive changes the tone more than the level.
+            let drive = plugin.drive.next(dsp.gain(p.drive))
+            let after = level / drive.sqrt()
+            left = plugin.bent[0].next(left) { x => dsp.soft_clip(x * drive) } * after
+            right = plugin.bent[1].next(right) { x => dsp.soft_clip(x * drive) } * after
+            if channels == 2 { io.set(0, i, left); io.set(1, i, right) } else { io.set(0, i, (left + right) * 0.5) }
+            io.peak(Meter.Left, left.abs())
+            io.peak(Meter.Right, right.abs())
+            io.meter(Meter.Lfo, lfo)
+        }
+        io.meter(Meter.Voices, plugin.voices.sounding().to_f32())
+        io.meter(Meter.Position, if shown < 0.0 { p.position } else { shown })
+    }
+
+    fn tail(plugin: Self) -> vst.Tail { .Seconds { length: plugin.params.amp.release } }
+}
+
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 860, height: 520 } }
+    fn new() -> Self { Face {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0xE8A15C)
+        let area = ui.area().inset(12.0)
+        let head = area.cut_top(28.0)
+        ui.text(head, 17.0, .Left, ui.theme.text, "Golem")
+        ui.meter(head.cut_right(120.0).middle(120.0, 6.0), Meter.Voices, 0.0, 16.0)
+
+        // The shape that is sounding, drawn from its first harmonics, with the ones around it behind.
+        let top = area.cut_top(190.0)
+        let shown = top.cut_left(330.0)
+        ui.card(shown)
+        let inner = shown.inset(12.0)
+        ui.choice(inner.cut_bottom(26.0), Params.Id.Table)
+        let _ = inner.cut_bottom(6.0)
+        let table = ui.value(Params.Id.Table).to_u64()
+        for k in 0..5 {
+            let r = panel.rect(inner.x + 8.0 * k.to_f32(), inner.y + 8.0 * (4 - k).to_f32(), inner.width - 32.0, inner.height - 32.0)
+            let far = (ui.level(Meter.Position) * 4.0 - k.to_f32()).abs()
+            let w = drawn(table, k)
+            ui.curve(r, ui.theme.accent.mix(ui.theme.track, (far * 0.8).min(0.9))) { x =>
+                w[(x * 127.0).to_u64()] * 0.45 + 0.5
+            }
+        }
+        if ui.drag("position", inner) is .Some(d) { ui.change(Params.Id.Position, d, d.x) }
+
+        let _ = top.cut_left(8.0)
+        ui.card(top)
+        let rows = top.inset(6.0).rows(2)
+        let a = rows[0].columns(7)
+        ui.knob(a[0].inset(2.0), Params.Id.Position)
+        ui.knob(a[1].inset(2.0), Params.Id.Unison)
+        ui.knob(a[2].inset(2.0), Params.Id.Detune)
+        ui.knob(a[3].inset(2.0), Params.Id.Width)
+        ui.knob(a[4].inset(2.0), Params.Id.Sub)
+        ui.knob(a[5].inset(2.0), Params.Id.Octave)
+        ui.knob(a[6].inset(2.0), Params.Id.Drive)
+        let b = rows[1].columns(7)
+        ui.knob(b[0].inset(2.0), Params.Id.Cutoff)
+        ui.knob(b[1].inset(2.0), Params.Id.Resonance)
+        ui.knob(b[2].inset(2.0), Params.Id.Tracking)
+        ui.knob(b[3].inset(2.0), Params.Id.Glide)
+        ui.knob(b[4].inset(2.0), Params.Id.Voices)
+        ui.knob(b[5].inset(2.0), Params.Id.Level)
+        ui.menu(b[6].middle(66.0, 26.0), Params.Id.Lfo)
+
+        let _ = area.cut_top(8.0)
+        let left = area.cut_left(430.0)
+        let halves = left.rows(2)
+        env(mut ui, halves[0], "Loudness", Params.Id.Amp)
+        let low = halves[1]
+        let _ = low.cut_top(8.0)
+        env(mut ui, low, "Movement", Params.Id.Shape)
+
+        let _ = area.cut_left(8.0)
+        ui.card(area)
+        let list = area.inset(10.0).rows(5)
+        let line = list[0]
+        ui.text(line.cut_left(60.0), 12.0, .Left, ui.theme.dim, "LFO")
+        ui.menu(line.cut_left(110.0).inset(4.0), Params.Id.Lfo)
+        let mid = line.center()
+        ui.canvas.line(panel.Point { x: line.x + 20.0, y: mid.y }, panel.Point { x: line.x + line.width - 10.0, y: mid.y }, 2.0, ui.theme.track)
+        ui.canvas.disc(panel.Point { x: mid.x + 5.0 + ui.level(Meter.Lfo) * (line.width - 40.0) / 2.0, y: mid.y }, 5.0, ui.theme.accent)
+        for r in 0..4 {
+            let row = list[r + 1]
+            let slider = row.cut_right(120.0)
+            let two = row.columns(2)
+            ui.menu(two[0].inset(4.0), vst.at(Params.Id.Routes, r, Route.Id.From))
+            ui.menu(two[1].inset(4.0), vst.at(Params.Id.Routes, r, Route.Id.To))
+            ui.label(vst.at(Params.Id.Routes, r, Route.Id.Amount), "")
+            ui.slider(slider.inset(4.0), vst.at(Params.Id.Routes, r, Route.Id.Amount))
+        }
+    }
+}
+
+/// One shape of a table as 128 points.
+priv fn drawn(table: u64, shape: u64) -> Vec<f32> {
+    let out = Vec.filled(128, 0.0f32)
+    let most: f32 = 0.000_1
+    for i in 0..128 {
+        let y: f32 = 0.0
+        for h in 1..24 {
+            let (a, b) = harmonic(table, shape, h)
+            let turn = i.to_f32() / 128.0 * h.to_f32()
+            y += a * dsp.sine(turn) + b * dsp.sine(turn + 0.25)
+        }
+        out[i] = y
+        most = most.max(y.abs())
+    }
+    for y in mut out { y = y / most }
+    out
+}
+
+priv fn env(mut ui: panel.Ui, area: panel.Rect, title: str, group: Params.Id) {
+    ui.card(area)
+    let inner = area.inset(8.0)
+    ui.text(inner.cut_top(16.0), 11.0, .Left, ui.theme.dim, title)
+    let ids: [Env.Id; 4] = [.Attack, .Decay, .Sustain, .Release]
+    let graph = inner.cut_left(130.0).inset(6.0)
+    let v: [f32; 4] = [0.0; 4]
+    for i in 0..4 { v[i] = ui.value(vst.at(group, 0, ids[i])) }
+    let hold = 0.25 * (v[0] + v[1] + v[3])
+    let whole = v[0] + v[1] + hold + v[3]
+    ui.curve(graph, ui.theme.accent) { x =>
+        let t = x * whole
+        if t < v[0] { t / v[0] }
+        else if t < v[0] + v[1] + hold { v[2] + (1.0 - v[2]) * dsp.exp2(-7.0 * (t - v[0]) / v[1]) }
+        else { v[2] * dsp.exp2(-7.0 * (t - v[0] - v[1] - hold) / v[3]) }
+    }
+    let cells = inner.columns(4)
+    for i in 0..4 { ui.knob(cells[i].inset(2.0), vst.at(group, 0, ids[i])) }
+}

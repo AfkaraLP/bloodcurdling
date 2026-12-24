@@ -1,0 +1,456 @@
+"""Everything the tasks in mise.toml do with a plugin. `mise tasks` lists them.
+
+Every plugin is compiled in a copy with only the framework and itself, so a broken neighbour can't
+get in the way: .cache/proof has the real thing, and .cache/draft one where the framework skips the
+proofs. The tools that run a plugin natively (why, params, speed, render, listen, look) use that.
+They can show what is wrong with a plugin the compiler refuses, and a change takes a few seconds.
+"""
+import fcntl, os, re, shutil, subprocess, sys, tempfile, threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+HERE = Path(os.environ.get("MISE_ORIGINAL_CWD") or os.getcwd())
+
+def die(text): sys.exit(f"\033[31m{text}\033[0m" if sys.stderr.isatty() else text)
+HOMES = ("plugins", "examples")
+def plugins(): return sorted(p.parent.name for h in HOMES for p in ROOT.glob(f"{h}/*/package.blood"))
+def home(name): return next((f"{h}/{name}" for h in HOMES if (ROOT / h / name).is_dir()), f"plugins/{name}")
+def title(name): return "".join(w.capitalize() for w in re.split(r"[_-]", name))
+def bundle(name): return ROOT / "build" / f"{title(name)}.vst3"
+def library(name): return bundle(name) / "Contents/x86_64-linux" / f"{title(name)}.so"
+
+def known(names):
+    for n in names:
+        if n not in plugins(): die(f"there is no plugin called {n}. There are: {', '.join(plugins())}. `mise run new {n}` makes one")
+    return names or plugins()
+
+# Building.
+
+FACTS = "PLAYS_IN_STEREO|PLAYS_IN_MONO|SOUND_IS_FINITE|SOUND_STAYS_SANE|BLOCK_SIZE_IS_INAUDIBLE|KNOBS_ROUND_TRIP|PRESETS_CAN_BE_READ"
+
+def explain(name, text, code, found):
+    """What the compiler said about a plugin. It can only name a proof that failed. The native run found out why."""
+    if cause := missing(text): return f"{name} is refused: {cause}"
+    failed = re.findall(rf"_({FACTS})\)", text)
+    blocks = re.split(r"\n(?=\[|error:)", text.strip())
+    other = [b for b in blocks if not re.search(rf"_(?:{FACTS})\)", b) and not b.startswith("error:")]
+    if not failed: return text.strip() + "".join(f"\n\n{h}" for h in hints(text))
+    out = "\n".join(other)
+    if re.search(r"VM (?:byte|step) cap spent|step_budget_exceeded|materialization limit", text):
+        return out + "\n" + too_much(name, re.search("byte cap|materialization", text) is not None, code, found)
+    if code: return out + f"\n{name} is refused: one of its proofs fails.\n{found}"
+    # The native run is happy, so the compiler's own words are all there is.
+    return f"{name} is refused, though it plays without trouble natively. The compiler says:\n{text.strip()}"
+
+def too_much(name, memory, code, found):
+    """The compiler gave up on playing it, which says nothing about whether it works. The native run does."""
+    heavy = says(name, "heavy")
+    what = "playing it takes more memory than the compiler has: it may use 64 MB in all, and long buffers or a lot of work in `new` fill that" if memory else \
+        "playing it, `new` included, takes more steps than the compiler has patience for" + (", even with `heavy: true`" if heavy else "")
+    if code: return f"{name} is refused, for two reasons. When played natively:\n{found}\nAnd in the compiler, {what}. Fix the first one before the second."
+    out = f"{name} is refused, though nothing went wrong when it was played natively: {what}."
+    if not memory and not heavy: out += "\nHave the compiler play a third of it:\n    @derive(vst.Prove)\n    @vst.Prove(heavy: true)\nIf that isn't enough, `huge: true` instead"
+    else: out += "\nLeave playing it to the native run, which `mise run check`, `build` and `install` always do:\n    @derive(vst.Prove)\n    @vst.Prove(huge: true)\nIt"
+    return out + (" leaves all the playing to the native run." if not memory and not heavy else " still proves the types and effects.")
+
+def code_of(name): return "\n".join(re.sub(r"//.*", "", f.read_text()) for f in (ROOT / home(name) / "src").glob("*.blood") if "_tests" not in f.name)
+def says(name, what): return re.search(rf"@vst\.Prove\([^)]*\b{what}:\s*true", code_of(name)) is not None
+
+def missing(text):
+    """A forgotten derive breaks everything that relies on it, so only the cause is worth reading."""
+    for pattern, hint in [
+        (r"unbound_name: (\w+)_PROVEN", "`{}` needs `@derive(vst.Prove)` above it: that's what has the compiler prove it."),
+        (r"no impl of `vst\.Params` for `([\w.]+)`", "`{}` needs `@derive(Copy, vst.Params)` above it."),
+        (r"no impl of `vst\.Choice` for `([\w.]+)`", "`{}` needs `@derive(Copy, vst.Choice)` above it, as every enum does that is a parameter or a list of meters."),
+        (r"no impl of `vst\.Plugin<[^`]*>` for `([\w.]+)`", "`{}` needs an `impl vst.Plugin<Params> for` it."),
+    ]:
+        if m := re.search(pattern, text): return hint.format(m[1].split(".")[-1])
+
+def hints(text):
+    """What a message means for the plugin, when the compiler can't know."""
+    if "vst_Plugin" in text and re.search(r"std\.sys\.\w+|std\.os\.\w+|callee_needs", text):
+        yield "Hint: whatever the compiler advises, a plugin's functions can't take `needs`. `new`, `event` and `process` can't print, open files or read the clock, because the host is waiting for sound. To look at a value, send it to a meter and use `mise run look`, or `assert` it in a test. For files, see `sounds` in the GUIDE.md."
+    if m := re.search(r"`mut` parameter `(\w+)` is left moved-out", text):
+        yield f"Hint: a `let` took a buffer out of `{m[1]}` and something then changed it, as in `let past = {m[1]}.past; past[i] = x`. Change it where it is, `{m[1]}.past[i] = x`, or hand it to a function as `mut {m[1]}.past`."
+
+COMPILER = threading.Semaphore(2)   # It takes over a gigabyte for a large plugin.
+def blood(*args, cwd):
+    with COMPILER: return subprocess.run(["blood", *args], cwd=cwd, capture_output=True, text=True)
+
+def compiled(name, *args):
+    """Runs the compiler on one plugin, and explains what it refuses."""
+    at = draft(name, "proof")
+    with open(at / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        r = blood(*args, cwd=at)
+    return None if r.returncode == 0 else r.stderr + r.stdout
+
+def each(names, work):
+    bad = False
+    with ThreadPoolExecutor(2) as pool:
+        for ok, text in pool.map(work, names):
+            print(text, file=sys.stdout if ok else sys.stderr, flush=True)
+            bad |= not ok
+    if bad: sys.exit(1)
+
+def proven(name, *args):
+    """The compiler's proofs, and the long native run at the same time."""
+    with ThreadPoolExecutor(1) as other:
+        native = other.submit(tool, name, ["why"])
+        said = compiled(name, *args)
+        code, text = native.result()
+    if said: return False, explain(name, said, code, text)
+    if code: return False, f"{name} is refused: it compiles, but goes wrong when played for longer.\n{text}"
+    return True, "\n".join([l for l in text.splitlines() if l != "Every fact holds."] + list(forgotten(name)))
+
+def forgotten(name):
+    """Things that compile and stay silent."""
+    code = code_of(name)
+    for used, wanted, say, what in [(r"\bio\.side\(", r"sidechain:\s*true", "sidechain: true", "`io.side` is always silent"), (r"\bio\.(?:send|play)\(", r"sends_notes:\s*true", "sends_notes: true", "the notes it sends with `io.play` or `io.send` reach nobody"),
+                               (r"\bis \.NoteOn\b|\.NoteOn\s*\{[^{}]*\}\s*(?:if [^=]*)?=>|\bvst\.Voices\b", r"takes_notes:\s*true|role:\s*\.Instrument", "takes_notes: true", "it listens for notes and gets none"),
+                               (r"\.NoteBend\b|\bfn bend\(mut \w+: Self", r"bends_notes:\s*true", "bends_notes: true", "hosts won't offer to bend its notes one by one"),
+                               (r"\bio\.(?:sound|prepare)\(|\bfn prepare\(|\bui\.file\(", r"sounds:\s*\w+", "sounds: 1", "there is no slot for a sound")]:
+        if re.search(used, code) and not re.search(wanted, code): yield f"Worth a look: {what} unless `info` says `{say}`"
+
+def check(names):
+    def one(name):
+        ok, text = proven(name, "check", home(name))
+        who = "the long native run found nothing wrong. The compiler proved its types and effects, and didn't play it (`huge: true`)" if says(name, "huge") else "neither the compiler nor the long native run found anything wrong"
+        return ok, f"{name}: {who}.\n{text}".rstrip() if ok else text
+    each(names or plugins(), one)
+
+def once(text):
+    """The compiler repeats what's wrong for every test that needs it."""
+    seen, out = set(), []
+    for part in re.split(r"\n(?=refused |\[check\]|\[load\]|\[access\])", text):
+        at = re.search(r"at (\S+\.blood:\d+:\d+)", part)
+        what = (at[1], re.sub(r"^refused .*?: (?=incomplete reach|\[)|incomplete reach: ", "", part.splitlines()[0])[:60]) if at else None
+        if what and what in seen: continue
+        seen.add(what)
+        out.append(part)
+    return "\n".join(out)
+
+def test(names):
+    """A plugin's own tests, in the copy without proofs so that they start sooner."""
+    def one(name):
+        if not any(re.search(r'^test "', f.read_text(), re.M) for f in (ROOT / home(name) / "src").glob("*.blood")): return True, f"{name}: has no tests"
+        at = draft(name)
+        with open(at / ".lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            r = blood("test", home(name), cwd=at)   # A bare name could also mean a function, such as `gain`.
+        text = once((r.stdout + r.stderr).strip())
+        # The framework's own test in the same program isn't theirs.
+        own = sum(len(re.findall(r'^test "', f.read_text(), re.M)) for f in (ROOT / home(name) / "src").glob("*.blood"))
+        if r.returncode == 0 and int(re.search(r'passed=(\d+)', text)[1]) < own: return False, f"{name}: not every test ran\n{text}"
+        return r.returncode == 0, f"{name}: {own} test{'s' * (own != 1)} pass{'es' * (own == 1)}" if r.returncode == 0 else f"{name}:\n{text}"
+    each(names or plugins(), one)
+
+def build(names):
+    def one(name):
+        out = library(name)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        # Built beside the old one and moved into place: a host may have that one open.
+        fresh = out.with_suffix(".new")
+        ok, text = proven(name, "build", name, "--emit", "cdylib", "-o", str(fresh))
+        if not ok: return ok, text
+        fresh.replace(out)
+        return True, f"{bundle(name).relative_to(ROOT)}  {out.stat().st_size // 1024} KB\n{text}".rstrip()
+    each(names, one)
+
+def validate(names):
+    """Steinberg's validator and our own host, side by side."""
+    build(names)
+    validator = os.environ["VALIDATOR"]
+    if not Path(validator).exists(): die("Steinberg's validator isn't built yet: `mise run validator` (once, a few minutes)")
+    def one(job):
+        name, command = job
+        r = subprocess.run(command, capture_output=True, text=True, timeout=300)
+        return name, r.returncode, r.stdout + r.stderr
+    jobs = [j for n in names for j in ((n, [validator, bundle(n)]), (n, [sys.executable, ROOT / "scripts/host.py", bundle(n), "--window", bundle(n).with_suffix(".png")]))]
+    failed = False
+    with ThreadPoolExecutor(3) as pool:
+        for name, code, text in pool.map(one, jobs):
+            if m := re.search(r"Result: .*", text):
+                print(f"{name}: Steinberg's validator: {m[0][8:]}")
+                if code: print("\n".join(l for l in text.splitlines() if "ail" in l or "rror" in l))
+            else: print(text.rstrip())
+            if "A plugin hit a bug" in text:
+                print(f"{name}: it stopped with a trap while the host was playing:\n" + "\n".join(l for l in text.splitlines() if "trap" in l or "hit a bug" in l))
+                code = 1
+            failed |= code != 0
+    if failed: die("not everything passed")
+
+def install(names):
+    build(names)
+    for name in names:
+        to = Path.home() / ".vst3" / bundle(name).name
+        lib = to / library(name).relative_to(bundle(name))
+        lib.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(library(name), lib.with_suffix(".new"))
+        lib.with_suffix(".new").replace(lib)
+        print(to)
+
+# Running natively.
+
+def copy_tree(src, dst, play):
+    """Copies what changed, and removes what's gone, so the compiler only redoes what it has to."""
+    keep = set()
+    for f in src.rglob("*"):
+        if not f.is_file() or ".blood/" in f.as_posix(): continue
+        to = dst / f.relative_to(src)
+        keep.add(to)
+        text = f.read_bytes()
+        if not play and f == ROOT / "vst/src/prove.blood":
+            assert text.count(b"const PLAY: bool = true") == 1
+            text = text.replace(b"const PLAY: bool = true", b"const PLAY: bool = false")
+        if not to.exists() or to.read_bytes() != text:
+            to.parent.mkdir(parents=True, exist_ok=True)
+            to.write_bytes(text)
+    for f in dst.rglob("*"):
+        if f.is_file() and f not in keep: f.unlink()
+
+def draft(name, kind="draft"):
+    at = ROOT / ".cache" / kind / name
+    at.mkdir(parents=True, exist_ok=True)
+    manifest = (ROOT / "workspace.blood").read_text()
+    copy = {m: ROOT / m for m in re.findall(r'"([\w-]+)"', manifest.split("members")[1].split("]")[0])}
+    want = [name]
+    while want:
+        n = want.pop()
+        if home(n) in copy or not (ROOT / home(n)).is_dir(): continue
+        copy[home(n)] = ROOT / home(n)
+        want += re.findall(r'Dep \{ name: "([\w.-]+)"', (ROOT / home(n) / "package.blood").read_text())
+    for m, src in copy.items(): copy_tree(src, at / m, kind == "proof")
+    if not (at / "workspace.blood").exists() or (at / "workspace.blood").read_text() != manifest: (at / "workspace.blood").write_text(manifest)
+    return at
+
+def compile_tool(at, name, *how):
+    out = at / ".blood" / ("slow" if how else "tool")
+    return out, blood("build", "--symbols", *how, f"{name}.main", "-o", str(out), cwd=at)
+
+def tool(name, args):
+    """Runs one of the plugin's tools. `why` returns whether something is wrong, and what."""
+    at = draft(name)
+    # The tool runs in the copy, so files need their whole path.
+    def whole(a):
+        key, eq, value = a.partition("=")
+        if eq: return f"{key}={(HERE / value).resolve()}" if key in ("midi", "sent", "side") or re.fullmatch(r"load\d*", key) or (key == "keep" and (HERE / value).is_file()) else a
+        return str((HERE / a).resolve())
+    window = args[0] == "profile" and "window" in args
+    args = [args[0], *map(whole, [a for a in args[1:] if a != "window"])]
+    with open(at / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        out, r = compile_tool(at, name)
+        if r.returncode:
+            text = (r.stderr + r.stdout).strip()
+            if cause := missing(text): text = cause
+            text += "".join(f"\n\n{h}" for h in hints(text))
+            if args[0] == "why": return 1, text
+            die(text)
+        # Without address randomization, a trap's backtrace says where in the file each call is.
+        fixed = ["setarch", "-R"] if shutil.which("setarch") else []
+        env = None
+        if args[0] == "profile":
+            sampler = at / ".blood" / "sampler.so"
+            subprocess.run(["clang", "-O2", "-shared", "-fPIC", "-o", sampler, ROOT / "scripts/sampler.c"], check=True)
+            env = {**os.environ, "SAMPLES": str(at / ".blood" / "samples")}
+            fixed += ["env", f"LD_PRELOAD={sampler}"]
+            args = ["draw" if window else "speed", *args[1:]]
+        r = subprocess.run([*fixed, out, *args], cwd=at, env=env, stdout=subprocess.PIPE if args[0] == "why" else None, stderr=subprocess.PIPE, text=True)
+        if args[0] == "why" and "blood trap:" in r.stderr:
+            # Optimizing merges the places a program can stop at. So once more without.
+            out, slow = compile_tool(at, name, "--dev")
+            if not slow.returncode: r = subprocess.run([*fixed, out, "why"], cwd=at, capture_output=True, text=True)
+        if args[0] == "why" and (m := re.search(r"^SOUND_IS_FINITE: frame (\d+).*\n  in (stereo|mono)", r.stdout or "", re.M)):
+            catcher = at / ".blood" / "first_nan.so"
+            subprocess.run(["clang", "-O2", "-shared", "-fPIC", "-o", catcher, ROOT / "scripts/first_nan.c"], check=True)
+            # Optimizing moves lines into each other.
+            exact, slow = compile_tool(at, name, "--dev")
+            if slow.returncode: exact = out
+            h = subprocess.run([*fixed, "env", f"LD_PRELOAD={catcher}", exact, "why", "1" if m[2] == "mono" else "0", str(int(m[1]) // 4800)], cwd=at, capture_output=True, text=True)
+            if line := plugin_line(h.stderr, exact):
+                r.stdout = r.stdout.replace(m[0], f"{m[0].splitlines()[0]}\n  the first thing in there that makes no number is at {line}:  {source(line)}\n  in {m[2]}")
+    if args[0] == "why": return why(r, out)
+    if env and not r.returncode: profile(at / ".blood" / "samples", out, "panel.frame" if window else "Engine.run")
+    if r.returncode: die(r.stderr.strip())
+
+PIE_BASE = 0x555555554000   # where Linux puts a program without randomization
+
+def plugin_line(stderr, binary):
+    """The line of the plugin's own source that was running, however deep in the framework it broke."""
+    if m := re.search(r"^blood trap: .* at ((?:plugins|examples)/\S+?:\d+)", stderr, re.M): return m[1]
+    if not shutil.which("addr2line"): return None
+    at = [hex(int(a, 16) - PIE_BASE - 1) for a in re.findall(r"#\d+ .*?\(?(0x[0-9a-f]+)\)?$", stderr, re.M) if int(a, 16) > PIE_BASE and int(a, 16) >> 44 == 5]
+    r = subprocess.run(["addr2line", "-i", "-e", binary, *at], capture_output=True, text=True)
+    return next((m[1] for m in re.finditer(r"((?:plugins|examples)/\S+:\d+)", r.stdout) if "/entry.blood" not in m[1]), None)
+
+def why(r, binary):
+    """What went wrong: the last settings tried, and where it stopped."""
+    lines = (r.stdout or "").splitlines()
+    if trap := re.search(r"^blood trap: (\w+)(.*)$", r.stderr, re.M):
+        kind, rest = trap.groups()
+        place = re.match(r"(?: in \S+)?(?: at (\S+:\d+))?(?: \(expr \d+\))?(?:: (.*))?$", rest)
+        where, detail = place.groups() if place else (None, rest.strip())
+        cases = [l.strip() for l in lines if l.startswith("  from frame")]
+        case = cases[-1] if cases else ""
+        words = [c.split(": ", 1)[-1] for c in cases]
+        # Something that started under the settings before can be what fails.
+        before = words[-2] if len(words) > 1 and words[-2] != words[-1] and "from frame 0:" not in case else None
+        setup = next((l for l in reversed(lines) if l.endswith(":") and not l.startswith(" ")), "")
+        fact = "PLAYS_IN_MONO" if setup.startswith("mono") else "PLAYS_IN_STEREO"
+        told = {"heap_budget_exceeded": "it copies a buffer while playing, which allocates memory" if "buf_copy_val" in r.stderr else "it allocates memory while playing",
+                "requires_violation": f"it breaks a rule of the function it calls, `{rule(where)}`" if where else "it breaks a rule of a function it calls",
+                "buffer_copy_budget_exceeded": "it copies a buffer while playing"}.get(kind, kind.replace("_", " "))
+        out = [f"{fact}: {told}" + (f": {detail}" if detail else "")]
+        line = plugin_line(r.stderr, binary)
+        if line or where: out.append(f"  at {line or where}")
+        if "buf_copy_val" in r.stderr:
+            out.append("     This copies a whole buffer. A `let` that is changed afterwards is a copy: change the original in place, or pass it to a function as `mut`")
+        out.append(f"  in {setup.rstrip(':')}, {case}")
+        if before: out.append(f"     and until then, {before}")
+        return 1, "\n".join(out)
+    if r.returncode > 1 or r.returncode < 0: return 1, r.stderr.strip() or f"it was stopped by signal {-r.returncode}"
+    return r.returncode, "\n".join(l for l in lines if not l.startswith("  from frame") and not l.endswith("kHz:"))
+
+def profile(samples, binary, below):
+    """Which of the plugin's own lines the time goes to, and which functions it is spent in."""
+    chains = [[int(a, 16) for a in l.split()] for l in samples.read_text().splitlines()]
+    # A return address is just past its call. The first one is where the program really was.
+    chains = [[a - PIE_BASE - (k > 0) for k, a in enumerate(c) if a > PIE_BASE and a >> 44 == 5] for c in chains]
+    every = sorted({a for c in chains for a in c})
+    r = subprocess.run(["addr2line", "-a", "-f", "-i", "-e", binary], input="\n".join(map(hex, every)), capture_output=True, text=True)
+    at, now = {}, None
+    lines = iter(r.stdout.splitlines())
+    for l in lines:
+        if l.startswith("0x"): now = at.setdefault(int(l, 16), [])
+        else: now.append((l, next(lines).split(" ")[0]))
+    mine, inside, total = {}, {}, 0
+    for c in chains:
+        frames = [f for a in c for f in at.get(a, [])]
+        if not any(below in name for name, _ in frames): continue
+        total += 1
+        name = next((n for n, w in frames if "/" in w), frames[0][0])
+        if m := re.match(r"blood\$\w+?_((?:\w+\.)+\w+)", name): name = m[1]
+        name = re.sub(r"_[0-9a-f]{16,}.*", "", re.sub(r"vst_(Plugin|Voice)_.*for_", "", name))
+        inside[name] = inside.get(name, 0) + 1
+        own = next((m[1] for _, w in frames if (m := re.search(r"((?:plugins|examples)/[^/]+/\S+:\d+)", w)) and "/entry.blood" not in w), None)
+        if own: mine[own] = mine.get(own, 0) + 1
+    if not total: die("no samples landed in the plugin")
+    top = lambda d, n: sorted(d.items(), key=lambda x: -x[1])[:n]
+    print("\nYour lines, with everything they call:")
+    for where, n in top(mine, 14):
+        if n / total >= 0.01: print(f"{n / total:6.1%}  {where.split('/')[-1]:24} {source(where)[:100]}")
+    print("\nWhere it ends up:")
+    for name, n in top(inside, 8):
+        if n / total >= 0.01: print(f"{n / total:6.1%}  {name}")
+
+def source(where):
+    f, line = where.rsplit(":", 1)
+    return (ROOT / f).read_text().splitlines()[int(line) - 1].strip()
+def rule(where):
+    m = re.search(r"requires (.*?) \{", source(where))
+    return m[1] if m else where
+
+def listen(name, args):
+    with tempfile.TemporaryDirectory() as d:
+        out = f"{d}/out.wav"
+        files = [a for a in args if "=" not in a]
+        rest = [a for a in args if "=" in a]
+        name = known([name])[0]
+        tool(name, ["render", *files, out, *rest])
+        subprocess.run(["pw-play", out], check=True)
+
+# What there is to use.
+
+# The host layer's side of things, which no plugin touches.
+INNER_FILES = {"answer", "board", "depot", "engine", "session", "internal", "facts", "prove", "derive_params"}
+INNER = {"Board", "Depot", "Stage", "Engine", "Trial", "Call", "Desk", "Described", "Started", "Proven", "Ready", "Slot", "Entry"}
+INNER_NAMES = {"PRESET_ID", "ready_presets", "wrong_preset", "Preset.values", "prepared", "first_sounds", "derive_choice", "ROUND", "Link.of", "Link.close", "Link.take_edits", "Link.take_unsaved", "Block.new", "Block.hangs"}
+
+def public(package):
+    """Every public item a plugin can use: its file, name, whole text and documentation."""
+    for f in sorted((ROOT / package / "src").glob("*.blood")):
+        if f.stem in INNER_FILES or f.stem == "x11": continue
+        lines, doc = f.read_text().splitlines(), []
+        space = next(l.split()[1] for l in lines if l.startswith("namespace "))
+        for i, l in enumerate(lines):
+            if l.startswith("///"): doc.append(l[4:]); continue
+            if l.startswith("    ") or re.match(r"@(?!.*\) pub |inline(?:\(\w+\))? pub )", l): continue
+            l = re.sub(r"^@\w+(?:\([^)]*\))? (?=pub )", "", l)
+            if m := re.match(r"pub (?:linear )?(fn|struct|enum|trait|const|type) ([\w.]+)", l):
+                kind, name = m.groups()
+                text = [l]
+                if kind == "fn": text = [re.sub(r" (?:\{.*|= @.*)$", "", l)]
+                elif kind != "const" and l.count("{") > l.count("}"):
+                    for n in lines[i + 1:]:
+                        text.append(n)
+                        if n.startswith("}"): break
+                hidden = name.split(".")[0] in INNER or name in INNER_NAMES or any(d.startswith(("For a format", "For [[Engine]]")) for d in doc) or re.match(r"Ui\.(sync|take|wants|draw_|begin_frame|beat|resize)", name)
+                if not hidden: yield f.stem, f"{space}.{name}" if "." not in name or space != package else f"{package}.{name}", kind, [t for t in text if not t.strip().startswith("priv ")], doc
+            doc = []
+
+def api(args):
+    """`api` lists everything by name. `api Note` shows whatever has that in its name, with its fields and documentation."""
+    items = [(p, *x) for p in ("vst", "dsp", "panel") for x in public(p)]
+    if not args:
+        last = None
+        for package, file, name, kind, text, doc in items:
+            if (package, file) != last: print(f"\n{package}/src/{file}.blood"); last = package, file
+            first = re.split(r"(?<=[.:])\s", " ".join(doc).strip() + " ")[0].rstrip(":")
+            print(f"  {name:32} {first[:110]}")
+        print("\n`mise run api Note` shows the fields, signature and documentation of everything with Note in its name.")
+        return
+    word = args[0].lower()
+    found = [x for x in items if word in x[2].lower()]
+    # The very thing first, and then what else has it in its name.
+    found.sort(key=lambda x: x[2].lower().split(".")[-1] != word.split(".")[-1])
+    for _, _, name, kind, text, doc in found: print("".join(f"/// {d}\n" for d in doc) + f"// {name}\n" + "\n".join(text) + "\n")
+    # Fields, variants and a trait's functions.
+    inside = 0
+    for _, _, name, kind, text, _ in items:
+        doc = []
+        if any(name == x[2] for x in found): continue
+        for l in text[1:]:
+            t = l.strip()
+            if t.startswith("///"): doc.append("    " + t); continue
+            if (m := re.match(r"(?:pub |fn |@vst\.Choice\([^)]*\) )*(\w+)", t)) and word in m[1].lower():
+                print(f"// in {name}\n" + "".join(f"{d}\n" for d in doc) + "    " + re.sub(r" \{.*\}$", "", t) + "\n"); inside += 1
+            doc = []
+    if not found and not inside: die(f"nothing public has `{args[0]}` in its name. `mise run api` lists everything")
+
+# Starting a plugin.
+
+def new(args):
+    if not args or len(args) > 2 or args[1:] not in ([], ["effect"], ["instrument"]): die("usage: mise run new NAME [effect|instrument]")
+    name, kind = args[0], (args[1:] or ["effect"])[0]
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", name): die("a plugin's name is lower case: letters, digits and _, such as tape_echo")
+    if name in ("vst", "dsp", "panel", "studio", "std"): die(f"{name} is taken by the framework")
+    to = ROOT / "plugins" / name
+    if name in plugins() or to.exists(): die(f"{home(name)} already exists")
+    for f in (ROOT / "scripts/template" / kind).rglob("*.blood"): fill(f, to, name)
+    for f in (ROOT / "scripts/template/common").rglob("*.blood"): fill(f, to, name)
+    print(f"plugins/{name}/src/{name}.blood is where to start. Then:\n  mise run check {name}\n  mise run {'listen ' + name if kind == 'instrument' else 'listen ' + name + ' song.wav'}\n  mise run install {name}")
+
+def fill(f, to, name):
+    out = to / f.relative_to(f.parents[1] if f.parent.name == "src" else f.parent)
+    if f.stem == "plugin": out = out.with_stem(name)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(f.read_text().replace("my_plugin", name).replace("MyPlugin", title(name)).replace("My Plugin", " ".join(w.capitalize() for w in name.split("_"))))
+
+def main():
+    command, args = sys.argv[1], sys.argv[2:]
+    if command == "new": new(args)
+    elif command == "api": api(args)
+    elif command == "check": check(known(args) if args else [])
+    elif command == "test": test(known(args) if args else [])
+    elif command in ("build", "validate", "install"): {"build": build, "validate": validate, "install": install}[command](known(args))
+    elif not args: die(f"usage: mise run {command} PLUGIN. There are: {', '.join(plugins())}")
+    elif command == "listen": listen(args[0], args[1:])
+    elif command == "why":
+        code, text = tool(known(args[:1])[0], ["why"])
+        print(text)
+        sys.exit(code)
+    else: tool(known(args[:1])[0], [command, *args[1:]])
+
+main()

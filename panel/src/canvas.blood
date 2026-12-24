@@ -1,0 +1,412 @@
+/// Smooth shapes and text on a grid of pixels.
+///
+/// Every shape is a distance: a pixel is inked by how far it sits inside the edge, so everything is
+/// antialiased and looks right at any size. Coordinates are in points. A [[Canvas]] knows how many
+/// pixels a point is, and nothing drawn on it has to.
+namespace panel
+
+/// A color and how much of it: `hex(0xFF8800).fade(0.5)`.
+@derive(Copy)
+pub struct Color { red: f32, green: f32, blue: f32, pub alpha: f32 }
+
+pub fn hex(rgb: u32) -> Color {
+    Color { red: ((rgb >> 16) & 255).to_f32(), green: ((rgb >> 8) & 255).to_f32(), blue: (rgb & 255).to_f32(), alpha: 1.0 }
+}
+/// The same color, `alpha` times as strong.
+pub fn Color.fade(c: Color, alpha: f32) -> Color { Color { alpha: c.alpha * alpha, ..c } }
+/// Between two colors: 0 is `a` and 1 is `b`.
+pub fn Color.mix(a: Color, b: Color, t: f32) -> Color {
+    Color {
+        red: a.red + (b.red - a.red) * t, green: a.green + (b.green - a.green) * t
+        blue: a.blue + (b.blue - a.blue) * t, alpha: a.alpha + (b.alpha - a.alpha) * t
+    }
+}
+
+@derive(Copy)
+pub struct Point { pub x: f32, pub y: f32 }
+
+/// A rectangle to draw in, and the way to lay a panel out: cut pieces off it.
+///
+/// ```blood
+/// let area = ui.area().inset(16.0)
+/// let title = area.cut_top(32.0)
+/// for cell in area.columns(3) { ... }
+/// ```
+@derive(Copy)
+pub struct Rect { pub x: f32, pub y: f32, pub width: f32, pub height: f32 }
+
+pub fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect { Rect { x, y, width, height } }
+/// Takes `n` points off the top, and returns them.
+pub fn Rect.cut_top(mut r: Rect, n: f32) -> Rect {
+    let taken = Rect { height: n.min(r.height), ..r }
+    r = Rect { y: r.y + taken.height, height: r.height - taken.height, ..r }
+    taken
+}
+pub fn Rect.cut_bottom(mut r: Rect, n: f32) -> Rect {
+    let h = n.min(r.height)
+    r = Rect { height: r.height - h, ..r }
+    Rect { y: r.y + r.height, height: h, ..r }
+}
+pub fn Rect.cut_left(mut r: Rect, n: f32) -> Rect {
+    let taken = Rect { width: n.min(r.width), ..r }
+    r = Rect { x: r.x + taken.width, width: r.width - taken.width, ..r }
+    taken
+}
+pub fn Rect.cut_right(mut r: Rect, n: f32) -> Rect {
+    let w = n.min(r.width)
+    r = Rect { width: r.width - w, ..r }
+    Rect { x: r.x + r.width, width: w, ..r }
+}
+/// The rectangle with `n` points off every side.
+pub fn Rect.inset(r: Rect, n: f32) -> Rect {
+    Rect { x: r.x + n, y: r.y + n, width: (r.width - 2.0 * n).max(0.0), height: (r.height - 2.0 * n).max(0.0) }
+}
+/// `n` equal pieces, side by side.
+pub fn Rect.columns(r: Rect, n: u64) -> Vec<Rect> {
+    let w = r.width / n.to_f32()
+    [Rect { x: r.x + w * i.to_f32(), width: w, ..r } for i in 0..n]
+}
+/// `n` equal pieces, one above the other.
+pub fn Rect.rows(r: Rect, n: u64) -> Vec<Rect> {
+    let h = r.height / n.to_f32()
+    [Rect { y: r.y + h * i.to_f32(), height: h, ..r } for i in 0..n]
+}
+/// A rectangle of this size in the middle of `r`.
+pub fn Rect.middle(r: Rect, width: f32, height: f32) -> Rect {
+    Rect { x: r.x + (r.width - width) / 2.0, y: r.y + (r.height - height) / 2.0, width, height }
+}
+pub fn Rect.center(r: Rect) -> Point { Point { x: r.x + r.width / 2.0, y: r.y + r.height / 2.0 } }
+pub fn Rect.contains(r: Rect, p: Point) -> bool { p.x >= r.x && p.y >= r.y && p.x < r.x + r.width && p.y < r.y + r.height }
+
+/// Pixels, as `0x00RRGGBB`, row by row.
+pub struct Canvas {
+    pub pixels: Vec<u32>
+    pub width: u64
+    pub height: u64
+    /// Pixels in a point.
+    priv scale: f32
+    /// Where the point (0, 0) is, in pixels.
+    priv left: f32
+    priv top: f32
+}
+
+/// A canvas of `width` by `height` pixels that shows a drawing of `size` points, as large as fits.
+pub fn Canvas.new(width: u64, height: u64, size: Size) -> Canvas {
+    let scale = (width.to_f32() / size.width.to_f32()).min(height.to_f32() / size.height.to_f32()).max(0.01)
+    Canvas {
+        pixels: Vec.filled(width * height, 0), width, height, scale
+        left: (width.to_f32() - size.width.to_f32() * scale) / 2.0
+        top: (height.to_f32() - size.height.to_f32() * scale) / 2.0
+    }
+}
+/// The point under a pixel.
+pub fn Canvas.point_at(c: Canvas, x: f32, y: f32) -> Point { Point { x: (x - c.left) / c.scale, y: (y - c.top) / c.scale } }
+
+pub fn Canvas.clear(mut c: Canvas, color: Color) {
+    let word = pack(color)
+    for i in 0..c.pixels.len() { c.pixels[i] = word }
+}
+@inline priv fn pack(c: Color) -> u32 {
+    (c.red.clamp(0.0, 255.0).to_u32() << 16) | (c.green.clamp(0.0, 255.0).to_u32() << 8) | c.blue.clamp(0.0, 255.0).to_u32()
+}
+
+/// Lays `cover` (0 to 1) of `color` over pixel `i`.
+@inline
+priv fn Canvas.blend(mut c: Canvas, i: u64, color: Color, cover: f32) {
+    c.lay(i, Ink.of(color), cover)
+}
+/// A color in whole numbers, which are quicker to lay over pixels: each part is out of 255, and
+/// `alpha` out of 65536.
+@derive(Copy)
+priv struct Ink { word: u32, red: u32, green: u32, blue: u32, alpha: f32 }
+priv fn Ink.of(c: Color) -> Ink {
+    let word = pack(c)
+    Ink { word, red: (word >> 16) & 255, green: (word >> 8) & 255, blue: word & 255, alpha: c.alpha.clamp(0.0, 1.0) * 65536.0 }
+}
+@inline
+priv fn Canvas.lay(mut c: Canvas, i: u64, ink: Ink, cover: f32) { c.lay_part(i, ink, (cover * ink.alpha).to_u32()) }
+/// `a` is how much of it, out of 65536.
+@inline
+priv fn Canvas.lay_part(mut c: Canvas, i: u64, ink: Ink, a: u32) {
+    if a >= 65470 { c.pixels[i] = ink.word; return }
+    let keep = 65536 - a
+    let old = c.pixels[i]
+    // At most 255 * 65536 + 32768, which fits.
+    let r = (((old >> 16) & 255).wrapping_mul(keep)).wrapping_add(ink.red.wrapping_mul(a)).wrapping_add(32768) & 0xFF_0000
+    let g = ((((old >> 8) & 255).wrapping_mul(keep)).wrapping_add(ink.green.wrapping_mul(a)).wrapping_add(32768) >> 8) & 0xFF00
+    let b = ((old & 255).wrapping_mul(keep)).wrapping_add(ink.blue.wrapping_mul(a)).wrapping_add(32768) >> 16
+    c.pixels[i] = r | g | b
+}
+
+/// The pixels a shape can touch: its box, one pixel wider, cut to the canvas.
+@derive(Copy)
+priv struct Span { x0: u64, x1: u64, y0: u64, y1: u64 }
+priv fn Canvas.span(c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32) -> Span {
+    Span { x0: clip(x0 - 1.0, c.width), x1: clip(x1 + 2.0, c.width), y0: clip(y0 - 1.0, c.height), y1: clip(y1 + 2.0, c.height) }
+}
+priv fn clip(v: f32, limit: u64) -> u64 { if v.is_finite() { v.clamp(0.0, limit.to_f32()).to_u64() } else { 0 } }
+
+/// Inks every pixel of `s` by `inside`: how many pixels its middle is inside the shape's edge.
+@inline
+priv fn Canvas.ink(mut c: Canvas, s: Span, color: Color, inside: (f32, f32) -> f32) {
+    let ink = Ink.of(color)
+    for y in s.y0..s.y1 {
+        let py = y.to_f32() + 0.5
+        let row = y * c.width
+        for x in s.x0..s.x1 {
+            let cover = (inside(x.to_f32() + 0.5, py) + 0.5).clamp(0.0, 1.0)
+            if cover > 0.0 { c.lay(row + x, ink, cover) }
+        }
+    }
+}
+
+/// A filled rectangle with corners of `radius`.
+pub fn Canvas.fill(mut c: Canvas, r: Rect, radius: f32, color: Color) {
+    let k = c.scale
+    let (hw, hh) = (r.width * k / 2.0, r.height * k / 2.0)
+    let (cx, cy) = (c.left + r.x * k + hw, c.top + r.y * k + hh)
+    let round = (radius * k).min(hw).min(hh)
+    let s = c.span(cx - hw, cy - hh, cx + hw, cy + hh)
+    // The middle has no edges to smooth, and is most of it: in each row, the pixels that are clear
+    // of the sides, and of the round corners where there are any.
+    let ink = Ink.of(color)
+    let parts: [u32; 8] = [0; 8]
+    let known = false
+    for y in s.y0..s.y1 {
+        let py = y.to_f32() + 0.5
+        let deep = hh - (py - cy).abs()
+        let side = if deep < round + 1.0 { round } else { 0.0 }
+        let x0 = clip((cx - hw + side).ceil() + 1.0, c.width)
+        let x1 = if deep < 1.0 { x0 } else { std.num.max(clip((cx + hw - side).floor() - 1.0, c.width), x0) }
+        if side == 0.0 && deep >= 1.0 {
+            // Clear of the corners only the sides have edges, a pixel or two each, and they are the
+            // same in every such row.
+            if !known {
+                known = true
+                for k in 0..8 {
+                    let x = if k < 4 { x0 + k } else { x1 + k }
+                    if x < 4 || (k >= 4 && x - 4 >= s.x1) || (k < 4 && x - 4 >= x0) { continue }
+                    parts[k] = ((hw - (x.to_f32() - 3.5 - cx).abs() + 0.5).clamp(0.0, 1.0) * ink.alpha).to_u32()
+                }
+            }
+            let row = y * c.width
+            for k in 0..4 { if parts[k] > 0 { c.lay_part(row + x0 + k - 4, ink, parts[k]) } }
+            if x1 > x0 { c.flat(row + x0, row + x1, color) }
+            for k in 4..8 { if parts[k] > 0 { c.lay_part(row + x1 + k - 4, ink, parts[k]) } }
+            continue
+        }
+        c.ink(Span { x1: x0, y0: y, y1: y + 1, ..s }, color) { x, y => box_inside(x - cx, y - cy, hw, hh, round) }
+        c.flat(y * c.width + x0, y * c.width + x1, color)
+        c.ink(Span { x0: x1, y0: y, y1: y + 1, ..s }, color) { x, y => box_inside(x - cx, y - cy, hw, hh, round) }
+    }
+}
+/// Lays `color` over a stretch of whole pixels.
+priv fn Canvas.flat(mut c: Canvas, from: u64, to: u64, color: Color) {
+    if color.alpha >= 0.999 {
+        let word = pack(color)
+        let row = c.pixels.items.slice_mut(from, to)
+        for i in 0..row.len() { row[i] = word }
+    } else {
+        // In whole numbers, 65536 being all of it, which the processor does eight pixels at a time.
+        let part = color.alpha.max(0.0) * 65536.0
+        let keep = 65536 - part.to_u32()
+        let (red, green, blue) = ((color.red.clamp(0.0, 255.0) * part).to_u32() + 32768, (color.green.clamp(0.0, 255.0) * part).to_u32() + 32768, (color.blue.clamp(0.0, 255.0) * part).to_u32() + 32768)
+        let row = c.pixels.items.slice_mut(from, to)
+        for i in 0..row.len() {
+            let old = row[i]
+            let r = (((old >> 16) & 255).wrapping_mul(keep)).wrapping_add(red) & 0xFF_0000
+            let g = ((((old >> 8) & 255).wrapping_mul(keep)).wrapping_add(green) >> 8) & 0xFF00
+            let b = ((old & 255).wrapping_mul(keep)).wrapping_add(blue) >> 16
+            row[i] = r | g | b
+        }
+    }
+}
+/// The outline of [[Canvas.fill]], drawn `thickness` wide inside the edge.
+pub fn Canvas.stroke(mut c: Canvas, r: Rect, radius: f32, thickness: f32, color: Color) {
+    let k = c.scale
+    let (hw, hh) = (r.width * k / 2.0, r.height * k / 2.0)
+    let (cx, cy) = (c.left + r.x * k + hw, c.top + r.y * k + hh)
+    let round = (radius * k).min(hw).min(hh)
+    let t = thickness * k
+    let s = c.span(cx - hw, cy - hh, cx + hw, cy + hh)
+    c.ink(s, color) { x, y =>
+        let d = box_inside(x - cx, y - cy, hw, hh, round)
+        d.min(t - d)
+    }
+}
+@inline priv fn box_inside(dx: f32, dy: f32, hw: f32, hh: f32, round: f32) -> f32 {
+    let qx = dx.abs() - hw + round
+    let qy = dy.abs() - hh + round
+    if qx <= 0.0 || qy <= 0.0 { round - qx.max(qy) } else { round - (qx * qx + qy * qy).sqrt() }
+}
+
+pub fn Canvas.disc(mut c: Canvas, at: Point, radius: f32, color: Color) {
+    let k = c.scale
+    let (cx, cy, r) = (c.left + at.x * k, c.top + at.y * k, radius * k)
+    let s = c.span(cx - r, cy - r, cx + r, cy + r)
+    c.ink(s, color) { x, y => r - ((x - cx) * (x - cx) + (y - cy) * (y - cy)).sqrt() }
+}
+
+/// Part of a ring, with round ends. Angles are in turns, clockwise from the top: 0.25 is three
+/// o'clock. `from` is less than `to`.
+pub fn Canvas.arc(mut c: Canvas, at: Point, radius: f32, thickness: f32, from: f32, to: f32, color: Color) {
+    let k = c.scale
+    let (cx, cy, r, half) = (c.left + at.x * k, c.top + at.y * k, radius * k, thickness * k / 2.0)
+    let a = point_on(from)
+    let b = point_on(to)
+    let length = to - from
+    // Which side of the lines to its two ends a point is on says whether it's in the part that is
+    // drawn. Up to half a turn it's between them, and past that it's not in the rest.
+    let short = length <= 0.5
+    let s = c.span(cx - r - half, cy - r - half, cx + r + half, cy + r + half)
+    c.ink(s, color) { x, y =>
+        let (dx, dy) = (x - cx, y - cy)
+        let d = (dx * dx + dy * dy).sqrt()
+        let ring = half - (d - r).abs()
+        if ring < -1.0 { ring } else {
+            let past_a = a.x * dy - a.y * dx >= 0.0
+            let before_b = dx * b.y - dy * b.x >= 0.0
+            if length >= 1.0 || (if short { past_a && before_b } else { past_a || before_b }) { ring } else {
+                half - near(dx, dy, a.x * r, a.y * r).min(near(dx, dy, b.x * r, b.y * r))
+            }
+        }
+    }
+}
+/// The point one step from the middle in the direction `turn`.
+pub fn point_on(turn: f32) -> Point { Point { x: (turn * std.f32.TAU).sin(), y: -(turn * std.f32.TAU).cos() } }
+@inline priv fn near(x: f32, y: f32, px: f32, py: f32) -> f32 { ((x - px) * (x - px) + (y - py) * (y - py)).sqrt() }
+
+/// A line with round ends.
+pub fn Canvas.line(mut c: Canvas, from: Point, to: Point, thickness: f32, color: Color) {
+    let k = c.scale
+    let (ax, ay, bx, by) = (c.left + from.x * k, c.top + from.y * k, c.left + to.x * k, c.top + to.y * k)
+    let half = thickness * k / 2.0
+    let (dx, dy) = (bx - ax, by - ay)
+    let long = (dx * dx + dy * dy).max(0.0001)
+    let s = c.span(ax.min(bx) - half, ay.min(by) - half, ax.max(bx) + half, ay.max(by) + half)
+    c.ink(s, color) { x, y =>
+        let t = (((x - ax) * dx + (y - ay) * dy) / long).clamp(0.0, 1.0)
+        half - near(x, y, ax + dx * t, ay + dy * t)
+    }
+}
+
+/// The curve `y = f(x)`, both from 0 to 1 across `r`, with `y` going up.
+pub fn Canvas.curve(mut c: Canvas, r: Rect, thickness: f32, color: Color, f: (f32) -> f32) {
+    let k = c.scale
+    let half = thickness * k / 2.0
+    let (x0, y0, w, h) = (c.left + r.x * k, c.top + r.y * k, r.width * k, r.height * k)
+    let s = c.span(x0, y0, x0 + w, y0 + h)
+    if s.x1 <= s.x0 { return }
+    // Its height at every pixel's edge, and a few more on either side: a line is as wide as it is
+    // tall, so where it's steep it reaches into the columns beside it.
+    let side = half.ceil().to_u64() + 1
+    let first = s.x0.to_f32() - side.to_f32()
+    let ys = [y0 + h * (1.0 - f(((first + i.to_f32() - x0) / w).clamp(0.0, 1.0)).clamp(0.0, 1.0)) for i in 0..s.x1 - s.x0 + 2 * side + 1]
+    for x in s.x0..s.x1 {
+        let px = x.to_f32() + 0.5
+        if px < x0 || px > x0 + w { continue }
+        let k = x - s.x0
+        let (top, bottom) = (ys[k], ys[k])
+        for y in ys[k..k + 2 * side + 2] { top = top.min(y); bottom = bottom.max(y) }
+        let tall = c.span(px, top - half - 1.0, px, bottom + half + 1.0)
+        for y in tall.y0..tall.y1 {
+            let py = y.to_f32() + 0.5
+            // How far it is to the nearest of the little lines around here.
+            let away: f32 = 1.0e9
+            for n in k..k + 2 * side + 1 {
+                let (ax, a, b) = (first + n.to_f32(), ys[n], ys[n + 1])
+                let t = (((px - ax) + (py - a) * (b - a)) / (1.0 + (b - a) * (b - a))).clamp(0.0, 1.0)
+                away = away.min(near(px, py, ax + t, a + (b - a) * t))
+            }
+            let cover = (half - away + 0.5).clamp(0.0, 1.0)
+            if cover > 0.0 { c.blend(y * c.width + x, color, cover) }
+        }
+    }
+}
+
+// Text.
+
+priv fn glyph(code: u32) -> Glyph {
+    if code >= 32 && code < 127 { return GLYPHS[(code - 32).to_u64()] }
+    for g in GLYPHS { if g.code == code { return g } }
+    // A question mark.
+    GLYPHS[31]
+}
+
+/// How wide `text` is at `size` points.
+pub fn text_width(text: str, size: f32) -> f32 {
+    let w: f32 = 0.0
+    for ch in text.chars() { w += glyph(ch).advance * size }
+    w
+}
+
+/// Writes `text` with its left end and baseline at `at`.
+pub fn Canvas.text(mut c: Canvas, at: Point, size: f32, color: Color, text: str) {
+    let k = c.scale
+    let em = size * k
+    // Pixels of the field to one pixel here.
+    let step = FONT_EM / em
+    let pen = c.left + at.x * k
+    let top = c.top + at.y * k - FONT_ASCENT * em - FONT_PAD / step
+    let bottom = top + FONT_ROWS.to_f32() / step
+    // How far the field reaches either side of an edge.
+    let reach = 2.0 * FONT_PAD / step
+    for ch in text.chars() {
+        let g = glyph(ch)
+        if g.cols > 0 {
+            let left = pen + g.left * em - FONT_PAD / step
+            let s = c.span(left, top, left + g.cols.to_f32() / step, bottom)
+            c.ink(s, color) { x, y => (field_at(g, (x - left) * step - 0.5, (y - top) * step - 0.5) / 63.0 - 0.5) * reach }
+        }
+        pen += g.advance * em
+    }
+}
+/// The field between its four nearest points.
+priv fn field_at(g: Glyph, x: f32, y: f32) -> f32 {
+    let (fx, fy) = (x.clamp(0.0, (g.cols - 1).to_f32()), y.clamp(0.0, (FONT_ROWS - 1).to_f32()))
+    if x < -1.0 || y < -1.0 || x > g.cols.to_f32() || y > FONT_ROWS.to_f32() { return 0.0 }
+    let (x0, y0) = (fx.to_u64(), fy.to_u64())
+    let (x1, y1) = (std.num.min(x0 + 1, g.cols - 1), std.num.min(y0 + 1, FONT_ROWS - 1))
+    let (tx, ty) = (fx - x0.to_f32(), fy - y0.to_f32())
+    let a = field(g, x0, y0) * (1.0 - tx) + field(g, x1, y0) * tx
+    let b = field(g, x0, y1) * (1.0 - tx) + field(g, x1, y1) * tx
+    a * (1.0 - ty) + b * ty
+}
+@inline priv fn field(g: Glyph, x: u64, y: u64) -> f32 { (FIELD.byte(g.at + y * g.cols + x) - 48).to_f32() }
+
+/// A copy of the canvas.
+pub fn Canvas.clone_pixels(c: Canvas) -> Canvas {
+    Canvas { pixels: c.pixels.clone(), width: c.width, height: c.height, scale: c.scale, left: c.left, top: c.top }
+}
+
+/// The canvas as a PNG file.
+pub fn Canvas.png(c: Canvas) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(c.pixels.len() * 3 + 1024)
+    out.push_bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(c.width.to_u32())
+    head.push_u32_be(c.height.to_u32())
+    head.push_bytes([8, 2, 0, 0, 0])
+    png_chunk(mut out, "IHDR", head)
+    let raw = std.bytes.Bytes.with_capacity(c.pixels.len() * 3 + c.height)
+    for y in 0..c.height {
+        raw.push_byte(0)
+        for x in 0..c.width { let p = c.pixels[y * c.width + x]; raw.push_bytes([((p >> 16) & 255).to_u8(), ((p >> 8) & 255).to_u8(), (p & 255).to_u8()]) }
+    }
+    png_chunk(mut out, "IDAT", std.bytes.Bytes.from_vec(std.compress.deflate.deflate_zlib(raw.view_of())))
+    png_chunk(mut out, "IEND", std.bytes.Bytes.new())
+    out
+}
+priv fn png_chunk(mut out: std.bytes.Bytes, kind: str, data: std.bytes.Bytes) {
+    out.push_u32_be(data.len().to_u32())
+    let body = std.bytes.Bytes.with_capacity(data.len() + 4)
+    body.push_str(kind)
+    body.push_bytes(data.view_of())
+    out.push_bytes(body.view_of())
+    let crc: u32 = 0xFFFF_FFFF
+    for x in body.view_of() {
+        crc = crc ^ x.to_u32()
+        for _ in 0..8 { crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 } }
+    }
+    out.push_u32_be(~crc)
+}

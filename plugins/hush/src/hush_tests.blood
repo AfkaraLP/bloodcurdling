@@ -1,0 +1,36 @@
+namespace hush
+
+priv fn noisy(seed: u64) -> f32 { vst.noise(seed) * 0.02 }
+
+test "it learns a noise, and takes it out" {
+    let r = vst.Rehearsal.new<Hush, Params>(48000.0, 1)
+    r.set(Params.Id.Learn, 1.0)
+    let _ = r.play(48000) { i, _ => noisy(i) }
+    r.set(Params.Id.Learn, 0.0)
+    assert r.kept(60) > -80.0
+    let _ = r.play(24000) { i, _ => noisy(i + 50_000) }
+    let left = vst.loudness(r.play(24000) { i, _ => noisy(i + 90_000) }[0])
+    assert left < 0.25 * 0.02 * 0.577
+}
+test "a tone gets through what it learned" {
+    let r = vst.Rehearsal.new<Hush, Params>(48000.0, 1)
+    r.set(Params.Id.Learn, 1.0)
+    let _ = r.play(48000) { i, _ => noisy(i) }
+    r.set(Params.Id.Learn, 0.0)
+    let _ = r.play(24000) { i, _ => 0.3 * dsp.sine((i % 48).to_f32() / 48.0) }
+    let out = r.play(4800) { i, _ => 0.3 * dsp.sine((i % 48).to_f32() / 48.0) }
+    assert (vst.peak(out[0]) - 0.3).abs() < 0.01
+}
+test "drawing on the graph changes the profile" {
+    let ui = panel.Ui.new(vst.Params.specs<Params>(), panel.Panel.size<Face>(), 680, 380)
+    let face = panel.Panel.new<Face>()
+    ui.sync_kept(vst.Plugin.info<Hush>().keeps, vst.first_kept<Hush, Params>())
+    ui.begin_frame()
+    ui.mouse_at(340.0, 60.0)
+    ui.press(false)
+    panel.Panel.draw(mut face, mut ui)
+    let edits = ui.end_frame()
+    let kept: u64 = 0
+    for e in edits { if e is .Keep { .. } { kept += 1 } }
+    assert kept == 1
+}

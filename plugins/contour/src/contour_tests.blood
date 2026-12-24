@@ -1,0 +1,55 @@
+namespace contour
+
+priv fn level(mut r: vst.Rehearsal<Contour, Params>, hz: f32, side: f32) -> f32 {
+    let _ = r.play(24000) { i, c => 0.1 * dsp.sine(vst.nth(i.to_i64(), 48000).to_f32() * hz / 48000.0 % 1.0) * (if c == 1 { side } else { 1.0 }) }
+    let out = r.play(24000) { i, c => 0.1 * dsp.sine(vst.nth(i.to_i64(), 48000).to_f32() * hz / 48000.0 % 1.0) * (if c == 1 { side } else { 1.0 }) }
+    dsp.decibels(vst.peak(out[0]) / 0.1)
+}
+priv fn fresh() -> vst.Rehearsal<Contour, Params> { vst.Rehearsal.new<Contour, Params>(48000.0, 2) }
+
+test "a bell does what it says, where it says" {
+    let r = fresh()
+    r.set(id(3, .Gain), 12.0)
+    r.set(id(3, .Freq), 1000.0)
+    assert (level(mut r, 1000.0, 1.0) - 12.0).abs() < 0.2
+    assert level(mut r, 60.0, 1.0).abs() < 0.5
+}
+test "a band on the sides leaves a mono sound alone" {
+    let r = fresh()
+    r.set(id(3, .Gain), 12.0)
+    r.set(id(3, .Freq), 1000.0)
+    r.set(id(3, .Place), 2.0)
+    assert level(mut r, 1000.0, 1.0).abs() < 0.1
+    assert (level(mut r, 1000.0, -1.0) - 12.0).abs() < 0.2
+}
+test "a loud band moves by its range, a quiet one does not" {
+    let r = fresh()
+    r.set(id(3, .Freq), 1000.0)
+    r.set(id(3, .Range), -12.0)
+    r.set(id(3, .Threshold), -40.0)
+    r.set(Params.Id.Release, 2.0)
+    let loud = level(mut r, 1000.0, 1.0)
+    assert (loud + 12.0).abs() < 0.5
+    r.set(id(3, .Threshold), 0.0)
+    assert level(mut r, 1000.0, 1.0).abs() < 0.2
+}
+test "the spectrum shows a tone at its height" {
+    let r = fresh()
+    let _ = level(mut r, 1000.0, 1.0)
+    let most = -200.0f32
+    for c in 0..COLUMNS { most = most.max(r.meter_at(c)) }
+    assert (most + 20.0).abs() < 1.5
+}
+test "a kick on the sidechain ducks a band, and only while it sounds" {
+    let r = fresh()
+    r.set(id(3, .Freq), 1000.0)
+    r.set(id(3, .Q), 0.5)
+    r.set(id(3, .Range), -24.0)
+    r.set(id(3, .Threshold), -50.0)
+    r.set(Params.Id.Sidechain, 1.0)
+    let tone = [0.1 * dsp.sine((i % 48).to_f32() / 48.0) for i in 0..48]
+    let before = r.play_with_side(24000, { i, c => tone[i % 48] }) { i, c => 0.0 }
+    let during = r.play_with_side(24000, { i, c => tone[i % 48] }) { i, c => 5.0 * tone[i % 48] }
+    assert (dsp.decibels(vst.peak(before[0][12000 .. 24000])) + 20.0).abs() < 0.2
+    assert (dsp.decibels(vst.peak(during[0][12000 .. 24000])) + 44.0).abs() < 1.0
+}

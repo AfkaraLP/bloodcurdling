@@ -1,0 +1,196 @@
+/// Strider: holds a chord and walks through it in time with the song, on a grid of sixteen steps
+/// that each have their own loudness, length and shift.
+namespace strider
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Swing = f32 where self >= 0.0 && self <= 0.75
+pub type Gate = f32 where self >= 0.05 && self <= 1.5
+/// In whole semitones, really, but a whole-number parameter can't go below 0. `process` rounds it.
+pub type Shift = f32 where self >= -12.0 && self <= 12.0
+pub type Octaves = u32 where self >= 1 && self <= 4
+pub type Steps = u32 where self >= 1 && self <= 16
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Order { Up, Down, @vst.Choice(name: "Up & Down") UpDown, Played, Random, Chord }
+
+@derive(Copy, vst.Params)
+pub struct Step {
+    on: bool = true
+    @vst.Params(default: "80 %")
+    level: Percent
+    @vst.Params(default: "0 st")
+    shift: Shift
+}
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    rate: vst.Length = .Sixteenth
+    order: Order = .Up
+    octaves: Octaves = Octaves(2)
+    @vst.Params(default: "0 %")
+    swing: Swing
+    @vst.Params(default: "60 %")
+    gate: Gate
+    /// Keeps going after the keys come up, until new ones go down.
+    latch: bool = false
+    length: Steps = Steps(16)
+    steps: [Step; 16]
+}
+
+@derive(Copy, vst.Choice)
+pub enum Meter { Step, Held }
+
+@derive(Copy) priv struct Key { note: u8, velocity: f32 }
+priv const MOST: u64 = 32
+
+@derive(vst.Prove)
+pub struct Strider {
+    params: Params
+    /// In the order they were played.
+    keys: Vec<Key>
+    /// How many of them are really down. With the latch on, the rest play on until a new chord.
+    down: u64
+    dice: dsp.Noise
+    /// How many notes have been played since the chord began.
+    walked: u64
+}
+
+/// The key at `place` if they were sorted from low to high.
+priv fn Strider.sorted(s: Strider, place: u64) -> Key {
+    for k in s.keys {
+        let below: u64 = 0
+        for other in s.keys { if other.note < k.note { below += 1 } }
+        if below == place { return k }
+    }
+    s.keys[0]
+}
+
+/// Which note comes at `walked`, and how loud it was played.
+priv fn Strider.pick(mut s: Strider, walked: u64) -> Key {
+    let n = s.keys.len()
+    let octaves = s.params.octaves.to_u64()
+    let all = n * octaves
+    let at = match s.params.order {
+        .Up | .Played | .Chord => walked % all
+        .Down => all - 1 - walked % all
+        .UpDown => {
+            let round = std.num.max(2 * all - 2, 1)
+            let i = walked % round
+            if i < all { i } else { round - i }
+        }
+        .Random => std.num.min(((s.dice.next() * 0.5 + 0.5) * all.to_f32()).to_u64(), all - 1)
+    }
+    let key = if s.params.order == .Played { s.keys[at % n] } else { s.sorted(at % n) }
+    Key { note: std.num.min(key.note.to_u64() + 12 * (at / n), 127).to_u8(), velocity: key.velocity }
+}
+
+/// Plays what's on step `place` of the pattern.
+priv fn Strider.step(mut s: Strider, mut io: vst.Block, place: u64) {
+    let p = s.params
+    io.meter(Meter.Step, place.to_f32())
+    let step = p.steps[place]
+    if !step.on || s.keys.len() == 0 { return }
+    let lasts = io.frames_in(p.rate.beats() * p.gate.to_f64())
+    for _ in 0..(if p.order == .Chord { s.keys.len() } else { 1 }) {
+        let walked = s.walked
+        let key = s.pick(walked)
+        s.walked += 1
+        let note = std.num.clamp(key.note.to_i32() + step.shift.round().to_i32(), 0, 127).to_u8()
+        if step.level > 0.0 { io.play(0, vst.Note { note, velocity: key.velocity * step.level, lasts }) }
+    }
+}
+
+impl vst.Plugin<Params> for Strider {
+    fn info() -> vst.Info { vst.Info { name: "Strider", vendor: "Tryout Audio", takes_notes: true, sends_notes: true } }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        Strider {
+            params, keys: Vec.with_capacity(MOST), down: 0, dice: dsp.Noise.new(7), walked: 0
+        }
+    }
+
+    /// Also while the song is stopped, starting with the chord.
+    fn grid(plugin: Self) -> Option<vst.Grid> {
+        if plugin.keys.len() == 0 { .None } else { .Some(vst.Grid { beats: plugin.params.rate.beats(), swing: plugin.params.swing, always: true }) }
+    }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        match event {
+            .NoteOn { note, velocity, .. } => {
+                if plugin.down == 0 {
+                    plugin.keys.clear()
+                    plugin.walked = 0
+                }
+                plugin.down += 1
+                for k in plugin.keys { if k.note == note { return } }
+                if plugin.keys.len() < MOST { plugin.keys.push(Key { note, velocity }) }
+            }
+            .NoteOff { note, .. } => {
+                if plugin.down > 0 { plugin.down -= 1 }
+                if plugin.params.latch { return }
+                let kept: u64 = 0
+                for i in 0..plugin.keys.len() {
+                    if plugin.keys[i].note != note { plugin.keys[kept] = plugin.keys[i]; kept += 1 }
+                }
+                while plugin.keys.len() > kept { let _ = plugin.keys.pop() ?? break }
+            }
+            .Step { number, .. } => plugin.step(mut io, vst.nth(number, plugin.params.length.to_u64()))
+            _ => {}
+        }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        if !plugin.params.latch && plugin.down == 0 { plugin.keys.clear() }
+        io.meter(Meter.Held, plugin.keys.len().to_f32())
+    }
+}
+
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 720, height: 340 } }
+    fn new() -> Self { Face {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0x57D9C7)
+        let area = ui.area().inset(12.0)
+        let head = area.cut_top(26.0)
+        ui.text(head, 16.0, .Left, ui.theme.text, "Strider")
+        ui.text(head, 11.0, .Right, ui.theme.dim, "Drag for loudness, the row below shifts, the lights switch")
+        let grid = area.cut_top(190.0)
+        ui.card(grid)
+        let length = ui.value(Params.Id.Length).to_u64()
+        let now = ui.level(Meter.Step).to_u64()
+        let cells = grid.inset(6.0).columns(16)
+        for i in 0..16 {
+            let c = cells[i].inset(2.0)
+            let faded: f32 = if i < length { 1.0 } else { 0.3 }
+            let (on, level, shift) = (vst.at(Params.Id.Steps, i, Step.Id.On), vst.at(Params.Id.Steps, i, Step.Id.Level), vst.at(Params.Id.Steps, i, Step.Id.Shift))
+            let light = c.cut_bottom(14.0)
+            let move_ = c.cut_bottom(40.0)
+            let lit = ui.value(on) > 0.5
+            if ui.clicked_nth("light", i, light) { ui.set(on, if lit { 0.0 } else { 1.0 }) }
+            ui.canvas.disc(light.center(), 4.0, if lit { ui.theme.accent.fade(faded) } else { ui.theme.track })
+            if ui.drag_nth("level", i, c) is .Some(d) { ui.change(level, d, d.y) }
+            ui.canvas.fill(c, 4.0, ui.theme.track.fade(if i == now { 0.9 } else { 0.4 }))
+            let h = c.height * ui.value(level)
+            ui.canvas.fill(panel.rect(c.x, c.y + c.height - h, c.width, h), 4.0, ui.theme.accent.fade(faded * (if lit { 1.0 } else { 0.25 })))
+            if ui.drag_nth("shift", i, move_) is .Some(d) { ui.change(shift, d, (d.y * 24.0 - 12.0).round()) }
+            let mid = move_.center().y
+            let y = mid - ui.value(shift) / 12.0 * (move_.height / 2.0 - 6.0)
+            ui.canvas.line(panel.Point { x: move_.x + 2.0, y: mid }, panel.Point { x: move_.x + move_.width - 2.0, y: mid }, 1.0, ui.theme.track)
+            ui.canvas.fill(panel.rect(move_.x + 4.0, y - 2.5, move_.width - 8.0, 5.0), 2.0, ui.theme.text.fade(faded))
+        }
+        let _ = area.cut_top(8.0)
+        ui.card(area)
+        let row = area.inset(6.0)
+        let lists = row.cut_left(190.0).inset(4.0).rows(2)
+        ui.menu(lists[0], Params.Id.Rate)
+        ui.menu(lists[1], Params.Id.Order)
+        let k = row.columns(5)
+        ui.knob(k[0].inset(4.0), Params.Id.Octaves)
+        ui.knob(k[1].inset(4.0), Params.Id.Swing)
+        ui.knob(k[2].inset(4.0), Params.Id.Gate)
+        ui.knob(k[3].inset(4.0), Params.Id.Length)
+        ui.toggle(k[4].inset(8.0), Params.Id.Latch)
+    }
+}

@@ -1,0 +1,383 @@
+/// Chapel: a convolution reverb. Pick a recording of a room, or have it work one out.
+///
+/// `prepare` makes the room in the background and stores it as frequencies, cut into pieces of
+/// [[PIECE]] frames. While playing, every piece is multiplied with what was heard that long ago, and
+/// the work is spread evenly over the frames in between.
+namespace chapel
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Seconds = f32 where self >= 0.1 && self <= 6.0
+pub type Wait = f32 where self >= 0.0 && self <= 0.25
+pub type Stretch = f32 where self >= 0.25 && self <= 2.0
+pub type Low = f32 where self >= 20.0 && self <= 1000.0
+pub type High = f32 where self >= 1000.0 && self <= 20_000.0
+pub type Level = f32 where self >= -40.0 && self <= 12.0
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Room { Chapel, Plate, Spring, Swell }
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    /// What to work out when there's no file.
+    room: Room = .Chapel
+    /// How long until it's 60 dB down. A file longer than this fades out sooner.
+    @vst.Params(default: "2.2 s", curve: .Log)
+    decay: Seconds
+    @vst.Params(default: "100 %", curve: .Log)
+    size: Stretch
+    @vst.Params(default: "10 ms")
+    wait: Wait
+    reverse: bool = false
+    @vst.Params(default: "120 Hz", curve: .Log)
+    low_cut: Low
+    @vst.Params(default: "9 kHz", curve: .Log)
+    high_cut: High
+    @vst.Params(default: "100 %")
+    width: Percent
+    @vst.Params(default: "0 dB")
+    level: Level
+    @vst.Params(default: "30 %")
+    mix: Percent
+}
+@derive(Copy, vst.Choice)
+pub enum Meter { Dry, Wet }
+
+/// Frames in a piece, which is how late it all is.
+priv const PIECE: u64 = 256
+/// Frequencies in a piece, rounded up to whole groups of eight.
+priv const ROW: u64 = 264
+priv const GROUPS: u64 = 33
+/// A frequency has two parts, and `Sound` is a list of numbers.
+priv const SPAN: u64 = 2 * ROW
+priv const LONGEST: f32 = 6.0
+
+// The room.
+
+/// What `prepare` depends on, to notice when it has to run again.
+@derive(Copy, Eq)
+priv struct Plan { room: Room, decay: f32, size: f32, wait: f32, reverse: bool }
+priv fn Params.plan(p: Params) -> Plan { Plan { room: p.room, decay: p.decay, size: p.size, wait: p.wait, reverse: p.reverse } }
+
+/// Between samples, with a curve through four of them.
+priv fn between(xs: [f32], at: f64) -> f32 {
+    let i = at.to_u64()
+    let t = (at - i.to_f64()).to_f32()
+    let n = xs.len()
+    let a = if i > 0 && i - 1 < n { xs[i - 1] } else { 0.0 }
+    let b = if i < n { xs[i] } else { 0.0 }
+    let c = if i + 1 < n { xs[i + 1] } else { 0.0 }
+    let d = if i + 2 < n { xs[i + 2] } else { 0.0 }
+    b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+}
+
+/// One side of a room that nobody recorded.
+priv fn made_up(p: Params, rate: f32, ch: u64) -> Vec<f32> {
+    let n = ((p.decay * 1.1).min(LONGEST) * rate).to_u64()
+    let fall = -10.0 / (p.decay * rate)
+    let hiss = dsp.Noise.new(11 + ch)
+    match p.room {
+        .Chapel => {
+            // Walls first, and then everything at once, duller the longer it takes.
+            let dull = dsp.Gentle.new(12_000.0, rate)
+            let out: Vec<f32> = Vec.with_capacity(n)
+            let rise = 0.03 * p.size * rate
+            for i in 0..n {
+                let t = i.to_f32()
+                if i % 64 == 0 { dull.set(1200.0 + 11_000.0 * dsp.exp2(-6.0 * t / (p.decay * rate)), rate) }
+                out.push(dull.low(hiss.next()) * dsp.exp2(fall * t) * (t / rise).min(1.0) * 0.3)
+            }
+            for k in 0..14 {
+                let at = ((0.004 + 0.07 * p.size * (k.to_f32() / 14.0 + 0.05 * vst.noise(k * 2 + ch))) * rate).to_u64()
+                if at < n { out[at] += dsp.exp2(-0.25 * k.to_f32()) * if vst.noise(k * 7 + ch) > 0.0 { 1.0 } else { -1.0 } }
+            }
+            out
+        }
+        .Plate => {
+            let thin = dsp.Gentle.new(300.0, rate)
+            [thin.high(hiss.next()) * dsp.exp2(fall * i.to_f32()) * 0.4 for i in 0..n]
+        }
+        .Spring => {
+            // A click through a long row of all-passes comes out as a chirp, and bounces.
+            let out: Vec<f32> = Vec.filled(n, 0.0)
+            let chirp: Vec<f32> = [if i == 0 { 1.0 } else { 0.0 } for i in 0..(0.25 * rate).to_u64()]
+            for k in 0..60 {
+                let turn = dsp.Filter.new(dsp.all_pass(1400.0 + 20.0 * k.to_f32() + 90.0 * ch.to_f32(), 0.6, rate))
+                for i in 0..chirp.len() { chirp[i] = turn.next(chirp[i]) }
+            }
+            let trip = ((0.036 + 0.004 * ch.to_f32()) * p.size * rate).to_u64()
+            let start: u64 = 0
+            let gain: f32 = 1.0
+            while start < n {
+                for i in 0..std.num.min(chirp.len(), n - start) { out[start + i] += chirp[i] * gain }
+                gain = -dsp.exp2(fall * start.to_f32()) * 0.8
+                start += trip
+            }
+            out
+        }
+        .Swell => [hiss.next() * dsp.exp2(-10.0 * (1.0 - i.to_f32() / n.to_f32())) * ((n - i).to_f32() / 400.0).min(1.0) * 0.4 for i in 0..n]
+    }
+}
+
+/// One side of a file, at our rate, stretched and faded.
+priv fn recorded(s: vst.Sound, p: Params, rate: f32, ch: u64) -> Vec<f32> {
+    if s.is_empty() { return [0.0] }
+    let step = s.rate.to_f64() / rate.to_f64() / p.size.to_f64()
+    let xs = s.channel(std.num.min(ch, s.channels - 1))
+    let n = std.num.min((xs.len().to_f64() / step).to_u64(), (LONGEST * rate).to_u64())
+    [between(xs, i.to_f64() * step) * dsp.exp2(-10.0 * i.to_f32() / (p.decay * rate)) for i in 0..n]
+}
+
+/// The room as frequencies: for each piece the first parts, and then the second ones.
+priv fn as_pieces(ir: Vec<f32>, gain: f32) -> Vec<f32> {
+    let count = std.num.max((ir.len() + PIECE - 1) / PIECE, 1)
+    let out: Vec<f32> = Vec.with_capacity(count * SPAN)
+    let fft = dsp.RealFft.new(2 * PIECE)
+    let bins = dsp.Bins.new(2 * PIECE)
+    let part: Vec<f32> = Vec.filled(2 * PIECE, 0.0)
+    for k in 0..count {
+        for i in 0..PIECE { part[i] = if k * PIECE + i < ir.len() { ir[k * PIECE + i] * gain } else { 0.0 } }
+        fft.forward(part, mut bins)
+        for i in 0..ROW { out.push(if i <= PIECE { bins.re[i] } else { 0.0 }) }
+        for i in 0..ROW { out.push(if i <= PIECE { bins.im[i] } else { 0.0 }) }
+    }
+    out
+}
+
+// The sound.
+
+/// One channel's past and future.
+priv struct Side {
+    /// The last two pieces of sound, and the one that is playing.
+    heard: Vec<f32>
+    made: Vec<f32>
+    /// What was heard as frequencies, laid out as the room is. The newest is at `newest`.
+    past: Vec<simd<f32, 8>>
+    re: Vec<simd<f32, 8>>
+    im: Vec<simd<f32, 8>>
+    dry: dsp.Delay
+    low: dsp.Filter
+    high: dsp.Filter
+    /// Hides the step when another room comes in.
+    gap: f32
+    last: f32
+}
+
+priv fn Side.new(p: Params, room_for: u64, rate: f32) -> Side {
+    Side {
+        heard: Vec.filled(2 * PIECE, 0.0), made: Vec.filled(2 * PIECE, 0.0), past: Vec.filled(room_for * 2 * GROUPS, dsp.wide.all(0.0))
+        re: Vec.filled(GROUPS, dsp.wide.all(0.0)), im: Vec.filled(GROUPS, dsp.wide.all(0.0)), dry: dsp.Delay.new(rate, 0.01 + PIECE.to_f32() / rate)
+        low: dsp.Filter.new(dsp.high_pass(p.low_cut, 0.7, rate)), high: dsp.Filter.new(dsp.low_pass(p.high_cut, 0.7, rate))
+        gap: 0.0, last: 0.0
+    }
+}
+
+@derive(vst.Prove)
+@vst.Prove(huge: true)
+pub struct Chapel {
+    params: Params
+    plan: Plan
+    sides: [Side; 2]
+    fft: dsp.RealFft
+    bins: dsp.Bins
+    /// How many pieces `past` holds, and where the newest is.
+    room_for: u64
+    newest: u64
+    /// Frames into the current piece, and pieces of the room already worked in.
+    at: u64
+    done: u64
+    /// How many pieces the room has.
+    pieces: u64
+    swapped: bool
+    /// Pieces of silence in a row. Once that's all the room remembers, there's nothing to work out.
+    quiet: u64
+    mix: dsp.Smooth
+    level: dsp.Smooth
+    width: dsp.Smooth
+}
+
+/// Adds a piece of the past, from group `at`, times a piece of the room.
+priv fn multiply(mut re: Vec<simd<f32, 8>>, mut im: Vec<simd<f32, 8>>, past: Vec<simd<f32, 8>>, at: u64, room: [f32]) requires re.len() == GROUPS && im.len() == GROUPS && at + 2 * GROUPS <= past.len() && room.len() == SPAN {
+    for g in 0..GROUPS {
+        let (ar, ai) = (past[at + g], past[at + GROUPS + g])
+        let (br, bi) = (std.simd.f32x8.load_slice(room, 8 * g), std.simd.f32x8.load_slice(room, ROW + 8 * g))
+        re[g] = ar.fma(br, re[g] - ai * bi)
+        im[g] = ar.fma(bi, ai.fma(br, im[g]))
+    }
+}
+
+impl vst.Plugin<Params> for Chapel {
+    fn info() -> vst.Info { vst.Info { name: "Chapel", vendor: "Marrow Audio", category: "Fx|Reverb", sounds: 1 } }
+
+    fn presets() -> Vec<vst.Preset> {
+        [
+            vst.Preset { name: "Cathedral", set: ["Decay=5 s", "Size=180 %", "Wait=35 ms", "High Cut=6 kHz"] }
+            vst.Preset { name: "Vocal Plate", set: ["Room=Plate", "Decay=1.4 s", "Wait=25 ms", "Low Cut=300 Hz"] }
+            vst.Preset { name: "Surf", set: ["Room=Spring", "Decay=2 s", "Mix=45 %"] }
+            vst.Preset { name: "Backwards", set: ["Room=Swell", "Decay=1.2 s", "Mix=60 %"] }
+        ]
+    }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let rate = setup.rate
+        let room_for = ((LONGEST + 0.25) * rate).to_u64() / PIECE + 2
+        Chapel {
+            params, plan: params.plan(), room_for
+            sides: [Side.new(params, room_for, rate), Side.new(params, room_for, rate)]
+            fft: dsp.RealFft.new(2 * PIECE), bins: dsp.Bins.new(2 * PIECE)
+            newest: 0, at: 0, done: 1, pieces: 0, swapped: false, quiet: 0
+            mix: dsp.Smooth.new(rate, 0.02, params.mix), level: dsp.Smooth.new(rate, 0.02, dsp.gain(params.level)), width: dsp.Smooth.new(rate, 0.02, params.width)
+        }
+    }
+
+    fn prepare(setup: vst.Setup, slot: u64, params: Params, move file: Option<vst.Sound>) -> vst.Sound {
+        let rate = setup.rate
+        let sides: Vec<Vec<f32>> = []
+        let energy: f32 = 0.0
+        for ch in 0..2 {
+            let ir = match file {
+                .Some(s) => recorded(s, params, rate, ch)
+                .None => made_up(params, rate, ch)
+            }
+            if params.reverse { let n = ir.len(); ir = [ir[n - 1 - i] for i in 0..n] }
+            let pad = (params.wait * rate).to_u64()
+            let late = [if i < pad { 0.0 } else { ir[i - pad] } for i in 0..pad + ir.len()]
+            for x in late { energy += x * x }
+            sides.push(late)
+        }
+        // Noise comes out about as loud as it went in, whatever the room.
+        let gain = if energy > 0.000_001 { 1.0 / (energy * 0.5).sqrt() } else { 0.0 }
+        let samples = as_pieces(sides[0], gain)
+        let right = as_pieces(sides[1], gain)
+        for x in right { samples.push(x) }
+        vst.Sound { rate, channels: 2, samples }
+    }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        if event is .Sound { .. } {
+            plugin.pieces = std.num.min(io.sound(0).frames() / SPAN, plugin.room_for)
+            // What was worked in belongs to the old room.
+            plugin.done = 1
+            plugin.swapped = true
+            for ch in 0..2 { for g in 0..GROUPS { plugin.sides[ch].re[g] = dsp.wide.all(0.0); plugin.sides[ch].im[g] = dsp.wide.all(0.0) } }
+        }
+    }
+
+    fn latency(plugin: Self) -> u32 { PIECE.to_u32() }
+    fn tail(plugin: Self) -> vst.Tail { .Seconds { length: plugin.params.decay * 1.1 + plugin.params.wait } }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let rate = io.rate()
+        if p.plan() != plugin.plan { plugin.plan = p.plan(); io.prepare(0) }
+        let (low, high) = (dsp.high_pass(p.low_cut, 0.7, rate), dsp.low_pass(p.high_cut, 0.7, rate))
+        for ch in 0..io.channels() { plugin.sides[ch].low.set(low); plugin.sides[ch].high.set(high) }
+        let level = dsp.gain(p.level)
+        for i in 0..io.frames() {
+            let wet: [f32; 2] = [0.0, 0.0]
+            for ch in 0..io.channels() {
+                let x = io.get(ch, i)
+                plugin.sides[ch].dry.push(x)
+                plugin.sides[ch].heard[PIECE + plugin.at] = x
+                let y = plugin.sides[ch].made[PIECE + plugin.at] + plugin.sides[ch].gap
+                plugin.sides[ch].gap *= 0.99
+                plugin.sides[ch].last = y
+                wet[ch] = plugin.sides[ch].high.next(plugin.sides[ch].low.next(y))
+            }
+            plugin.at += 1
+            // The later pieces only need what has been heard already, so they needn't wait.
+            let goal = if plugin.pieces > 1 { 1 + (plugin.pieces - 1) * plugin.at / PIECE } else { 1 }
+            if plugin.quiet > plugin.pieces { plugin.done = goal }
+            while plugin.done < goal {
+                let k = plugin.done
+                let from = (plugin.newest + plugin.room_for - (k - 1)) % plugin.room_for * 2 * GROUPS
+                for ch in 0..io.channels() {
+                    multiply(mut plugin.sides[ch].re, mut plugin.sides[ch].im, plugin.sides[ch].past, from, io.sound(0).channel(ch)[k * SPAN..(k + 1) * SPAN])
+                }
+                plugin.done += 1
+            }
+            if plugin.at == PIECE { plugin.turn(mut io) }
+
+            let level = plugin.level.next(level)
+            let mix = plugin.mix.next(p.mix)
+            let width = plugin.width.next(p.width)
+            let middle = (wet[0] + wet[1]) * 0.5
+            for ch in 0..io.channels() {
+                let y = if io.channels() == 2 { middle + (wet[ch] - middle) * width } else { wet[0] }
+                let dry = plugin.sides[ch].dry.ago(PIECE)
+                io.set(ch, i, dsp.mix(dry, y * level, mix))
+                io.peak(Meter.Dry, dry.abs())
+                io.peak(Meter.Wet, (y * level).abs())
+            }
+        }
+    }
+}
+
+/// Eight numbers from place `at` on, and 0 past the end.
+priv fn eight(xs: Vec<f32>, at: u64) -> simd<f32, 8> {
+    let a = [0.0f32; 8]
+    for k in 0..8 { if at + k < xs.len() { a[k] = xs[at + k] } }
+    std.simd.f32x8.from_array(a)
+}
+/// A piece is complete: works in the first piece of the room, and turns it all into sound.
+priv fn Chapel.turn(mut c: Chapel, mut io: vst.Block) {
+    c.newest = (c.newest + 1) % c.room_for
+    let from = c.newest * 2 * GROUPS
+    c.quiet += 1
+    for ch in 0..io.channels() { for x in c.sides[ch].heard { if x != 0.0 { c.quiet = 0 } } }
+    for ch in 0..io.channels() {
+        c.fft.forward(c.sides[ch].heard, mut c.bins)
+        for g in 0..GROUPS {
+            c.sides[ch].past[from + g] = eight(c.bins.re, 8 * g)
+            c.sides[ch].past[from + GROUPS + g] = eight(c.bins.im, 8 * g)
+        }
+        if c.pieces > 0 { multiply(mut c.sides[ch].re, mut c.sides[ch].im, c.sides[ch].past, from, io.sound(0).channel(ch)[0..SPAN]) }
+        for g in 0..GROUPS {
+            let (re, im) = (c.sides[ch].re[g].to_array(), c.sides[ch].im[g].to_array())
+            for k in 0..8 { if 8 * g + k <= PIECE { c.bins.re[8 * g + k] = re[k]; c.bins.im[8 * g + k] = im[k] } }
+        }
+        c.fft.backward(c.bins, mut c.sides[ch].made)
+        if c.swapped { c.sides[ch].gap = c.sides[ch].last - c.sides[ch].made[PIECE] }
+        for i in 0..PIECE { c.sides[ch].heard[i] = c.sides[ch].heard[PIECE + i] }
+        for g in 0..GROUPS { c.sides[ch].re[g] = dsp.wide.all(0.0); c.sides[ch].im[g] = dsp.wide.all(0.0) }
+    }
+    c.swapped = false
+    c.at = 0
+    c.done = 1
+}
+
+/// The room on top, and the knobs below.
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 640, height: 330 } }
+    fn new() -> Self { Face {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0xE0B36A)
+        let area = ui.area().inset(12.0)
+        let head = area.cut_top(28.0)
+        ui.text(head.cut_left(120.0), 17.0, .Left, ui.theme.text, "Chapel")
+        ui.toggle(head.cut_right(80.0), Params.Id.Reverse)
+        let _ = head.cut_right(8.0)
+        ui.presets(head.cut_right(200.0))
+        let _ = area.cut_top(8.0)
+        let picture = area.cut_top(120.0)
+        ui.file(picture, 0)
+        let _ = area.cut_top(8.0)
+        ui.card(area)
+        let meters = area.cut_right(40.0).inset(10.0).columns(2)
+        ui.meter(meters[0].inset(2.0), Meter.Dry, 0.0, 1.0)
+        ui.meter(meters[1].inset(2.0), Meter.Wet, 0.0, 1.0)
+        let rows = area.inset(4.0).rows(2)
+        let top = rows[0].columns(5)
+        let low = rows[1].columns(5)
+        if ui.file_name(0) == "" { ui.menu(top[0].middle(96.0, 28.0), Params.Id.Room) } else { ui.text(top[0], 11.0, .Center, ui.theme.dim, "from the file") }
+        ui.knob(top[1], Params.Id.Decay)
+        ui.knob(top[2], Params.Id.Size)
+        ui.knob(top[3], Params.Id.Wait)
+        ui.knob(top[4], Params.Id.Width)
+        ui.knob(low[0], Params.Id.LowCut)
+        ui.knob(low[1], Params.Id.HighCut)
+        ui.knob(low[2], Params.Id.Level)
+        ui.knob(low[3], Params.Id.Mix)
+    }
+}
