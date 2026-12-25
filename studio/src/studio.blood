@@ -9,6 +9,13 @@ namespace studio
 
 priv struct Stop { why: str }
 priv fn stop(why: str) -> Stop { Stop { why: why.clone() } }
+/// Writes a file, and makes the folder it goes into.
+priv fn save(path: str, bytes: std.bytes.Bytes) needs { std.sys.Fs } fails { Stop } {
+    try {
+        if (try std.path.parent(path)) is .Ok(folder) { if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? } }
+        std.sys.Fs.write(path, bytes.view_of().to_vec())?
+    } catch { std.sys.IoError { .. } => fail stop("can't write $path") }
+}
 
 priv fn say(line: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out("$line\n")? } catch { std.sys.IoError { .. } => () } }
 
@@ -508,14 +515,14 @@ priv fn render<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>) needs
         }
         at += n
     }
-    try { std.sys.Fs.write(out, std.bytes.Bytes.into_vec(write_wav(made)))? } catch { std.sys.IoError { .. } => fail stop("can't write $out") }
+    save(out, write_wav(made))?
     say("$out: ${vst.fixed(made.frames().to_f64() / sound.rate.to_f64(), 1)} s, peak ${vst.fixed((20.0 * std.f32.log10(peak.max(0.000001))).to_f64(), 1)} dB")
     if sent.len() > 0 {
         let first = [sent_text((sent[i].at * rate.to_f64() + 0.5).to_u64(), sent[i].event) for i in 0..std.num.min(sent.len(), 12)]
         say("It sent ${sent.len()} notes and other events. The first ones, by frame: ${std.text.join(first, ", ")}")
     }
     if asked.sent.len() > 0 {
-        try { std.sys.Fs.write(asked.sent, std.bytes.Bytes.into_vec(write_midi(sent, asked.tempo)))? } catch { std.sys.IoError { .. } => fail stop("can't write ${asked.sent}") }
+        save(asked.sent, write_midi(sent, asked.tempo))?
         say(asked.sent)
     }
 }
@@ -678,6 +685,6 @@ priv fn look<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: V
         }
     }
     let c = film.picture()
-    try { std.sys.Fs.write(out, std.bytes.Bytes.into_vec(c.png()))? } catch { std.sys.IoError { .. } => fail stop("can't write $out") }
+    save(out, c.png())?
     say("$out: ${c.width} x ${c.height}")
 }

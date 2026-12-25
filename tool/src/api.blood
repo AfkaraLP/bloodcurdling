@@ -8,6 +8,9 @@ priv const INNER_FILES: [str; 10] = ["how_built", "answer", "board", "depot", "e
 priv const INNER: [str; 13] = ["Board", "Depot", "Stage", "Engine", "Trial", "Call", "Desk", "Described", "Started", "Fuzzed", "Ready", "Slot", "Entry"]
 priv const INNER_NAMES: [str; 14] = ["PRESET_ID", "stamp", "ready_presets", "wrong_preset", "Preset.values", "prepared", "first_sounds", "derive_choice", "ROUND", "Link.of", "Link.close", "Link.take_edits", "Link.take_unsaved", "Block.new"]
 
+/// What only a window without `panel` needs. It's left out of the lists, and can be asked for by name.
+priv const ASIDE: str = r"^(?:vst\.(?:Link|Parent|Ask|Edit|window|resizable_window|window_size|read_wav)|panel\.(?:Film|Window|answer|frame|Edit|Auto))\b"
+
 /// Something public: where it is, its name, its whole text and its documentation.
 priv struct Item { package: str, file: str, name: str, text: Vec<str>, doc: Vec<str> }
 
@@ -85,6 +88,7 @@ pub fn Desk.api(d: Desk, args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails 
     if args.len() == 0 || whole {
         let (last, names) = ("", "")
         for x in items {
+            if whole && has(ASIDE, x.name) { continue }
             let file = "${x.package}/src/${x.file}.blood"
             if file != last {
                 if !names.is_empty() { say(names); names = "" }
@@ -95,7 +99,7 @@ pub fn Desk.api(d: Desk, args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails 
             else { names.push("${if names.is_empty() { "  " } else { ", " }}${x.name}") }
         }
         if !names.is_empty() { say(names) }
-        say(if whole { "\n`mise run api Note` shows all the documentation of everything with Note in its name." }
+        say(if whole { "\n`mise run api Note` shows all the documentation of everything with Note in its name. For a window without `panel` there are also `Link`, `Ask` and `Parent`." }
             else { "\n`mise run api dsp` shows how to call everything in `dsp`, and so for `panel`, `vst` and `surface`. `mise run api Note` shows all\nthere is to know about everything with Note in its name." })
         return
     }

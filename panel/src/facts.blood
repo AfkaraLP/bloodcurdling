@@ -376,6 +376,20 @@ test "eight pixels are the nearest there are" {
     let p = panel.eight_pixels(x, std.simd.f32x8.splat(0.0), x).to_array()
     for i in 0..8 { assert p[i] == (wanted[i] << 16) | wanted[i] }
 }
+/// A row of levels goes through the middle of each place, and stays level beyond the first and the last.
+priv fn rows_are_curves() -> bool {
+    let row: Vec<f32> = [1.0, 3.0, 2.0, 6.0]
+    for i in 0..4 { if panel.along(row, (i.to_f32() + 0.5) / 4.0) != row[i] { return false } }
+    panel.along(row, 0.0) == 1.0 && panel.along(row, 1.0) == 6.0 && panel.along(row, 0.25) == 2.0
+}
+priv const ROWS_ARE_CURVES: Fact = Fact(rows_are_curves())
+
+test "levels can be drawn as an area" {
+    let w = panel.Rehearsal.new<Shelf, Holder, Params>()
+    let row = w.ui.levels(0, 4)
+    w.ui.canvas.area(panel.rect(0.0, 0.0, 200.0, 140.0), panel.hex(0xFFFFFF)) { x => panel.along(row, x) + 1.0 }
+    assert w.ui.canvas.pixels.contains(0xFFFFFF)
+}
 test "an area is what lies below its curve" {
     let c = panel.Canvas.new(40, 40, panel.Size { width: 40, height: 40 })
     c.area(panel.rect(10.0, 10.0, 20.0, 20.0), panel.hex(0xFFFFFF)) { x => if x < 0.5 { 0.25 } else { 0.75 } }

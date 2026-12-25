@@ -20,8 +20,8 @@ priv fn Desk.explain(d: Desk, name: str, text: str, native: Verdict) -> str need
 priv fn Desk.too_much(d: Desk, name: str, memory: bool, native: Verdict) -> str needs { std.sys.Fs } fails { Stop } {
     let what = if memory { "playing it takes more memory than the compiler has. It gets 64 MB for everything the plugin makes and copies while it plays, added up: what `new` fills, once for every time it starts the plugin, and what `process` hands around by value" }
         else { "playing it, `new` included, takes more steps than the compiler has patience for" }
-    if native.wrong { return "$name is refused, for two reasons. When played natively:\n${native.text}\nAnd in the compiler, $what. Fix the first one before the second." }
-    let less = if d.says(name, "heavy")? { "" } else { "\nIf it's only a little too much, `heavy: true` instead has the compiler play a third." }
+    if native.wrong { return "$name is refused, for two reasons. When played natively:\n${native.text}\nAnd in the compiler, $what. `@vst.Fuzz(huge: true)` settles that one: it leaves playing it to the native run." }
+    let less = if memory || d.says(name, "heavy")? { "" } else { "\nIf it's only a little too much, `heavy: true` instead has the compiler play a third." }
     "$name is refused, though nothing went wrong when it was played natively: $what.\nLeave playing it to the native run, which `mise run check`, `build` and `install` always do:\n    @derive(vst.Fuzz)\n    @vst.Fuzz(huge: true)\nThe compiler still proves the types and effects.$less"
 }
 

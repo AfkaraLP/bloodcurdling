@@ -8,7 +8,7 @@
 /// | `type Voices = u32 where self >= 1 && self <= 16` | a knob with 16 stops |
 /// | `type Shift = i32 where self >= -24 && self <= 24` | the same below zero |
 /// | `bool` | a switch |
-/// | an enum with `@derive(Copy, vst.Choice)` | a list |
+/// | an enum with `@derive(Copy, Eq, vst.Choice)` | a list |
 /// | another struct with `@derive(Copy, vst.Params)` | a group of parameters |
 /// | an array of those, `[Op; 4]` | as many groups |
 ///

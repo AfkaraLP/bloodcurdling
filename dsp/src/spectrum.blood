@@ -381,10 +381,12 @@ priv fn Spectral.put_back(mut s: Spectral) {
 /// and in the window
 ///
 /// ```blood
-/// ui.canvas.area(graph, color) { x => (ui.level_along(0, PLACES, x) + 90.0) / 90.0 }
+/// let row = ui.levels(0, PLACES)
+/// ui.canvas.area(graph, color) { x => (panel.along(row, x) + 90.0) / 90.0 }
 /// ```
 ///
-/// `x` is from 20 Hz to 20 kHz there, as in [[hz_at]].
+/// `x` is from 20 Hz to 20 kHz there, as in [[hz_at]]. Two of them are more than the compiler has the memory
+/// to play, so a plugin with those needs `@vst.Fuzz(huge: true)`.
 pub struct Analyzer {
     /// How loud each place is, in decibels: 0 for a full sine.
     pub levels: Vec<f32>
