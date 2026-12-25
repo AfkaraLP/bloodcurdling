@@ -4,6 +4,8 @@ namespace vst
 
 /// One channel after the other.
 pub struct Sound { pub rate: f32, pub channels: u64, pub samples: Vec<f32>
+    /// Whatever [[Plugin.prepare]] found out about it, for the rest of the plugin: where its hits are, or its tempo.
+    pub found: Vec<f32> = []
     /// For a format: what it was made from, as [[stamp]] says it. 0 if nobody noted that.
     pub made: u64 = 0 }
 pub fn Sound.silent() -> Sound { Sound { rate: 48000.0, channels: 1, samples: [] } }

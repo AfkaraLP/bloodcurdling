@@ -427,3 +427,13 @@ priv fn polygons_are_filled() -> bool {
 }
 /// A polygon covers what is inside its corners, and half of a pixel that is half inside.
 priv const POLYGONS_ARE_FILLED: Fact = Fact(polygons_are_filled())
+
+@budget(max_steps: 200000000)
+priv fn paths_are_even() -> bool {
+    let c = panel.Canvas.new(32, 32, panel.Size { width: 32, height: 32 })
+    c.path([panel.Point { x: 4.0, y: 6.5 }, panel.Point { x: 16.0, y: 6.5 }, panel.Point { x: 16.0, y: 28.0 }], 3.0, panel.hex(0xFFFFFF).fade(0.5))
+    // In the middle of a piece, and where two of them meet.
+    c.pixels[6 * 32 + 9] & 255 == c.pixels[6 * 32 + 15] & 255 && c.pixels[6 * 32 + 9] & 255 > 120 && c.pixels[20 * 32 + 8] & 255 == 0
+}
+/// A path is as strong in its corners as everywhere else.
+priv const PATHS_ARE_EVEN: Fact = Fact(paths_are_even())

@@ -5,7 +5,7 @@
 /// pixels a point is, and nothing drawn on it has to.
 namespace panel
 
-/// A color and how much of it: `hex(0xFF8800).fade(0.5)`. Red, green and blue go from 0 to 255.
+/// A color, with red, green and blue from 0 to 255, and how much of it there is, `alpha`, from 0 to 1: `hex(0xFF8800).fade(0.5)`.
 @derive(Copy)
 pub struct Color { red: f32, green: f32, blue: f32, pub alpha: f32 }
 
@@ -331,22 +331,53 @@ pub fn Canvas.arc(mut c: Canvas, at: Point, radius: f32, thickness: f32, from: f
 pub fn point_on(turn: f32) -> Point { Point { x: (turn * std.f32.TAU).sin(), y: -(turn * std.f32.TAU).cos() } }
 @inline priv fn near(x: f32, y: f32, px: f32, py: f32) -> f32 { ((x - px) * (x - px) + (y - py) * (y - py)).sqrt() }
 
-/// A line with round ends.
-pub fn Canvas.line(mut c: Canvas, from: Point, to: Point, thickness: f32, color: Color) {
-    let k = c.scale
-    let (ax, ay, bx, by) = (c.left + from.x * k, c.top + from.y * k, c.left + to.x * k, c.top + to.y * k)
-    let half = thickness * k / 2.0
-    let (dx, dy) = (bx - ax, by - ay)
+/// A straight piece of a path: how it runs, and the box it stays in.
+@derive(Copy)
+priv struct Piece { a: Point, dx: f32, dy: f32, over: f32, slope: f32, reach: f32, left: f32, right: f32, top: f32, bottom: f32 }
+priv fn Piece.between(a: Point, b: Point, half: f32) -> Piece {
+    let (dx, dy, wide) = (b.x - a.x, b.y - a.y, half + 1.0)
     let long = (dx * dx + dy * dy).max(0.0001)
-    let s = c.span(ax.min(bx) - half, ay.min(by) - half, ax.max(bx) + half, ay.max(by) + half)
-    // Only the pixels around where it crosses each row, or a diagonal would look at its whole box.
-    let slope = if dy.abs() > 0.001 { dx / dy } else { 0.0 }
-    let reach = if dy.abs() > 0.001 { (half + 1.0) * long.sqrt() / dy.abs() + 1.0 } else { 1.0e9 }
+    // Only the pixels around where it crosses a row, or a diagonal would look at its whole box.
+    let steep = dy.abs() > 0.001
+    Piece {
+        a, dx, dy, over: 1.0 / long, slope: if steep { dx / dy } else { 0.0 }, reach: if steep { wide * long.sqrt() / dy.abs() + 1.0 } else { 1.0e9 }
+        left: a.x.min(b.x) - wide, right: a.x.max(b.x) + wide, top: a.y.min(b.y) - wide, bottom: a.y.max(b.y) + wide
+    }
+}
+
+/// A straight line with round ends.
+pub fn Canvas.line(mut c: Canvas, from: Point, to: Point, thickness: f32, color: Color) { c.path([from, to], thickness, color) }
+/// A line through all of these points, with round ends and corners, for a cable or anything else that bends. A color that is
+/// faded is as strong where the pieces meet as everywhere else.
+pub fn Canvas.path(mut c: Canvas, points: [Point], thickness: f32, color: Color) {
+    if points.len() == 0 { return }
+    let k = c.scale
+    let half = thickness * k / 2.0
+    let ps = [Point { x: c.left + p.x * k, y: c.top + p.y * k } for p in points]
+    let (low, high) = (ps[0], ps[0])
+    for p in ps { low = Point { x: low.x.min(p.x), y: low.y.min(p.y) }; high = Point { x: high.x.max(p.x), y: high.y.max(p.y) } }
+    let s = c.span(low.x - half, low.y - half, high.x + half, high.y + half)
+    if s.x1 <= s.x0 { return }
+    let (ink, cover): (Ink, Vec<f32>) = (Ink.of(color), Vec.filled(s.x1 - s.x0, 0.0))
+    let pieces = [Piece.between(ps[n], ps[std.num.min(n + 1, ps.len() - 1)], half) for n in 0..std.num.max(ps.len() - 1, 1)]
     for y in s.y0..s.y1 {
-        let middle = ax + (y.to_f32() + 0.5 - ay) * slope
-        c.ink(Span { x0: within(middle - reach, s.x0, s.x1), x1: within(middle + reach + 1.0, s.x0, s.x1), y0: y, y1: y + 1 }, color) { x, y =>
-            let t = (((x - ax) * dx + (y - ay) * dy) / long).clamp(0.0, 1.0)
-            half - near(x, y, ax + dx * t, ay + dy * t)
+        let py = y.to_f32() + 0.5
+        let (first, last) = (s.x1, s.x0)
+        for p in pieces {
+            if py < p.top || py > p.bottom { continue }
+            let (a, dx, dy) = (p.a, p.dx, p.dy)
+            let middle = a.x + (py - a.y) * p.slope
+            let (from, to) = (within((middle - p.reach).max(p.left), s.x0, s.x1), within((middle + p.reach).min(p.right) + 1.0, s.x0, s.x1))
+            for x in from..to {
+                let px = x.to_f32() + 0.5
+                let t = (((px - a.x) * dx + (py - a.y) * dy) * p.over).clamp(0.0, 1.0)
+                cover[x - s.x0] = cover[x - s.x0].max(half - near(px, py, a.x + dx * t, a.y + dy * t) + 0.5)
+            }
+            if from < to { first = std.num.min(first, from); last = std.num.max(last, to) }
+        }
+        for x in first..std.num.max(last, first) {
+            if cover[x - s.x0] > 0.0 { c.lay(y * c.width + x, ink, cover[x - s.x0].min(1.0)) }
+            cover[x - s.x0] = 0.0
         }
     }
 }
@@ -364,6 +395,7 @@ pub fn Canvas.polygon(mut c: Canvas, corners: [Point], color: Color) {
     }
     let s = c.span(low.x, low.y, high.x, high.y)
     if s.x1 <= s.x0 { return }
+    let ink = Ink.of(color)
     let (cover, cuts): (Vec<f32>, Vec<f32>) = (Vec.filled(s.x1 - s.x0, 0.0), [])
     for y in s.y0..s.y1 {
         for i in 0..cover.len() { cover[i] = 0.0 }
@@ -381,7 +413,7 @@ pub fn Canvas.polygon(mut c: Canvas, corners: [Point], color: Color) {
                 for x in from.to_u64()..std.num.min(to.ceil().to_u64(), cover.len()) { cover[x] += 0.25 * (to.min(x.to_f32() + 1.0) - from.max(x.to_f32())) }
             }
         }
-        for i in 0..cover.len() { if cover[i] > 0.0 { c.blend(y * c.width + s.x0 + i, color, cover[i].min(1.0)) } }
+        for i in 0..cover.len() { if cover[i] > 0.0 { c.lay(y * c.width + s.x0 + i, ink, cover[i].min(1.0)) } }
     }
 }
 
