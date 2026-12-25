@@ -41,9 +41,9 @@ pub struct Smooth { priv now: f32, priv keep: f32 }
 pub fn Smooth.new(rate: f32, seconds: f32, start: f32) -> Smooth { Smooth { now: start, keep: keep_for(rate, seconds) } }
 @inline
 pub fn Smooth.next(mut s: Smooth, target: f32) -> f32 {
-    s.now = target + (s.now - target) * s.keep
-    // Lands on the target, instead of creeping up on it forever.
-    if (s.now - target).abs() < 0.000_01 { s.now = target }
+    let on = target + (s.now - target) * s.keep
+    // Lands on the target, instead of creeping up on it forever or standing still where rounding stops it.
+    s.now = if on == s.now || (on - target).abs() < 0.000_01 { target } else { on }
     s.now
 }
 @inline pub fn Smooth.value(s: Smooth) -> f32 { s.now }

@@ -361,3 +361,16 @@ priv fn analyzers_find_sines() -> bool {
 }
 /// An [[Analyzer]] shows a sine where it is, as loud as it is, and nothing elsewhere.
 priv const ANALYZERS_FIND_SINES: Fact = Fact(analyzers_find_sines())
+
+@budget(max_steps: 50000000)
+priv fn smooth_lands() -> bool {
+    for target in [1.0f32, 0.25, 12_000.0] {
+        // Ten times as long as it should take for most of the way.
+        let s = Smooth.new(48_000.0, 0.01, 0.0)
+        for _ in 0..12_000 { let _ = s.next(target) }
+        if s.value() != target { return false }
+    }
+    true
+}
+/// A knob at 100 % ends up at 100 %, and not where rounding stops it a little before that.
+priv const SMOOTH_LANDS: Fact = Fact(smooth_lands())
