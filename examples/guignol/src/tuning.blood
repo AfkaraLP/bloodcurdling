@@ -75,17 +75,17 @@ pub fn frequency(p: Params, b: Build, note: u64) -> f32 {
     let spread: f32 = p.stretch
     tune * dsp.exp2((note.to_f32() - 69.0) / 12.0 + (stretch(b, note, p.stiffness) * spread + p.temper.cents(note)) / 1200.0)
 }
-/// Seconds that the wire on its own would take to fall by 60 dB, the other way up.
+/// How much of 60 dB the wire on its own loses each second. In the short strings at the top, that's more.
 priv fn own_loss(b: Build, p: Params, note: f32, hz: f64) -> f64 {
-    let k = hz.to_f32() / 1000.0
-    ((0.022 + 0.045 * k.sqrt() + 0.004 * k) * (1.0 + 0.6 * ((note - 60.0) / 24.0).max(0.0)) / (b.ring * dsp.exp2((p.sustain - 0.5) * 3.0))).to_f64()
+    let (k, high) = (hz.to_f32() / 1000.0, (note - 60.0).max(0.0) / 24.0)
+    ((0.020 + 0.004 * k.sqrt() + 0.0135 * k) * (1.0 + 1.1 * high * high) / (b.ring * dsp.exp2((p.sustain - 0.5) * 3.0))).to_f64()
 }
 /// The same for what the bridge takes. The board gives way more easily at some pitches than at others.
 priv fn bridge_loss(b: Build, p: Params, note: f32, hz: f64) -> f64 {
     let place = dsp.log2(hz.to_f32()) * 9.0
     let k = place.to_u64()
     let uneven = dsp.mix(chance(k, 71), chance(k + 1, 71), place - k.to_f32())
-    (across(note, [0.03, 0.05, 0.13, 0.20, 0.30, 0.50, 0.70, 1.50, 3.20]) * b.drain * (1.0 + 0.00012 * hz.to_f32()) * dsp.exp2(uneven * 0.8 - (p.sustain - 0.5) * 2.0)).to_f64()
+    (across(note, [0.020, 0.018, 0.045, 0.15, 0.30, 0.50, 0.70, 1.50, 3.20]) * b.drain * (1.0 + 0.00012 * hz.to_f32()) * dsp.exp2(uneven * 0.8 - (p.sustain - 0.5) * 2.0)).to_f64()
 }
 
 /// One way to move, ready to be written into a lane.
@@ -159,15 +159,17 @@ priv fn string_up(mut t: Vec<f32>, p: Params, b: Build, key: u64, rate: f64) {
     let (left, right) = dsp.pan((n0 - 64.5) / 43.5 * b.wide)
 
     // In cents. A sour piano is one whose strings slipped, some more than others.
-    let sour = 0.12 + (b.sour + 26.0 * p.unison * p.unison) * (1.0 + 0.6 * worn * chance(key, 11)) + p.age * 3.0 * chance(key, 12).abs()
+    // A tuner listens to how fast they beat, so where that's quicker they end up closer.
+    let near = 1.0 / (1.0 + 0.5 * (hz.to_f32() / 262.0 - 1.0).max(0.0))
+    let sour = 0.12 + (b.sour.min(1.0) * near + (b.sour - 1.0).max(0.0) + 26.0 * p.unison * p.unison) * (1.0 + 0.6 * worn * chance(key, 11)) + p.age * 3.0 * chance(key, 12).abs()
     let drift = (worn * 2.2 * chance(key, 13) + p.age * 14.0 * chance(key, 14) * chance(key, 15)).to_f64()
     let hz = hz * (drift / 1200.0 * 0.693_147).exp() / (1.0 + stiff).sqrt()
     let off = [0.0f64; 3]
     for i in 0..3 { off[i] = (sour * ([-0.9f32, 0.15, 0.8][i] + 0.35 * chance(key, 20 + i))).to_f64() }
     // A single string swings to the side as well, which the bridge hardly feels.
     let pull: [f64; 3] = if count == 1 { [1.0, 0.24, 0.0] } else { [1.0, 1.0, 1.0] }
-    let struck: [f64; 3] = if count == 1 { [1.0, 0.16, 0.0] } else { [1.0 + 0.28 * chance(key, 31).to_f64(), 1.0 + 0.28 * chance(key, 32).to_f64(), 1.0 + 0.28 * chance(key, 33).to_f64()] }
-    let soft: [f64; 3] = if count == 1 { [1.0, 0.30, 0.0] } else if !b.shifts { struck } else if count == 2 { [1.0, 0.30, 0.0] } else { [0.08, 1.0, 0.95] }
+    let struck: [f64; 3] = if count == 1 { [1.0, 0.30, 0.0] } else { [1.0 + 0.28 * chance(key, 31).to_f64(), 1.0 + 0.28 * chance(key, 32).to_f64(), 1.0 + 0.28 * chance(key, 33).to_f64()] }
+    let soft: [f64; 3] = if count == 1 { [1.0, 0.45, 0.0] } else if !b.shifts { struck } else if count == 2 { [1.0, 0.30, 0.0] } else { [0.08, 1.0, 0.95] }
     let ways = std.num.max(count, 2)
 
     let damper = 6.91 / (across(n0, [1.0, 0.72, 0.50, 0.32, 0.20, 0.14, 0.11, 0.10, 0.10]) / b.damp * dsp.exp2((0.5 - p.dampers) * 3.6)).to_f64()

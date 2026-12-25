@@ -36,11 +36,11 @@ pub fn Piano.build(p: Piano) -> Build {
     }
     match p {
         .Leviathan => grand
-        .Countess => Build { long: 1.45, stiff: 1.35, hard: -1.1, bite: -0.12, weight: 0.95, strike: 1.05, drain: 0.85, ring: 0.85, low: 64.0, wood: 1.25, tilt: -1.6, honk: 420.0, honk_db: 2.5, sour: 0.6, worn: 0.4, damp: 0.85, knock: 1.1, iron: 0.6, wide: 0.36, level: -0.5, ..grand }
-        .Widow => Build { long: 1.16, stiff: 2.3, hard: -0.3, weight: 0.85, strike: 0.95, drain: 1.35, ring: 0.7, low: 88.0, wood: 1.4, tilt: -0.8, honk: 620.0, honk_db: 4.0, sour: 1.7, worn: 0.8, damp: 0.6, knock: 1.7, iron: 0.8, shifts: false, wide: 0.24, level: -1.0, ..grand }
-        .Shroud => Build { long: 1.25, stiff: 1.9, hard: -2.6, bite: -0.5, weight: 1.25, speed: 0.8, drain: 0.9, ring: 0.8, low: 78.0, wood: 1.3, tilt: -2.6, honk: 330.0, honk_db: 2.5, sour: 0.7, worn: 0.5, damp: 0.7, knock: 1.8, iron: 0.1, shifts: false, wide: 0.30, level: -2.5, ..grand }
-        .Revenant => Build { long: 1.55, stiff: 0.55, hard: 1.0, bite: -0.35, weight: 0.36, speed: 1.15, strike: 0.82, drain: 1.5, ring: 0.6, low: 96.0, wood: 0.8, tilt: 0.6, honk: 1500.0, honk_db: 3.0, sour: 1.0, worn: 0.45, damp: 1.5, knock: 1.2, iron: 0.15, wide: 0.34, level: 4.0, ..grand }
-        .Rattlebones => Build { long: 1.12, stiff: 2.6, hard: 4.6, bite: -0.25, weight: 0.8, strike: 0.9, drain: 1.6, ring: 0.65, low: 98.0, wood: 1.2, tilt: 1.4, honk: 1250.0, honk_db: 4.0, sour: 7.5, worn: 1.0, damp: 0.55, knock: 1.9, iron: 0.8, shifts: false, wide: 0.24, level: 3.0, ..grand }
+        .Countess => Build { long: 1.45, stiff: 1.35, hard: -1.1, bite: -0.12, weight: 0.95, strike: 1.05, drain: 0.85, ring: 0.55, low: 64.0, wood: 1.25, tilt: -1.6, honk: 420.0, honk_db: 2.5, sour: 0.6, worn: 0.4, damp: 0.85, knock: 1.1, iron: 0.6, wide: 0.36, level: -0.5, ..grand }
+        .Widow => Build { long: 1.16, stiff: 2.3, hard: -0.3, weight: 0.85, strike: 0.95, drain: 1.35, ring: 0.42, low: 88.0, wood: 1.4, tilt: -0.8, honk: 620.0, honk_db: 4.0, sour: 1.7, worn: 0.8, damp: 0.6, knock: 1.7, iron: 0.8, shifts: false, wide: 0.24, level: -1.0, ..grand }
+        .Shroud => Build { long: 1.25, stiff: 1.9, hard: -2.6, bite: -0.5, weight: 1.25, speed: 0.8, drain: 0.9, ring: 0.45, low: 78.0, wood: 1.3, tilt: -2.6, honk: 330.0, honk_db: 2.5, sour: 0.7, worn: 0.5, damp: 0.7, knock: 1.8, iron: 0.1, shifts: false, wide: 0.30, level: -2.5, ..grand }
+        .Revenant => Build { long: 1.55, stiff: 0.55, hard: 1.0, bite: -0.35, weight: 0.36, speed: 1.15, strike: 0.82, drain: 1.5, ring: 0.27, low: 96.0, wood: 0.8, tilt: 0.6, honk: 1500.0, honk_db: 3.0, sour: 1.0, worn: 0.45, damp: 1.5, knock: 1.2, iron: 0.15, wide: 0.34, level: 4.0, ..grand }
+        .Rattlebones => Build { long: 1.12, stiff: 2.6, hard: 4.6, bite: -0.25, weight: 0.8, strike: 0.9, drain: 1.6, ring: 0.33, low: 98.0, wood: 1.2, tilt: 1.4, honk: 1250.0, honk_db: 4.0, sour: 7.5, worn: 1.0, damp: 0.55, knock: 1.9, iron: 0.8, shifts: false, wide: 0.24, level: 3.0, ..grand }
     }
 }
 

@@ -25,6 +25,9 @@ priv fn hump(x: f32) -> f32 { (-x * x).exp() }
 /// How many resonances there are at most, eight at a time, and the numbers in each eight.
 priv const RIBS: u64 = 32
 priv const NUMBERS: u64 = 6
+/// No two boards have their resonances in the same places. For every sixteen of them, this says which run of chance they come from:
+/// the one that follows the ups and downs of the piano that was recorded, found by trying many.
+priv const GRAIN: [u64; 16] = [84, 249, 195, 61, 13, 234, 121, 135, 192, 160, 44, 224, 45, 55, 239, 0]
 /// Works out the board. `away` goes from inside the piano at 0 to a few metres off at 1.
 pub fn board(p: Params, rate: f32) -> Vec<f32> {
     let b = p.piano.build()
@@ -36,9 +39,10 @@ pub fn board(p: Params, rate: f32) -> Vec<f32> {
     let (hz, n): (f32, u64) = (b.low, 0)
     while hz < rate * 0.45 && hz < 17_500.0 && n < RIBS * 8 {
         // Close together from the start, and later as far apart as their own width.
+        let m = n + 1000 * GRAIN[n / 16]
         let apart = (15.0 * grown).max(hz * 0.0165)
-        let here = hz + apart * 0.42 * chance(n, 91)
-        let seconds = (2.2 / (here * (0.034 + 0.012 * chance(n, 92)) + 1.5) * b.wood).min(0.7)
+        let here = hz + apart * 0.42 * chance(m, 91)
+        let seconds = (2.2 / (here * (0.034 + 0.012 * chance(m, 92)) + 1.5) * b.wood).min(0.7)
         let octave = dsp.log2(here / 1000.0)
         // A smaller board is the same board further up.
         let db = given_off(if here < 250.0 { here / grown } else { here }) + b.tilt * octave.max(-1.0) + dull * (octave + 0.6).max(0.0) - 1.6 * away * (octave - 0.5).max(0.0)
@@ -49,8 +53,8 @@ pub fn board(p: Params, rate: f32) -> Vec<f32> {
         let tall = dsp.gain(db) * (loss * std.f32.TAU * apart / rate / std.f32.PI).sqrt() * 2.4
         // Low down the whole board moves, and both microphones hear the same. Higher up it's one place here and another there, and most so from close by.
         let local = ((octave + 2.6).max(0.0) * (0.34 - 0.10 * away)).min(0.92)
-        let (side, x) = (local * chance(n, 97), either(n, 93))
-        let y = x * (1.0 - local) + either(n, 95) * local
+        let (side, x) = (local * chance(m, 97), either(m, 93))
+        let y = x * (1.0 - local) + either(m, 95) * local
         let keep = (-loss).exp()
         let s = (turn * 0.5).sin()
         for (field, value) in [
