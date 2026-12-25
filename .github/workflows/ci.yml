@@ -1,7 +1,22 @@
 # What `mise run validate` and `mise run test` do, on every system: the framework, the examples, and a
 # synth and an effect as `mise run new` makes them. Then every system plays what `mise run export` made on each of them.
 name: ci
-on: workflow_dispatch  # only when somebody asks: `gh workflow run ci`, or "Run workflow" on GitHub
+# Only for what differs between systems. The rest is tried where it's written, and `gh workflow run ci` asks for a run.
+on:
+  push:
+    branches: [main]
+    paths: &differs
+      - "surface/**"
+      - "vst/src/vst3/**"
+      - "vst/src/editor.blood"
+      - "vst/package.blood"
+      - "tool/**"
+      - "!tool/src/api.blood"
+      - "scripts/**"
+      - "tasks.toml"
+      - "mise.toml"
+  pull_request: { paths: *differs }
+  workflow_dispatch:
 permissions: { contents: read }
 concurrency: { group: "ci-${{ github.ref }}", cancel-in-progress: true }
 
