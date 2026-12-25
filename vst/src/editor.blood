@@ -136,6 +136,19 @@ pub fn Link.spec_at(l: Link, index: u64) -> ParamSpec { std.hot.with_box<Desk, P
 pub fn Link.normal_at(l: Link, index: u64) -> f64 { std.hot.with_box<Desk, f64>(l.desk) { d => d.board.with { b => b.get(index) } } }
 pub fn Link.begin_at(l: Link, index: u64) { std.hot.with_box_mut<Desk, ()>(l.desk) { d => d.edits.push(.Begin { id: d.specs[index].id }) } }
 pub fn Link.end_at(l: Link, index: u64) { std.hot.with_box_mut<Desk, ()>(l.desk) { d => d.edits.push(.End { id: d.specs[index].id }) } }
+/// Copies all of them, and returns whether any is new.
+pub fn Link.read_meters(l: Link, mut into: Vec<f32>) -> bool {
+    let new = false
+    std.hot.with_box<Desk, ()>(l.desk) { d =>
+        d.board.with { b =>
+            for i in 0..std.num.min(into.len(), METERS) {
+                let x = b.meter(i)
+                if x != into[i] { into[i] = x; new = true }
+            }
+        }
+    }
+    new
+}
 pub fn Link.meter_at(l: Link, index: u64) -> f32 { std.hot.with_box<Desk, f32>(l.desk) { d => d.board.with { b => b.meter(index) } } }
 /// Moves a parameter to `normal`, snapped to the values it has.
 pub fn Link.set_normal_at(l: Link, index: u64, normal: f64) {

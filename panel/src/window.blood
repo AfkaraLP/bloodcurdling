@@ -56,12 +56,14 @@ priv fn open<P: Panel + std.Storable>(parent: vst.Parent, link: vst.Link, width:
 pub fn Window.tick<P: Panel>(mut w: Window<P>) needs { surface.System } {
     w.ui.beat()
     w.sync()
+    let drew = false
     // A press and its release can arrive together. Drawing between them lets a click be seen.
     loop {
         let more = w.read_events()
         if w.surface.width() != w.ui.canvas.width || w.surface.height() != w.ui.canvas.height { w.ui.resize(w.surface.width(), w.surface.height()); w.dirty = true }
         if w.dirty || w.ui.is_moving() {
             w.dirty = false
+            drew = true
             frame(mut w.face, mut w.ui)
             for e in w.ui.end_frame() {
                 match e {
@@ -86,7 +88,7 @@ pub fn Window.tick<P: Panel>(mut w: Window<P>) needs { surface.System } {
         }
         if !more { break }
     }
-    w.surface.show(w.ui.canvas.pixels.view_of())
+    if drew || w.surface.is_exposed() { w.surface.show(w.ui.canvas.pixels.view_of()) }
 }
 
 /// Picks up what moved in the plugin.
@@ -95,10 +97,7 @@ priv fn Window.sync<P: Panel>(mut w: Window<P>) {
         let x = w.link.normal_at(i)
         if x != w.ui.normal[i] { w.ui.normal[i] = x; w.dirty = true }
     }
-    for i in 0..w.ui.meters.len() {
-        let x = w.link.meter_at(i)
-        if x != w.ui.meters[i] { w.ui.meters[i] = x; w.dirty = true }
-    }
+    if w.link.read_meters(mut w.ui.meters) { w.dirty = true }
     let version = w.link.kept_version()
     if version != w.version {
         w.version = version
@@ -120,7 +119,8 @@ priv fn Window.sync<P: Panel>(mut w: Window<P>) {
     let t = w.link.transport()
     if t.tempo != w.ui.transport.tempo || t.playing != w.ui.transport.playing || t.beat != w.ui.transport.beat {
         w.ui.sync_transport(t)
-        w.dirty = true
+        // Most windows don't show where the song is.
+        if w.ui.reads_transport { w.dirty = true }
     }
 }
 

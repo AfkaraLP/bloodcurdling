@@ -108,6 +108,8 @@ pub fn Surface.next(mut s: Surface) -> Option<Event> needs { System } {
 @derive(Copy, Eq)
 priv enum Report { Nothing, Exposed, User { event: Event } }
 
+/// Whether the system lost what was shown, so that it has to be [[Surface.show]]n again.
+pub fn Surface.is_exposed(s: Surface) -> bool { s.exposed }
 /// Puts a picture on the screen: 0xRRGGBB, row after row from the top. It sends only what changed.
 pub fn Surface.show(mut s: Surface, pixels: [u32]) needs { System } requires pixels.len() == s.width * s.height {
     let first: u64 = 0

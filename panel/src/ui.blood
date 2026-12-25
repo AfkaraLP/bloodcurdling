@@ -92,6 +92,8 @@ pub struct Ui {
     /// The list that is unfolded, and the button it hangs from.
     priv menu: Option<Menu>
     priv transport: vst.Transport
+    /// Whether the last drawing asked for it.
+    priv reads_transport: bool
     priv rate: f32
     /// What this panel calls its parameters, where that isn't their name.
     priv labels: Vec<Option<str>>
@@ -126,7 +128,7 @@ pub enum Edit { Begin { index: u64 }, Set { index: u64, normal: f64 }, End { ind
 pub fn Ui.new(specs: [vst.ParamSpec], size: Size, width: u64, height: u64) -> Ui {
     Ui {
         canvas: Canvas.new(width, height, size), theme: dark(0xFF8A3D), size, mouse: Mouse {}
-        held: 0, held_drawn: false, open: [], keys: [], menu: .None, transport: vst.Transport {}, rate: 48000.0, labels: [.None for _ in 0..specs.len()], tight: [false for _ in 0..specs.len()], travel: 0.0, frame: 0, moving: false
+        held: 0, held_drawn: false, open: [], keys: [], menu: .None, transport: vst.Transport {}, reads_transport: false, rate: 48000.0, labels: [.None for _ in 0..specs.len()], tight: [false for _ in 0..specs.len()], travel: 0.0, frame: 0, moving: false
         specs: [s.clone() for s in specs]
         normal: [s.normal(s.default) for s in specs]
         meters: Vec.filled(vst.METERS, 0.0)
@@ -184,6 +186,7 @@ pub fn Ui.beat(mut ui: Ui) { ui.frame += 1 }
 pub fn Ui.begin_frame(mut ui: Ui) {
     ui.held_drawn = false
     ui.moving = false
+    ui.reads_transport = false
 }
 /// Forgets the clicks this frame has seen, and returns the edits it made.
 pub fn Ui.end_frame(mut ui: Ui) -> Vec<Edit> {
@@ -275,7 +278,7 @@ pub fn Ui.level_at(ui: Ui, index: u64) -> f32 { ui.meters[index] }
 /// The sample rate the plugin plays at, for drawing what a filter does.
 pub fn Ui.rate(ui: Ui) -> f32 { ui.rate }
 /// The song's tempo and position.
-pub fn Ui.transport(ui: Ui) -> vst.Transport { ui.transport }
+pub fn Ui.transport(mut ui: Ui) -> vst.Transport { ui.reads_transport = true; ui.transport }
 /// One of the numbers the plugin keeps in the session: see [[vst.Kept]].
 pub fn Ui.kept(ui: Ui, index: u64) -> f32 requires index < ui.kept.len() { ui.kept[index] }
 /// Changes one, within its limits. The plugin gets it with the next block.
