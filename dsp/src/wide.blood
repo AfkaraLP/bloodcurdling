@@ -32,11 +32,15 @@ pub fn put(mut x: simd<f32, 8>, lane: u64, value: f32) {
     x = std.simd.f32x8.from_array(a)
 }
 
+/// How far each is from zero. `simd`'s own `abs` takes them one at a time.
+@inline
+pub fn abs(x: simd<f32, 8>) -> simd<f32, 8> { x.max(all(0.0) - x) }
+
 /// See [[dsp.sine]].
 @inline
 pub fn sine(phase: simd<f32, 8>) -> simd<f32, 8> {
     let t = phase - 0.25
-    quarter((all(0.25) - (t - ((t + dsp.ROUND) - dsp.ROUND)).abs()) * 6.283_185_3)
+    quarter((all(0.25) - abs(t - ((t + dsp.ROUND) - dsp.ROUND))) * 6.283_185_3)
 }
 @inline
 priv fn quarter(x: simd<f32, 8>) -> simd<f32, 8> {
@@ -272,7 +276,7 @@ pub fn Follower.set(mut f: Follower, lane: u64, rate: f32, attack: f32, release:
 @inline pub fn Follower.value(f: Follower) -> simd<f32, 8> { f.level }
 @inline
 pub fn Follower.next(mut f: Follower, x: simd<f32, 8>) -> simd<f32, 8> {
-    let target = x.abs()
+    let target = abs(x)
     f.level = target + (f.level - target) * pick(target > f.level, f.up, f.down)
     f.level
 }

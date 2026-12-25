@@ -592,14 +592,15 @@ priv fn drawing<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(aske
     }
     (vst.fixed(total.to_f64() / 100.0 / 1.0e6, 1), vst.fixed(worst.to_f64() / 1.0e6, 1))
 }
-/// The average and the slowest block over ten seconds, after a second of sound if it's silence
+/// The average of the quickest second of ten, which other programs disturbed the least, and the slowest block
+/// of them all, after a second of sound if it's silence
 /// that is being measured.
 priv fn timed<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(size: u64, asked: Asked, world: World, instrument: bool, notes: Vec<u8>, loud: bool, open: bool) -> (str, str) needs { std.sys.Clock } {
     let d = deck_in<T, P>(vst.Setup { rate: asked.rate.to_f32(), max_frames: size, channels: 2 }, asked.normal, asked.tempo, world.clone())
     d.stage.watch(open)
-    let blocks = asked.rate.to_u64() * 10 / size
     let lead = asked.rate.to_u64() / size
-    let (total, worst) = (0u64, 0u64)
+    let blocks = 10 * lead
+    let (total, worst, best) = (0u64, 0u64, std.u64.MAX)
     for n in notes { d.stage.push(0, .Event { event: .NoteOn { note: n, velocity: asked.velocity, channel: 0, id: -1 } }) }
     for b in 0..blocks + lead {
         let on = loud || b < lead
@@ -613,9 +614,10 @@ priv fn timed<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(size: u64, asked: Aske
         let took = std.sys.Clock.now() - start
         // The first second warms up the caches.
         if b >= lead { total += took; worst = std.num.max(worst, took) }
+        if b >= lead && b % lead == lead - 1 { best = std.num.min(best, total); total = 0 }
     }
     let budget = size.to_f64() / asked.rate.to_f64() * 1.0e9
-    (vst.fixed(total.to_f64() / blocks.to_f64() / budget * 100.0, 3), vst.fixed(worst.to_f64() / budget * 100.0, 2))
+    (vst.fixed(best.to_f64() / lead.to_f64() / budget * 100.0, 3), vst.fixed(worst.to_f64() / budget * 100.0, 2))
 }
 
 /// `look out.png Drive="12 dB"` draws the panel to a file, twice as large as it opens, after a

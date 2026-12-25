@@ -63,7 +63,7 @@ impl panel.Panel for Face { fn new() -> Self { Face {} } }
 | `vst.Length` | a list of note lengths, `time: vst.Length = .Eighth` |
 | a struct with `@derive(Copy, vst.Params)`, or an array of them | a group: `bands: [Band; 4]` makes "Bands 1 Freq" and so on |
 
-The unit comes from the default: dB, Hz, kHz, ms, s, %, st, ct, °, :1, beats, or a key such as `"C3"` (60) for a whole number. Values are kept in one unit each: **times in seconds, 100 % as 1.0, hertz**. Other settings: `curve: .Log`, `name: "Colour"`, and `id: "old_field"` to keep saved sessions working after renaming a field. `Params.Id.Level` names a parameter in UI code, `vst.at(Params.Id.Bands, 2, Band.Id.Freq)` one in an array of groups, and `vst.within(Params.Id.Amp, Amp.Id.Attack)` one in a single group. To start a group elsewhere, write a function: `bands: [Band; 4] = my_bands()`, with `Band { freq: Freq(80.0), ..vst.Params.start<Band>() }`.
+The unit comes from the default: dB, Hz, kHz, ms, s, %, st, ct, °, :1, beats, or a key such as `"C3"` (60) for a whole number. Values are kept in one unit each: **times in seconds, 100 % as 1.0, hertz**. Other settings: `curve: .Log`, `name: "Colour"`, and `id: "old_field"` to keep saved sessions working after renaming a field. `Params.Id.Level` names a parameter in UI code, `vst.at(Params.Id.Bands, 2, Band.Id.Freq)` one in an array of groups, and `vst.within(Params.Id.Amp, Amp.Id.Attack)` one in a single group. Deeper ones go from the outside in: `vst.at(Params.Id.Ops, 2, vst.at(Op.Id.To, 1, Route.Id.Amount))`. To start a group elsewhere, write a function: `bands: [Band; 4] = my_bands()`, with `Band { freq: Freq(80.0), ..vst.Params.start<Band>() }`.
 
 `@vst.Params(names: "Kick, Snare") drums: [Drum; 2]` makes "Kick Decay" out of "Drums 1 Decay". For a row of single values, use a struct with one field that has no name:
 
@@ -233,6 +233,8 @@ The drag also has `d.at`, the place on the panel, and `d.twice` for a double cli
 `ui.canvas.line`, `curve`, `area` (all that is below a curve), `glow` (light that adds up), `disc`, `arc` and the rest are in `mise run api panel`. For what no shape can draw, make the pixels yourself: `ui.canvas.image(rect, pixels, width, height)` stretches them over `rect`, and `ui.canvas.pixels_in(rect)` says how many it has. A shaded scene can be made at half of that and will look fine. `panel.eight_pixels(red, green, blue)` packs what `simd` code worked out. All of it runs on one core, on the thread that the host draws its own windows with, so keep the picture in the panel's struct and make it again only when something in it changed. `mise run speed` says how long a drawing takes while the plugin plays, and `mise run profile NAME window` where that goes.
 
 `ui.params<Params>()` has all the settings as the plugin sees them, and `ui.rate()` the sample rate, so a filter's curve can be drawn with the code that filters.
+
+Whenever a meter changes or `ui.animate()` asks for it, the whole window is drawn again, up to 60 times a second. `ui.redraw_at_most(30)` halves that for a window that is a lot to draw. Pictures that seldom change are best kept in the panel's struct, and drawn with `ui.canvas.image`.
 
 `ui.follow(id, d, d.x)` puts the parameter where the mouse is, along its own curve. One drag may move several parameters, at once or one after the other, as when painting over a row of steps. `ui.set` is for clicks. `ui.play(36, 0.8)` holds a key down for as long as it's called, for hearing a drum by pressing its name.
 
