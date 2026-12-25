@@ -39,9 +39,15 @@ pub enum Align { Left, Center, Right }
 /// A drag that is going on. `x` and `y` are where the mouse is in the rectangle, from 0 to 1, with
 /// `y` going up, and `at` is where it is on the panel, also outside of the rectangle.
 @derive(Copy)
-pub struct Drag { pub x: f32, pub y: f32, pub started: bool, pub ended: bool, pub at: Point
+pub struct Drag {
+    pub x: f32
+    pub y: f32
+    pub started: bool
+    pub ended: bool
+    pub at: Point
     /// Whether it starts with the second press of a double click. Only true together with `started`.
-    pub twice: bool }
+    pub twice: bool
+}
 
 @derive(Copy)
 priv struct Mouse {
@@ -61,6 +67,8 @@ priv struct Mouse {
     /// see [[Ui.drag_behind]].
     free: bool = false
     free_twice: bool = false
+    /// How far from the middle of its handle a drag took hold.
+    grip: Point = Point { x: 0.0, y: 0.0 }
 }
 
 priv struct Typing { index: u64, text: str }
@@ -255,6 +263,14 @@ pub fn Ui.label_for(mut ui: Ui, index: u64, size: f32, width: f32) -> str {
 pub fn Ui.spec_at(ui: Ui, index: u64) -> vst.ParamSpec { ui.specs[index].clone() }
 /// What `process` last wrote to a meter. Before it has run, what it writes in silence.
 pub fn Ui.level<M: vst.Choice>(ui: Ui, meter: M) -> f32 { ui.meters[vst.Choice.index(meter)] }
+/// A row of `count` meters as a curve: how high it is at `x`, from 0 to 1 along the row. For the levels
+/// of a [[dsp.Analyzer]], say.
+pub fn Ui.level_along(ui: Ui, first: u64, count: u64, x: f32) -> f32 requires count > 0 {
+    let at = (x * count.to_f32() - 0.5).clamp(0.0, (count - 1).to_f32())
+    let i = at.to_u64()
+    let (a, b) = (ui.level_at(first + i), ui.level_at(first + std.num.min(i + 1, count - 1)))
+    a + (b - a) * (at - i.to_f32())
+}
 pub fn Ui.level_at(ui: Ui, index: u64) -> f32 { ui.meters[index] }
 /// The sample rate the plugin plays at, for drawing what a filter does.
 pub fn Ui.rate(ui: Ui) -> f32 { ui.rate }
@@ -362,9 +378,10 @@ pub fn Ui.drag(mut ui: Ui, name: str, r: Rect) -> Option<Drag> { ui.drag_as(name
 /// The same for controls made in a loop: `ui.drag_nth("step", i, cell)`.
 pub fn Ui.drag_nth(mut ui: Ui, name: str, n: u64, r: Rect) -> Option<Drag> { ui.drag_as(name_key(name).wrapping_add(n), r) }
 /// A drag that starts on a small `handle`, and is measured across the whole of `area`: for a handle
-/// that moves over a graph.
-pub fn Ui.drag_within(mut ui: Ui, name: str, handle: Rect, area: Rect) -> Option<Drag> { ui.drag_over(name_key(name), handle, area) }
-pub fn Ui.drag_within_nth(mut ui: Ui, name: str, n: u64, handle: Rect, area: Rect) -> Option<Drag> { ui.drag_over(name_key(name).wrapping_add(n), handle, area) }
+/// that moves over a graph. `x` and `y` are where the middle of the handle belongs, so that it doesn't
+/// jump when somebody takes it by its edge.
+pub fn Ui.drag_within(mut ui: Ui, name: str, handle: Rect, area: Rect) -> Option<Drag> { ui.drag_by(name_key(name), handle, area) }
+pub fn Ui.drag_within_nth(mut ui: Ui, name: str, n: u64, handle: Rect, area: Rect) -> Option<Drag> { ui.drag_by(name_key(name).wrapping_add(n), handle, area) }
 /// A drag that only starts where nothing else took the press, wherever in `draw` that is drawn: for a
 /// background to play on or turn, with knobs, menus and handles over it.
 ///
@@ -399,16 +416,24 @@ priv fn name_key(name: str) -> u64 {
     h | (1 << 63)
 }
 priv fn Ui.drag_as(mut ui: Ui, me: u64, r: Rect) -> Option<Drag> { ui.drag_over(me, r, r) }
+priv fn Ui.drag_by(mut ui: Ui, me: u64, handle: Rect, r: Rect) -> Option<Drag> {
+    let .Some(d) = ui.drag_over(me, handle, r) else { return .None }
+    let middle = handle.center()
+    if d.started { ui.mouse.grip = Point { x: d.at.x - middle.x, y: d.at.y - middle.y } }
+    let (x, y) = r.place_of(Point { x: d.at.x - ui.mouse.grip.x, y: d.at.y - ui.mouse.grip.y })
+    .Some(Drag { x, y, ..d })
+}
+/// Where `p` is in `r`, from 0 to 1, with `y` going up.
+priv fn Rect.place_of(r: Rect, p: Point) -> (f32, f32) {
+    (((p.x - r.x) / r.width.max(1.0)).clamp(0.0, 1.0), (1.0 - (p.y - r.y) / r.height.max(1.0)).clamp(0.0, 1.0))
+}
 priv fn Ui.drag_over(mut ui: Ui, me: u64, handle: Rect, r: Rect) -> Option<Drag> {
     let started = ui.mouse.pressed && ui.held == 0 && !ui.is_covered() && handle.contains(ui.mouse.at)
     if started { ui.held = me }
     if ui.held != me { return .None }
     ui.held_drawn = true
-    let p = ui.mouse.at
-    .Some(Drag {
-        x: ((p.x - r.x) / r.width.max(1.0)).clamp(0.0, 1.0), y: (1.0 - (p.y - r.y) / r.height.max(1.0)).clamp(0.0, 1.0)
-        started, ended: ui.mouse.released, at: p, twice: started && ui.mouse.twice
-    })
+    let (x, y) = r.place_of(ui.mouse.at)
+    .Some(Drag { x, y, started, ended: ui.mouse.released, at: ui.mouse.at, twice: started && ui.mouse.twice })
 }
 
 /// One line of text, centered up and down in `r`.

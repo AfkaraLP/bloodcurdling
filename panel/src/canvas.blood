@@ -349,6 +349,30 @@ pub fn Canvas.curve(mut c: Canvas, r: Rect, thickness: f32, color: Color, f: (f3
     }
 }
 
+/// Everything below the curve `y = f(x)`, both from 0 to 1 across `r`: a spectrum, or a wave as a surface.
+pub fn Canvas.area(mut c: Canvas, r: Rect, color: Color, f: (f32) -> f32) {
+    let k = c.scale
+    let (x0, y0, w, h) = (c.left + r.x * k, c.top + r.y * k, r.width * k, r.height * k)
+    let s = c.span(x0 + 1.0, y0 + 1.0, x0 + w - 2.0, y0 + h - 2.0)
+    if s.x1 <= s.x0 { return }
+    // How high it is at every pixel's edge.
+    let ys = [y0 + h * (1.0 - f(((x.to_f32() - x0) / w).clamp(0.0, 1.0)).clamp(0.0, 1.0)) for x in s.x0..=s.x1]
+    let (top, deep) = (ys[0], ys[0])
+    for y in ys { top = top.min(y); deep = deep.max(y) }
+    let ink = Ink.of(color)
+    // How far it is from the curve straight down, and to its nearest point.
+    let lean = [1.0 / (1.0 + (ys[i + 1] - ys[i]) * (ys[i + 1] - ys[i])).sqrt() for i in 0..s.x1 - s.x0]
+    for y in within(top - 1.0, s.y0, s.y1)..s.y1 {
+        let (py, row) = (y.to_f32() + 0.5, y * c.width)
+        // Below its lowest point there's nothing to work out.
+        if py > deep + 1.0 { c.flat(row + s.x0, row + s.x1, color); continue }
+        for i in 0..lean.len() {
+            let cover = ((py - (ys[i] + ys[i + 1]) * 0.5) * lean[i] + 0.5).clamp(0.0, 1.0)
+            if cover > 0.0 { c.lay(row + s.x0 + i, ink, cover) }
+        }
+    }
+}
+
 /// A picture of your own, stretched over `r`: `width` by `height` pixels as `0x00RRGGBB`, row by row.
 /// [[Canvas.pixels_in]] says how many pixels `r` has. With exactly that many they are copied, and with
 /// fewer, which are quicker to make, what is between them is blended.
