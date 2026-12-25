@@ -275,7 +275,7 @@ Hosts keep a plugin's code until they end, so restart them after an install.
 
 ## Examples
 
-`examples/` has small ones, and the tasks take their names too: `gain`, `tremolo` (time from the song, a list, presets, lamps), `echo` (a delay with a filter in its loop, and a tail), `beep` (one note at a time), `arp` (sends notes on the beat) and `xy_filter` (a control of your own, and a test of the window).
+The tasks take the names in `examples/` too. Small: `gain`, `tremolo` (song time, presets), `echo`, `beep` (one note), `arp`, and `xy_filter` (a control of your own). Large: `sanguine` (own pixels), `autopsy` (files), `bonebox` (kept numbers), `mausoleum` (`prepare`), `tetrad` (groups), `rime` (`RealFft`).
 
 ## Where Blood is strict
 

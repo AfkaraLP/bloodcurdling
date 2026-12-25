@@ -1,0 +1,82 @@
+/// Bass, middle and treble: three capacitors and three pots between the preamp and the power amp, solved as the
+/// circuit they are. That's why the knobs lean on each other, as in the amp.
+namespace sanguine
+
+/// The parts, in ohms and farads.
+@derive(Copy)
+pub struct Parts { slope: f32, treble: f32, bass: f32, middle: f32, c1: f32, c2: f32, c3: f32 }
+pub fn Era.parts(e: Era) -> Parts {
+    match e {
+        // Scooped and wide.
+        .American => Parts { slope: 100_000.0, treble: 250_000.0, bass: 250_000.0, middle: 10_000.0, c1: 250.0e-12, c2: 100.0e-9, c3: 47.0e-9 }
+        // More middle, and higher up.
+        .British => Parts { slope: 33_000.0, treble: 220_000.0, bass: 1_000_000.0, middle: 25_000.0, c1: 470.0e-12, c2: 22.0e-9, c3: 22.0e-9 }
+    }
+}
+
+/// The solved circuit: what comes out, and the voltage across each capacitor, from what goes in and what each
+/// capacitor remembers.
+@derive(Copy)
+pub struct Network { out: [f32; 4], across: [[f32; 4]; 3], twice: [f32; 3] }
+/// The pots go from 0 to 1.
+pub fn Network.new(parts: Parts, bass: f32, middle: f32, treble: f32, rate: f32) -> Network {
+    let r = rate * OVER
+    // By the trapezoidal rule a capacitor is a resistor and a current that it remembers.
+    let (g1, g2, g3) = (2.0 * parts.c1 * r, 2.0 * parts.c2 * r, 2.0 * parts.c3 * r)
+    // The bass pot turns logarithmically, or all of it would happen in the first tenth.
+    let low = parts.bass * ((3.4 * (bass - 1.0)).exp() - 0.0334) / 0.9666
+    let slope = 1.0 / parts.slope
+    let top = 1.0 / parts.treble
+    let side = 1.0 / (low + (1.0 - middle) * parts.middle + 50.0)
+    let ground = 1.0 / (middle * parts.middle + 50.0)
+    // Four places: the top of the treble pot, behind the slope resistor, the bottom of the treble pot, and the
+    // wiper of the middle one. What flows into each flows out again.
+    let m: [[f32; 8]; 4] = [
+        [g1 + top, 0.0, -top, 0.0, g1, -1.0, 0.0, 0.0]
+        [0.0, slope + g2 + g3, -g2, -g3, slope, 0.0, 1.0, 1.0]
+        [-top, -g2, top + g2 + side, -side, 0.0, 0.0, -1.0, 0.0]
+        [0.0, -g3, -side, g3 + side + ground, 0.0, 0.0, 0.0, -1.0]
+    ]
+    // Gauss and Jordan. The circuit keeps the diagonal the largest, so there's no need to look for a pivot.
+    for k in 0..4 {
+        let part = 1.0 / m[k][k]
+        for j in 0..8 { m[k][j] = m[k][j] * part }
+        for i in 0..4 {
+            if i == k { continue }
+            let f = m[i][k]
+            for j in 0..8 { m[i][j] = m[i][j] - f * m[k][j] }
+        }
+    }
+    let n = Network { out: [0.0; 4], across: [[0.0; 4]; 3], twice: [2.0 * g1, 2.0 * g2, 2.0 * g3] }
+    for j in 0..4 {
+        let (a, b, c, d) = (m[0][j + 4], m[1][j + 4], m[2][j + 4], m[3][j + 4])
+        n.out[j] = c + (a - c) * treble
+        n.across[0][j] = (if j == 0 { 1.0 } else { 0.0 }) - a
+        n.across[1][j] = b - c
+        n.across[2][j] = b - d
+    }
+    n
+}
+/// How much of a frequency gets through, for the tests.
+pub fn Network.at(n: Network, hz: f32, rate: f32) -> f32 {
+    let (stack, peak): (Stack, f32) = (Stack.new(), 0.0)
+    let count = (rate * OVER * 0.25).to_u64()
+    for i in 0..count {
+        let y = stack.next(n, dsp.wide.all(dsp.sine((i.to_f32() * hz / (rate * OVER)).fract())))
+        if i > count / 2 { peak = peak.max(y.lane(0).abs()) }
+    }
+    peak
+}
+
+@derive(Copy)
+pub struct Stack { memory: [simd<f32, 8>; 3] }
+pub fn Stack.new() -> Stack { Stack { memory: [dsp.wide.all(0.0); 3] } }
+@inline
+pub fn Stack.next(mut s: Stack, n: Network, x: simd<f32, 8>) -> simd<f32, 8> {
+    let m = s.memory
+    for k in 0..3 {
+        let w = n.across[k]
+        s.memory[k] = (x * w[0] + m[0] * w[1] + m[1] * w[2] + m[2] * w[3]) * n.twice[k] - m[k]
+    }
+    x * n.out[0] + m[0] * n.out[1] + m[1] * n.out[2] + m[2] * n.out[3]
+}

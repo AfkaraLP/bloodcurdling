@@ -1,0 +1,139 @@
+/// From a file to a room: what the plugin does to an impulse response before it plays it, and what the window gets to see of it.
+namespace mausoleum
+
+/// No more of a file than this is played.
+pub const LONGEST: f32 = 10.0
+/// The waterfall: so many moments, each with the level of so many frequencies.
+pub const SLICES: u64 = 96
+pub const BANDS: u64 = 128
+/// The lowest level it shows, in dB below the loudest.
+pub const DEPTH: f32 = 80.0
+
+/// What travels with a room, before the levels of the waterfall. See [[Facts.read]].
+pub const HEAD: u64 = 5
+@derive(Copy)
+pub struct Facts { pub seconds: f32, pub decay: f32, pub reverse: bool, pub file_seconds: f32 }
+pub fn Facts.read(found: [f32]) -> Option<Facts> {
+    if found.len() < HEAD { .None } else { .Some(Facts { seconds: found[0], decay: found[1], reverse: found[2] > 0.5, file_seconds: found[3] }) }
+}
+
+/// The impulse response as it is heard, one list per channel, and how long the file was. Never longer than [[LONGEST]].
+pub fn shaped(file: Option<vst.Sound>, rate: f32, channels: u64, decay: f32, reverse: bool) -> (Vec<Vec<f32>>, f32) {
+    let (all, seconds) = match file { .Some(f) => (from_file(f, rate, channels), f.frames().to_f32() / f.rate), .None => (hall(rate, channels), HALL) }
+    for xs in mut all {
+        shorten(mut xs, rate, decay)
+        if reverse { let n = xs.len(); for i in 0..n / 2 { let x = xs[i]; xs[i] = xs[n - 1 - i]; xs[n - 1 - i] = x } }
+    }
+    // As loud as what comes in, for noise, whatever the file's level is.
+    let power: f64 = 0.0
+    for xs in all { for x in xs { power += x.to_f64() * x.to_f64() } }
+    power /= std.num.max(all.len(), 1).to_f64()
+    let gain = if power > 0.0 { (1.0 / power.sqrt()).to_f32() } else { 0.0 }
+    for xs in mut all { for x in mut xs { x *= gain } }
+    (all, seconds)
+}
+priv fn from_file(f: vst.Sound, rate: f32, channels: u64) -> Vec<Vec<f32>> {
+    let most = (LONGEST * f.rate).to_u64()
+    let sides = std.num.min(f.channels, 2)
+    let loudest: f32 = 0.0
+    for ch in 0..sides { for x in f.channel(ch) { if x.is_finite() { loudest = loudest.max(x.abs()) } } }
+    // The end of a file is often silent, and playing silence costs as much as anything.
+    let end: u64 = 0
+    for ch in 0..sides {
+        let xs = f.channel(ch)
+        let n = xs.len()
+        while n > end && !(xs[n - 1].abs() > loudest * 0.000_03) { n -= 1 }
+        end = std.num.max(end, n)
+    }
+    let kept = std.num.min(end, most)
+    let part = [[if x.is_finite() && loudest > 0.0 { x / loudest } else { 0.0 } for x in f.channel(ch)[0..kept]] for ch in 0..sides]
+    if channels == 1 && sides == 2 { part = [[0.5 * (part[0][i] + part[1][i]) for i in 0..kept]] }
+    let out = [dsp.resampled(xs, f.rate, rate) for xs in part]
+    if end > most { for xs in mut out { fade_end(mut xs, rate) } }
+    out
+}
+/// Something cut off in the middle would click.
+priv fn fade_end(mut xs: Vec<f32>, rate: f32) {
+    let n = std.num.min((0.05 * rate).to_u64(), xs.len())
+    let from = xs.len() - n
+    for i in 0..n { xs[from + i] *= 0.5 + 0.5 * dsp.sine(0.25 + 0.5 * (i + 1).to_f32() / n.to_f32()) }
+}
+/// Makes it die away sooner. At 1 it's left alone, at a half it's silent by the middle.
+priv fn shorten(mut xs: Vec<f32>, rate: f32, decay: f32) {
+    if decay >= 0.999 || xs.is_empty() { return }
+    // Decibels a frame, so that 60 more are gone after `decay` of the length.
+    let steep = 60.0 * (1.0 - decay) / (decay * xs.len().to_f32())
+    let end = std.num.min((90.0 / steep).to_u64() + 1, xs.len())
+    let short = end < xs.len()
+    while xs.len() > end { let _ = try xs.pop() }
+    for i in 0..end { xs[i] *= dsp.gain(-steep * i.to_f32()) }
+    if short { fade_end(mut xs, rate) }
+}
+
+priv const HALL: f32 = 3.2
+/// The room it starts with: a few early reflections, and noise that dies away, the high part first.
+priv fn hall(rate: f32, channels: u64) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    for ch in 0..channels {
+        let noise = dsp.Noise.new(11 + ch)
+        let (low, high) = (dsp.Crossover.new(350.0, rate), dsp.Crossover.new(3000.0, rate))
+        let xs: Vec<f32> = Vec.with_capacity((HALL * rate).to_u64())
+        for i in 0..(HALL * rate).to_u64() {
+            let t = i.to_f32() / rate
+            let (a, rest) = low.next(noise.next())
+            let (b, c) = high.next(rest)
+            let tail = a * dsp.exp2(-t * 3.4) + b * dsp.exp2(-t * 4.1) + c * dsp.exp2(-t * 9.0)
+            xs.push(0.12 * tail * (1.0 - dsp.exp2(-t * 60.0)))
+        }
+        for k in 0..14 {
+            // Unevenly spaced, and elsewhere on the other side.
+            let t = 0.007 + 0.0061 * k.to_f32() + 0.0023 * dsp.sine(k.to_f32() * 0.381 + ch.to_f32() * 0.27)
+            xs[(t * rate).to_u64()] += 0.5 * dsp.exp2(-t * 22.0) * if (k * 5 + ch) % 3 == 0 { -1.0 } else { 1.0 }
+        }
+        fade_end(mut xs, rate)
+        out.push(xs)
+    }
+    out
+}
+
+/// How loud each frequency is at each moment, from 0 to 1 over [[DEPTH]] decibels: one row of [[BANDS]] for each of [[SLICES]].
+pub fn waterfall(all: Vec<Vec<f32>>, rate: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(SLICES * BANDS, 0.0)
+    let n: u64 = if all.is_empty() { 0 } else { all[0].len() }
+    if n == 0 { return out }
+    // About 85 ms, and less for something short, or it would be one large blur.
+    let size: u64 = if rate > 128_000.0 { 16_384 } else if rate > 64_000.0 { 8192 } else { 4096 }
+    let wide = std.num.min(std.num.max(n / 16, size / 16), size)
+    let hann = [0.5 - 0.5 * dsp.sine(0.25 + (i.to_f32() + 0.5) / wide.to_f32()) for i in 0..wide]
+    let (fft, bins, piece) = (dsp.RealFft.new(size), dsp.Bins.new(size), Vec.filled(size, 0.0f32))
+    let power: Vec<f32> = Vec.filled(size / 2 + 1, 0.0)
+    let most: f32 = 0.0
+    for s in 0..SLICES {
+        for x in mut power { x = 0.0 }
+        // The piece around this moment. Before the beginning there's nothing.
+        let middle = s * (n - 1) / (SLICES - 1)
+        for xs in all {
+            for i in 0..wide { let k = middle + i; piece[i] = if k >= wide / 2 && k - wide / 2 < n { xs[k - wide / 2] * hann[i] } else { 0.0 } }
+            fft.forward(piece, mut bins)
+            for k in 0..power.len() { power[k] += bins.re[k] * bins.re[k] + bins.im[k] * bins.im[k] }
+        }
+        for b in 0..BANDS {
+            let x = in_band(power, b, size.to_f32() / rate)
+            out[s * BANDS + b] = x
+            most = most.max(x)
+        }
+    }
+    for x in mut out { x = if most > 0.0 { (1.0 + dsp.decibels((x / most).sqrt()) / DEPTH).clamp(0.0, 1.0) } else { 0.0 } }
+    out
+}
+/// The average between a band's edges, or a place between two bins if it's narrower than they are.
+priv fn in_band(power: [f32], b: u64, scale: f32) -> f32 {
+    let (from, at, to) = (hz_of(b.to_f32() - 0.5) * scale, hz_of(b.to_f32()) * scale, hz_of(b.to_f32() + 0.5) * scale)
+    let last = power.len() - 1
+    if at >= last.to_f32() { return 0.0 }
+    if to - from < 2.0 { let k = at.to_u64(); return dsp.mix(power[k], power[k + 1], at - k.to_f32()) }
+    let (first, end, sum) = (from.round().to_u64(), std.num.min(to.round().to_u64(), last), 0.0f32)
+    for k in first..=end { sum += power[k] }
+    sum / (std.num.max(end + 1, first + 1) - first).to_f32()
+}
+pub fn hz_of(band: f32) -> f32 { dsp.hz_at(band / (BANDS - 1).to_f32()) }

@@ -1,0 +1,384 @@
+/// Autopsy: plays a WAV file, pitched over the keyboard, with a loop that fades into itself. It can be
+/// cut into slices, and each slice sits on a key of its own. All other keys play the whole region.
+namespace autopsy
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Root = u32 where self >= 0 && self <= 127
+pub type Tune = f32 where self >= -24.0 && self <= 24.0
+pub type Seconds = f32 where self >= 0.001 && self <= 10.0
+pub type Level = f32 where self >= -60.0 && self <= 12.0
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Loop { Off, On, @vst.Choice(name: "Until Release") UntilRelease }
+/// How the end of the loop turns into its start.
+@derive(Copy, Eq, vst.Choice)
+pub enum Shape {
+    /// As loud throughout if the two ends have nothing to do with each other: drums, noise, chords.
+    @vst.Choice(name: "Equal Power") Power
+    /// As loud throughout if the two ends are in phase: a steady tone.
+    Linear
+}
+
+/// Places in the file go from 0 to 1, so they mean something for any file.
+@derive(Copy, vst.Params)
+pub struct Params {
+    @vst.Params(default: "0 %")
+    start: Percent
+    @vst.Params(default: "100 %")
+    end: Percent
+    loop_mode: Loop = .Off
+    @vst.Params(default: "25 %")
+    loop_start: Percent
+    @vst.Params(default: "75 %")
+    loop_end: Percent
+    /// How much of the loop is spent fading.
+    @vst.Params(default: "10 %")
+    loop_fade: Percent
+    fade_shape: Shape = .Power
+    /// Whether slices play to their end when the key is let go early.
+    ring_out: bool = true
+    @vst.Params(default: "C3")
+    root: Root
+    @vst.Params(default: "0 st")
+    tune: Tune
+    @vst.Params(default: "1 ms", curve: .Log)
+    attack: Seconds
+    @vst.Params(default: "1 s", curve: .Log)
+    decay: Seconds
+    @vst.Params(default: "100 %")
+    sustain: Percent
+    @vst.Params(default: "50 ms", curve: .Log)
+    release: Seconds
+    @vst.Params(default: "-6 dB")
+    level: Level
+}
+
+// Slices
+
+/// How many slices there can be. The session keeps two numbers for each: first come all the places
+/// where they start, from 0 to 1 or -1 for no slice, and then all their keys.
+pub const SLICES: u64 = 64
+pub const NO_SLICE: f32 = -1.0
+/// Where new slices go on the keyboard: C1, as on a drum machine.
+pub const FIRST_KEY: u64 = 36
+
+/// The place of slice `i`, if there is one.
+pub fn slice_at(kept: [f32], i: u64) -> Option<f32> {
+    let x = kept[i]
+    if x >= 0.0 && x < 1.0 { .Some(x) } else { .None }
+}
+pub fn slice_key(kept: [f32], i: u64) -> u8 { kept[SLICES + i].clamp(0.0, 127.0).round().to_u8() }
+/// The slice on a key.
+pub fn slice_on(kept: [f32], key: u8) -> Option<u64> {
+    for i in 0..SLICES { if slice_at(kept, i).is_some() && slice_key(kept, i) == key { return .Some(i) } }
+    .None
+}
+/// Where the slice that starts at `x` ends: where the next one starts, or at the end of the file.
+pub fn slice_end(kept: [f32], x: f32) -> f32 {
+    let end: f32 = 1.0
+    for i in 0..SLICES { if slice_at(kept, i) is .Some(y) { if y > x && y < end { end = y } } }
+    end
+}
+
+// The region
+
+/// What the handles mean for a file with so many frames: whole frames, in order, whatever the
+/// parameters say.
+@derive(Copy)
+pub struct Region { pub from: f64, pub to: f64, pub loop_from: f64, pub loop_to: f64, pub fade: f64 }
+/// Shorter loops than this are made longer.
+const SHORTEST_LOOP: f64 = 16.0
+
+pub fn region_of(p: Params, frames: u64) -> Region {
+    let n = frames.to_f64()
+    let (from, to) = in_order(p.start, p.end, n)
+    let (a, b) = in_order(p.loop_start, p.loop_end, n)
+    let loop_from = a.clamp(from, (to - SHORTEST_LOOP).max(from))
+    let loop_to = b.clamp((loop_from + SHORTEST_LOOP).min(to), to)
+    let share: f32 = p.loop_fade
+    // What fades in is the sound before the loop, so there has to be some.
+    Region { from, to, loop_from, loop_to, fade: (share.to_f64() * (loop_to - loop_from)).min(loop_from) }
+}
+priv fn in_order(a: f32, b: f32, n: f64) -> (f64, f64) {
+    let (x, y) = ((a.to_f64() * n).round(), (b.to_f64() * n).round())
+    (x.min(y), x.max(y))
+}
+
+/// How loud what ends and what begins are, `t` of the way through a fade.
+@inline
+pub fn fade_gains(shape: Shape, t: f32) -> (f32, f32) {
+    match shape {
+        .Power => ((1.0 - t).max(0.0).sqrt(), t.max(0.0).sqrt())
+        .Linear => (1.0 - t, t)
+    }
+}
+
+// Reading the sound
+
+/// The loop as a voice goes round it, in frames.
+@derive(Copy)
+priv struct Round {
+    on: bool
+    from: i64
+    to: i64
+    fade: f64
+    /// Whether it has been round, so that what is before the start is the end.
+    again: bool
+}
+@inline
+priv fn sample(xs: [f32], i: i64) -> f32 { if i >= 0 && i.to_u64() < xs.len() { xs[i.to_u64()] } else { 0.0 } }
+
+/// Which four samples the sound between two of them depends on, and how much. Both channels share it.
+@derive(Copy)
+priv struct Spot {
+    first: u64
+    /// Whether the four are side by side and all there, as they are nearly always.
+    is_plain: bool
+    before: i64, here: i64, after: i64, later: i64
+    a: f32, b: f32, c: f32, d: f32
+}
+/// `at` lies on a smooth curve through the samples around it.
+@inline
+priv fn spot(at: f64, frames: i64, r: Round) -> Spot {
+    let here = at.to_i64()
+    let (before, after, later) = (here - 1, here + 1, here + 2)
+    let t = (at - here.to_f64()).to_f32()
+    let (t2, t3) = (t * t, t * t * t)
+    let is_plain = before >= 0 && later < frames
+    // At the seam of a loop the neighbours are on the other side.
+    if r.on && here < r.to && (later >= r.to || before < r.from) {
+        let length = r.to - r.from
+        if before < r.from && here >= r.from && r.again && r.fade == 0.0 { before += length; is_plain = false }
+        if after >= r.to { after -= length; is_plain = false }
+        if later >= r.to { later -= length; is_plain = false }
+    }
+    Spot {
+        first: if is_plain { before.to_u64() } else { 0 }, is_plain, before, here, after, later
+        a: t2 - (t + t3) * 0.5, b: 1.0 + t3 * 1.5 - t2 * 2.5, c: t * 0.5 + t2 * 2.0 - t3 * 1.5, d: (t3 - t2) * 0.5
+    }
+}
+@inline
+priv fn read(xs: [f32], s: Spot) -> f32 {
+    if s.is_plain && s.first + 3 < xs.len() {
+        return xs[s.first] * s.a + xs[s.first + 1] * s.b + xs[s.first + 2] * s.c + xs[s.first + 3] * s.d
+    }
+    sample(xs, s.before) * s.a + sample(xs, s.here) * s.b + sample(xs, s.after) * s.c + sample(xs, s.later) * s.d
+}
+
+// Voices
+
+/// One note.
+///
+/// Whenever the sound jumps, because a note is cut short, a key is played again or somebody drags the
+/// loop away, what it jumped by is added back and dies away within a few milliseconds. So it never clicks.
+@derive(Copy)
+pub struct Note {
+    key: u8 = 0
+    velocity: f32 = 0.0
+    bend: f32 = 0.0
+    /// Pressed, but [[Autopsy.begin]] hasn't said yet what to play.
+    waits: bool = false
+    held: bool = false
+    rings_out: bool = false
+    /// Where a slice ends. `None` plays the region, whose handles can move meanwhile.
+    slice_to: Option<f64> = .None
+    at: f64 = 0.0
+    ended: bool = true
+    again: bool = false
+    /// The loop as it was in the last block.
+    was: [f64; 3] = [0.0; 3]
+    env: dsp.Envelope = dsp.Envelope.new()
+    out: [f32; 2] = [0.0; 2]
+    jumped: bool = false
+    rest: [f32; 2] = [0.0; 2]
+}
+impl vst.Voice for Note {
+    fn press(mut voice: Self, key: vst.Key) {
+        let env = dsp.Envelope.new()
+        env.press()
+        voice = Note { key: key.note, velocity: key.velocity, waits: true, held: true, ended: false, env, out: voice.out, rest: voice.rest, jumped: !key.fresh }
+    }
+    fn release(mut voice: Self, lane: u64) {
+        voice.held = false
+        if !voice.rings_out { voice.env.release() }
+    }
+    fn is_idle(voice: Self, lane: u64) -> bool { voice.is_over() && !voice.jumped && voice.rest[0] == 0.0 && voice.rest[1] == 0.0 }
+    fn bend(mut voice: Self, lane: u64, semitones: f32) { voice.bend = semitones }
+}
+@inline
+priv fn Note.is_over(v: Note) -> bool { v.ended || v.env.is_idle() }
+priv fn Note.stop(mut v: Note) {
+    if !v.is_over() { v.jumped = true }
+    v.ended = true
+}
+/// Below this, what is left of a jump is dropped.
+const NOTHING: f32 = 0.000_01
+@inline
+priv fn fallen(x: f32, keep: f32) -> f32 { if x.abs() < NOTHING { 0.0 } else { x * keep } }
+
+@derive(Copy)
+priv struct How { step: f64, steps: dsp.Steps, area: Region, loop_mode: Loop, shape: Shape, keep: f32 }
+
+/// Adds `frames` of a note to `left` and `right`.
+priv fn Note.play(mut v: Note, xs: [f32], ys: [f32], how: How, frames: u64, mut left: Vec<f32>, mut right: Vec<f32>) {
+    let r = how.area
+    let is_slice = v.slice_to.is_some()
+    let to = v.slice_to ?? r.to
+    let on = !is_slice && r.loop_to - r.loop_from >= 2.0 && (how.loop_mode == .On || (how.loop_mode == .UntilRelease && v.held))
+    let now: [f64; 3] = if on { [r.loop_from, r.loop_to, r.fade] } else { [0.0; 3] }
+    if now[0] != v.was[0] || now[1] != v.was[1] || now[2] != v.was[2] {
+        // Another loop only makes it jump where it was fading, or is now.
+        let was_fading = v.was[1] > 0.0 && v.at > v.was[1] - v.was[2]
+        if was_fading || (on && v.at > r.loop_to - r.fade) { v.jumped = true }
+        v.was = now
+    }
+    let length = r.loop_to - r.loop_from
+    let samples = xs.len().to_i64()
+    let fade_from = r.loop_to - r.fade
+    let shorter = if r.fade > 0.0 { (1.0 / r.fade).to_f32() } else { 0.0 }
+    let round = Round { on, from: r.loop_from.to_i64(), to: r.loop_to.to_i64(), fade: r.fade, again: v.again }
+    for i in 0..frames {
+        if on && v.at >= r.loop_to {
+            v.at = r.loop_from + (v.at - r.loop_from) % length
+            v.again = true
+            round.again = true
+        }
+        if v.at >= to { v.stop() }
+        let (a, b) = (0.0f32, 0.0f32)
+        if !v.is_over() {
+            let gain = v.env.move_on(how.steps) * v.velocity
+            let here = spot(v.at, samples, round)
+            a = read(xs, here)
+            b = read(ys, here)
+            if on && v.at > fade_from {
+                // Towards its end, the loop turns into what comes before its start.
+                let (out, in_) = fade_gains(how.shape, (v.at - fade_from).to_f32() * shorter)
+                let there = spot(v.at - length, samples, Round { on: false, ..round })
+                a = a * out + read(xs, there) * in_
+                b = b * out + read(ys, there) * in_
+            }
+            a *= gain
+            b *= gain
+            v.at += how.step
+        } else if !v.jumped && v.rest[0] == 0.0 && v.rest[1] == 0.0 {
+            v.out = [0.0, 0.0]
+            return
+        }
+        if v.jumped {
+            v.rest = [v.out[0] - a, v.out[1] - b]
+            v.jumped = false
+        }
+        v.rest = [fallen(v.rest[0], how.keep), fallen(v.rest[1], how.keep)]
+        v.out = [a + v.rest[0], b + v.rest[1]]
+        left[i] += v.out[0]
+        right[i] += v.out[1]
+    }
+}
+
+// The plugin
+
+pub const VOICES: u64 = 32
+
+@derive(vst.Fuzz)
+@vst.Fuzz(huge: true)
+pub struct Autopsy {
+    /// The framework keeps this up to date.
+    params: Params
+    voices: vst.Voices<Note>
+    /// In semitones.
+    wheel: f32
+    level: dsp.Smooth
+    left: Vec<f32>
+    right: Vec<f32>
+}
+
+/// Decides what a note that was just pressed plays.
+priv fn Autopsy.begin(mut plugin: Autopsy, kept: [f32], frames: u64) {
+    let r = region_of(plugin.params, frames)
+    let rings_out = plugin.params.ring_out
+    for v in mut plugin.voices.all {
+        if !v.waits { continue }
+        v.waits = false
+        v.at = r.from
+        if slice_on(kept, v.key) is .Some(i) {
+            // The handles cut slices short, too.
+            let x = slice_at(kept, i) ?? 0.0
+            v.at = (x.to_f64() * frames.to_f64()).round().max(r.from)
+            v.slice_to = .Some((slice_end(kept, x).to_f64() * frames.to_f64()).round().min(r.to))
+            v.rings_out = rings_out
+        }
+    }
+}
+
+impl vst.Plugin<Params> for Autopsy {
+    fn info() -> vst.Info {
+        vst.Info {
+            name: "Autopsy", vendor: "Examples", role: .Instrument, sounds: 1, bends_notes: true
+            keeps: vst.Kept { count: 2 * SLICES, low: NO_SLICE, high: 127.0 }
+        }
+    }
+    fn kept_at_first(index: u64) -> f32 { if index < SLICES { NO_SLICE } else { (FIRST_KEY + index - SLICES).to_f32() } }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        Autopsy {
+            params, voices: vst.Voices.new([Note {} for _ in 0..VOICES]), wheel: 0.0, level: dsp.Smooth.new(setup.rate, 0.01, dsp.gain(params.level))
+            left: Vec.filled(setup.max_frames, 0.0), right: Vec.filled(setup.max_frames, 0.0)
+        }
+    }
+
+    // The file as it is. Notes read it at whatever speed its rate asks for.
+    fn prepare(setup: vst.Setup, slot: u64, params: Params, kept: [f32], move file: Option<vst.Sound>) -> vst.Sound { move file ?? beat(setup.rate) }
+    fn picture(slot: u64, sound: vst.Sound) -> Vec<f32> { picture_of(sound) }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        plugin.voices.event(event)
+        match event {
+            .NoteOn { .. } => plugin.begin(io.all_kept(), io.sound(0).frames())
+            .Bend { amount } => { plugin.wheel = amount * 2.0 }
+            // Notes don't go on in the middle of another file.
+            .Sound { .. } => { for v in mut plugin.voices.all { v.stop() } }
+            _ => {}
+        }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let frames = io.frames()
+        let length = io.sound(0).frames()
+        for i in 0..frames { plugin.left[i] = 0.0; plugin.right[i] = 0.0 }
+
+        let speed = io.sound(0).rate.to_f64() / io.rate().to_f64()
+        let tune: f32 = p.tune
+        let how = How {
+            step: speed, area: region_of(p, length), loop_mode: p.loop_mode, shape: p.fade_shape, keep: dsp.keep_for(io.rate(), 0.002)
+            steps: dsp.Adsr { attack: p.attack, decay: p.decay, sustain: p.sustain, release: p.release }.steps(io.rate())
+        }
+        for v in mut plugin.voices.all {
+            if vst.is_silent(v) { continue }
+            // A slice sounds as it is, wherever its key happens to be.
+            let from_root = if v.slice_to.is_some() { 0.0 } else { v.key.to_f32() - p.root.to_f32() }
+            let semitones = from_root + tune + v.bend + plugin.wheel
+            how.step = if semitones == 0.0 { speed } else { speed * dsp.exp2(semitones / 12.0).to_f64() }
+            v.play(io.sound(0).channel(0), io.sound(0).channel(1), how, frames, mut plugin.left, mut plugin.right)
+        }
+
+        let level = dsp.gain(p.level)
+        for i in 0..frames {
+            let g = plugin.level.next(level)
+            if io.channels() == 1 {
+                io.add(0, i, (plugin.left[i] + plugin.right[i]) * 0.5 * g)
+            } else {
+                io.add(0, i, plugin.left[i] * g)
+                io.add(1, i, plugin.right[i] * g)
+            }
+        }
+
+        // Where each note is, for the window: 0 for a silent one, and else 1 more than its place.
+        if io.is_watched() {
+            for i in 0..VOICES {
+                let v = plugin.voices.all[i]
+                io.meter_at(i, if v.is_over() || length == 0 { 0.0 } else { 1.0 + (v.at / length.to_f64()).to_f32() })
+            }
+        }
+    }
+}

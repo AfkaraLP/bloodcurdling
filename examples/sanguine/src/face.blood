@@ -1,0 +1,184 @@
+/// The window: the amp on its cabinet, with a microphone that can be moved around.
+namespace sanguine
+
+pub struct Face {
+    scene: Option<Scene>
+    /// How hot the tubes look, which takes a while to change, as in the real thing.
+    heat: f32
+}
+
+priv fn at(x: f32, y: f32) -> panel.Point { panel.Point { x, y } }
+priv fn centered(mut ui: panel.Ui, x: f32, y: f32, size: f32, color: panel.Color, text: str) {
+    ui.text(panel.rect(x - 60.0, y - 8.0, 120.0, 16.0), size, .Center, color, text)
+}
+
+/// A knob like the head of a chicken, whose beak shows where it is.
+priv fn beak(mut c: panel.Canvas, x: f32, y: f32, normal: f32) {
+    let turn = REACH * (normal * 2.0 - 1.0)
+    let (f, s) = (panel.point_on(turn), panel.point_on(turn + 0.25))
+    let outline: [(f32, f32); 9] = [(20.5, 0.0), (17.5, 2.6), (8.0, 7.0), (-6.0, 8.6), (-15.0, 6.0), (-15.0, -6.0), (-6.0, -8.6), (8.0, -7.0), (17.5, -2.6)]
+    let shape = [at(x + f.x * p.0 + s.x * p.1, y + f.y * p.0 + s.y * p.1) for p in outline]
+    // Its shadow falls down and to the right, whichever way it points.
+    c.disc(at(x + 2.0, y + 4.0), 17.0, panel.hex(0x2A_1804).fade(0.35))
+    c.polygon([at(p.x + 2.5, p.y + 5.0) for p in shape], panel.hex(0x2A_1804).fade(0.45))
+    c.disc(at(x, y), 16.5, panel.hex(0x0E_0B0B))
+    c.disc(at(x - 0.5, y - 0.9), 15.4, panel.hex(0x2B_2626))
+    c.disc(at(x, y + 0.4), 14.2, panel.hex(0x19_1515))
+    c.polygon(shape, panel.hex(0x0B_0909))
+    // The ridge has two sides, and the one towards the light is brighter.
+    let lit = s.x * -0.5 + s.y * -0.85
+    let (one, two) = (panel.hex(0x5E_5552).fade(0.35 + 0.5 * lit.max(0.0)), panel.hex(0x5E_5552).fade(0.35 + 0.5 * (-lit).max(0.0)))
+    c.polygon([at(x + f.x * p.0 + s.x * p.1, y + f.y * p.0 + s.y * p.1) for p in [(18.5f32, 0.6f32), (7.5, 5.4), (-6.0, 6.8), (-13.0, 4.6), (-13.0, 0.6)]], one)
+    c.polygon([at(x + f.x * p.0 + s.x * p.1, y + f.y * p.0 + s.y * p.1) for p in [(18.5f32, -0.6f32), (7.5, -5.4), (-6.0, -6.8), (-13.0, -4.6), (-13.0, -0.6)]], two)
+    c.line(at(x + f.x * 6.0, y + f.y * 6.0), at(x + f.x * 18.5, y + f.y * 18.5), 1.9, panel.hex(0xFF_F6E4))
+}
+priv fn dial<I: vst.ParamId>(mut ui: panel.Ui, n: u64, id: I) {
+    let (x, bottom) = (KNOB_PLACES[n], plate().y + plate().height)
+    let is_active = ui.turn(panel.rect(x - 33.0, ROW - 34.0, 66.0, 82.0), id)
+    beak(mut ui.canvas, x, ROW, ui.normal(id))
+    // An amp has only the name. The value takes its place while somebody turns the knob.
+    centered(mut ui, x, bottom - 12.5, 9.5, panel.hex(if is_active { 0x9A_1014 } else { 0x1E_1208 }), if is_active { ui.shown(id) } else { NAMES[n] })
+}
+
+/// A switch with a metal bat, and its positions beside it, the first at the top. A click on a position goes there, and one on the
+/// bat to the next.
+priv fn bat<I: vst.ParamId>(mut ui: panel.Ui, x: f32, y: f32, id: I, name: str, places: [str], values: [f32]) {
+    let now: u64 = 0
+    for i in 0..values.len() { if ui.value(id) == values[i] { now = i } }
+    let (gap, count): (f32, f32) = (13.0, places.len().to_f32())
+    let left = panel.rect(x - 14.0, y - 24.0, 26.0, 48.0)
+    if ui.clicked(name, left) { now = (now + 1) % values.len(); ui.set(id, values[now]) }
+    for i in 0..places.len() {
+        let line = y + (i.to_f32() - (count - 1.0) * 0.5) * gap
+        let r = panel.rect(x + 13.0, line - gap * 0.5, 44.0, gap)
+        if ui.clicked_nth(name, i, r) { now = i; ui.set(id, values[i]) }
+        let is_on = now == i
+        ui.text(r, 8.5, .Left, panel.hex(if is_on { 0x9A_1014 } else { 0x1E_1208 }).fade(if is_on || ui.hovered(r) { 1.0 } else { 0.72 }), places[i])
+    }
+    let tip = y + (now.to_f32() / (count - 1.0) * 2.0 - 1.0) * 14.0
+    ui.canvas.disc(at(x + 1.0, y + 2.0), 10.5, panel.hex(0x2A_1804).fade(0.4))
+    ui.canvas.disc(at(x, y), 10.0, panel.hex(0x8E_887C))
+    ui.canvas.disc(at(x - 0.4, y - 0.6), 8.8, panel.hex(0xD8_D2C6))
+    ui.canvas.disc(at(x, y), 6.0, panel.hex(0x2A_2624))
+    ui.canvas.line(at(x + 2.0, y + 3.0), at(x + 2.5, tip + 4.0), 6.0, panel.hex(0x2A_1804).fade(0.4))
+    ui.canvas.line(at(x, y), at(x, tip), 5.0, panel.hex(0x8A_8478))
+    ui.canvas.disc(at(x, tip), 4.4, panel.hex(0xA8_A296))
+    ui.canvas.line(at(x - 0.9, y), at(x - 0.9, tip), 1.6, panel.hex(0xF8_F4EA))
+    ui.canvas.disc(at(x - 1.0, tip - 1.0), 2.0, panel.hex(0xFF_FFFF))
+    centered(mut ui, x + 9.0, plate().y + plate().height - 12.5, 9.5, panel.hex(0x1E_1208), name)
+}
+
+/// The jewel that says the amp is on. It dims as the supply sags.
+priv fn jewel(mut c: panel.Canvas, x: f32, y: f32, light: f32) {
+    c.disc(at(x + 1.0, y + 2.0), 9.5, panel.hex(0x2A_1804).fade(0.4))
+    c.disc(at(x, y), 9.0, panel.hex(0x8E_887C))
+    c.disc(at(x - 0.4, y - 0.6), 8.1, panel.hex(0xE0_DACE))
+    let (dark, bright) = (panel.hex(0x3A_0508), panel.hex(0xFF_2A22))
+    c.disc(at(x, y), 6.8, dark.mix(bright, 0.85 * light))
+    // Cut like a gem.
+    for i in 0..8 {
+        let (p, q) = (panel.point_on(i.to_f32() / 8.0), panel.point_on((i.to_f32() + 0.5) / 8.0))
+        c.line(at(x + p.x * 2.8, y + p.y * 2.8), at(x + q.x * 6.4, y + q.y * 6.4), 0.7, panel.hex(0xFF_C0B0).fade(0.12 + 0.4 * light))
+    }
+    c.disc(at(x, y), 2.8, dark.mix(panel.hex(0xFF_9A80), light))
+    c.disc(at(x - 2.4, y - 2.7), 1.3, panel.hex(0xFF_FFFF).fade(0.7))
+    if light > 0.0 { c.glow(at(x, y), 34.0, panel.hex(0xFF_2010).fade(0.5 * light)) }
+}
+
+/// A stage microphone that looks into the cone at `p`. The further away, the larger and the lower.
+priv fn microphone(mut c: panel.Canvas, p: panel.Point, away: f32, is_held: bool) {
+    let k = 1.0 + 0.4 * away
+    let (dx, dy): (f32, f32) = (0.50, 0.866)
+    let shadow = 5.0 + 18.0 * away
+    c.line(at(p.x + shadow, p.y + shadow * 0.8), at(p.x + shadow + dx * 104.0 * k, p.y + shadow * 0.8 + dy * 104.0 * k), 22.0 * k, panel.hex(0).fade(0.28))
+    // The cable goes over the edge of the picture.
+    let end = at(p.x + dx * 118.0 * k, p.y + dy * 118.0 * k)
+    c.path([at(end.x + 46.0 * t + 10.0 * dsp.sine(t * 0.5), end.y + 200.0 * t) for t in [i.to_f32() / 16.0 for i in 0..17]], 4.5, panel.hex(0x0C_0A0A))
+    c.line(at(p.x + dx * 48.0 * k, p.y + dy * 48.0 * k), end, 15.0 * k, panel.hex(0x1C_1A1B))
+    c.line(at(p.x + dx * 48.0 * k - 3.5 * k, p.y + dy * 48.0 * k + 1.0), at(end.x - 3.5 * k, end.y + 1.0), 3.0 * k, panel.hex(0x5A_5658))
+    c.line(at(p.x + dx * 18.0 * k, p.y + dy * 18.0 * k), at(p.x + dx * 46.0 * k, p.y + dy * 46.0 * k), 21.0 * k, panel.hex(0x2A_2829))
+    c.line(at(p.x + dx * 18.0 * k - 5.5 * k, p.y + dy * 18.0 * k + 1.0), at(p.x + dx * 46.0 * k - 5.5 * k, p.y + dy * 46.0 * k + 1.0), 4.0 * k, panel.hex(0x74_7072))
+    c.line(at(p.x + dx * 13.0 * k - dy * 9.0 * k, p.y + dy * 13.0 * k + dx * 9.0 * k), at(p.x + dx * 13.0 * k + dy * 9.0 * k, p.y + dy * 13.0 * k - dx * 9.0 * k), 4.0 * k, panel.hex(0xB6_B2AE))
+    c.disc(p, 13.5 * k, panel.hex(0x39_3637))
+    c.disc(at(p.x - 0.6, p.y - 0.8), 12.0 * k, panel.hex(0x8D_898A))
+    c.disc(p, 10.6 * k, panel.hex(0x4B_4849))
+    for i in 0..5 {
+        let o = (i.to_f32() - 2.0) * 4.0 * k
+        let w = ((10.4 * k) * (10.4 * k) - o * o).max(0.0).sqrt()
+        c.line(at(p.x - w, p.y + o), at(p.x + w, p.y + o), 0.9, panel.hex(0xB8_B4B4).fade(0.8))
+        c.line(at(p.x + o, p.y - w), at(p.x + o, p.y + w), 0.9, panel.hex(0xB8_B4B4).fade(0.5))
+    }
+    if is_held { c.arc(p, 17.0 * k, 1.6, 0.0, 1.0, panel.hex(0xFF_D890).fade(0.9)) }
+}
+
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: WIDTH.to_u32(), height: HEIGHT.to_u32() } }
+    fn new() -> Self { Face { scene: .None, heat: 0.4 } }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.Theme { back: panel.hex(0x1A_1614), card: panel.hex(0x24_1A19), track: panel.hex(0x3A_2A27), text: panel.hex(0xF6_E3BC), dim: panel.hex(0xB0_9468), accent: panel.hex(0xD9_AE5E) }
+        let p = ui.params<Params>()
+        let (width, height) = (ui.canvas.width, ui.canvas.height)
+        let s = match move face.scene { .Some(s) => s, .None => Scene.new(width, height, p.cab) }
+        if s.cold.width != width || s.cold.height != height { s = Scene.new(width, height, p.cab) }
+        if s.cab != p.cab { s.swap(p.cab) }
+
+        // Warm when it's on, and glowing when it's worked.
+        let goal: f32 = if p.power { 0.42 + 0.58 * ui.level(Meter.Effort) } else { 0.0 }
+        face.heat += (goal - face.heat) * (if goal > face.heat { 0.25 } else { 0.05 })
+        if (goal - face.heat).abs() > 0.004 { ui.animate() } else { face.heat = goal }
+        s.show(mut ui.canvas, face.heat)
+        face.scene = .Some(s)
+
+        // Above the amp: the sound it starts from, and how loud it leaves.
+        ui.presets(panel.rect(24.0, 12.0, 250.0, 28.0))
+        ui.slider(panel.rect(628.0, 12.0, 248.0, 22.0), Params.Id.Level)
+        ui.meter(panel.rect(628.0, 38.0, 248.0, 4.0), Meter.Level, 0.0, 1.0)
+
+        // The head, from left to right.
+        bat(mut ui, 122.0, ROW, Params.Id.Channel, "CHANNEL", ["LEAD", "CRUNCH", "CLEAN"], [2.0, 1.0, 0.0])
+        bat(mut ui, 196.0, ROW, Params.Id.Bright, "BRIGHT", ["ON", "OFF"], [1.0, 0.0])
+        dial(mut ui, 0, Params.Id.Gain)
+        bat(mut ui, 326.0, ROW, Params.Id.Era, "TONE", ["US", "UK"], [0.0, 1.0])
+        dial(mut ui, 1, Params.Id.Bass)
+        dial(mut ui, 2, Params.Id.Middle)
+        dial(mut ui, 3, Params.Id.Treble)
+        dial(mut ui, 4, Params.Id.Presence)
+        dial(mut ui, 5, Params.Id.Master)
+        dial(mut ui, 6, Params.Id.Sag)
+        bat(mut ui, 808.0, ROW + 9.0, Params.Id.Power, "POWER", ["ON", "STBY"], [1.0, 0.0])
+        let supply = ui.level(Meter.Supply)
+        jewel(mut ui.canvas, 808.0, 197.0, if p.power { (1.0 - 2.2 * (1.0 - supply)).clamp(0.25, 1.0) } else { 0.0 })
+
+        // The cabinet, and what listens to it.
+        let bar = strip().inset(6.0)
+        let _ = bar.cut_left(16.0)
+        let _ = bar.cut_right(16.0)
+        ui.choice(bar.cut_left(250.0), Params.Id.Cab)
+        let _ = bar.cut_left(14.0)
+        let has_file = ui.file_name(0) != ""
+        ui.text(bar.cut_left(46.0), 10.0, .Left, ui.theme.dim, "OWN IR")
+        ui.file_line(bar.cut_left(190.0), 0)
+        let _ = bar.cut_left(14.0)
+        let (places, radius) = p.cab.speakers()
+        let note = if has_file { "The file has its own microphone" } else if places.len() == 0 { "No cabinet" } else {
+            "Mic  ${ui.shown(Params.Id.Edge)} off centre,  ${ui.shown(Params.Id.Away)} back"
+        }
+        ui.text(bar, 11.0, .Right, ui.theme.text, note)
+        if !has_file && places.len() > 0 {
+            // It hangs in front of the last speaker but one, or the only one.
+            let q = places[if places.len() > 1 { 1 } else { 0 }]
+            let area = panel.rect(q.x, q.y, radius * 0.86, 62.0)
+            let place = at(area.x + area.width * ui.normal(Params.Id.Edge), area.y + area.height * ui.normal(Params.Id.Away))
+            let handle = panel.rect(place.x - 20.0, place.y - 20.0, 40.0, 40.0)
+            let is_held = ui.hovered(handle)
+            if ui.drag_within("microphone", handle, area) is .Some(d) {
+                is_held = true
+                ui.follow(Params.Id.Edge, d, d.x)
+                ui.follow(Params.Id.Away, d, 1.0 - d.y)
+            }
+            ui.canvas.clip(cloth())
+            microphone(mut ui.canvas, place, ui.normal(Params.Id.Away), is_held)
+            ui.canvas.unclip()
+        }
+    }
+}

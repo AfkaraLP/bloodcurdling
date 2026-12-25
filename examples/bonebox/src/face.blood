@@ -1,0 +1,265 @@
+/// The window: the grid to paint in, a row of bars for the velocities of one drum, and that drum's knobs.
+namespace bonebox
+
+/// How hard a step is hit when it's painted.
+pub const PAINTED: f32 = 0.8
+/// The softest a step can be turned to. It takes a click in the grid to put one out.
+pub const SOFTEST: f32 = 0.05
+
+const WIDTH: f32 = 920.0
+const HEIGHT: f32 = 576.0
+const EDGE: f32 = 14.0
+/// The names on the left.
+const NAMES: f32 = 134.0
+const ROW: f32 = 36.0
+/// Between one beat and the next.
+const BEAT_GAP: f32 = 8.0
+
+/// Where the steps are.
+pub fn steps_area() -> panel.Rect { panel.rect(EDGE + NAMES, 62.0, WIDTH - 2.0 * EDGE - NAMES - 8.0, ROW * DRUMS.to_f32()) }
+/// Where the bars for the velocities are, below the same steps.
+pub fn bars_area() -> panel.Rect {
+    let grid = steps_area()
+    panel.rect(grid.x, grid.y + grid.height + 14.0, grid.width, 72.0)
+}
+priv fn step_width() -> f32 { (steps_area().width - 3.0 * BEAT_GAP) / STEPS.to_f32() }
+/// The column of a step in either of them.
+priv fn column(area: panel.Rect, step: u64) -> panel.Rect {
+    panel.rect(area.x + step.to_f32() * step_width() + (step / 4).to_f32() * BEAT_GAP, area.y, step_width(), area.height)
+}
+pub fn cell(drum: u64, step: u64) -> panel.Rect {
+    let all = column(steps_area(), step)
+    panel.rect(all.x, all.y + drum.to_f32() * ROW, all.width, ROW).inset(2.0)
+}
+/// The step at `x`, and the nearest one outside of the grid.
+priv fn step_at(x: f32) -> u64 {
+    for s in 0..STEPS - 1 {
+        let c = column(steps_area(), s)
+        if x < c.x + c.width + (if s % 4 == 3 { BEAT_GAP * 0.5 } else { 0.0 }) { return s }
+    }
+    STEPS - 1
+}
+/// The drum and the step under a place.
+priv fn cell_at(p: panel.Point) -> Option<(u64, u64)> {
+    let grid = steps_area()
+    if !grid.contains(p) { return .None }
+    .Some((std.num.min(((p.y - grid.y) / ROW).to_u64(), DRUMS - 1), step_at(p.x)))
+}
+
+priv fn color_of(drum: u64) -> panel.Color {
+    let all: [u32; 8] = [0xFF5A4F, 0xFF9A3D, 0xFFD34D, 0xB4E34C, 0x43DDB0, 0x45BDF5, 0x8D8BFF, 0xE57BE8]
+    panel.hex(all[drum])
+}
+priv fn name_of(drum: u64) -> str {
+    match drum { 0 => "Kick", 1 => "Snare", 2 => "Clap", 3 => "Rim", 4 => "Closed Hat", 5 => "Open Hat", 6 => "Tom", _ => "Cowbell" }
+}
+
+pub struct Face {
+    /// The drum whose velocities and knobs are shown.
+    pub drum: u64
+    /// What the drag that is going on puts in every step it touches, and where it was last.
+    paint: f32
+    last: panel.Point
+    /// The pattern from before Clear, for as long as nothing new is painted.
+    cleared: Vec<f32>
+}
+
+/// The places between the last one and `to`, so that a fast mouse skips no step.
+priv fn Face.on_the_way(face: Face, to: panel.Point) -> Vec<panel.Point> {
+    let (x, y) = (to.x - face.last.x, to.y - face.last.y)
+    let count = (x.abs().max(y.abs()) / 8.0).min(400.0).to_u64() + 1
+    [panel.Point { x: face.last.x + x * (i + 1).to_f32() / count.to_f32(), y: face.last.y + y * (i + 1).to_f32() / count.to_f32() } for i in 0..count]
+}
+
+priv fn Face.edit_steps(mut face: Face, mut ui: panel.Ui) {
+    if ui.drag("steps", steps_area()) is .Some(d) {
+        if d.started {
+            face.last = d.at
+            if cell_at(d.at) is .Some((drum, step)) {
+                face.drum = drum
+                face.paint = if ui.kept(place(drum, step)) > 0.0 { 0.0 } else { PAINTED }
+            }
+        }
+        for p in face.on_the_way(d.at) {
+            if cell_at(p) is .Some((drum, step)) {
+                let i = place(drum, step)
+                // Painting over steps that are on already leaves their velocities alone.
+                if (ui.kept(i) > 0.0) != (face.paint > 0.0) { ui.keep(i, face.paint) }
+            }
+        }
+        face.last = d.at
+    }
+    let turned = ui.scrolled(steps_area())
+    if turned != 0.0 {
+        if ui.mouse() is .Some(p) {
+            if cell_at(p) is .Some((drum, step)) { soften(mut ui, place(drum, step), ui.kept(place(drum, step)) + turned * 0.05) }
+        }
+    }
+}
+/// Changes the velocity of a step that is on.
+priv fn soften(mut ui: panel.Ui, i: u64, velocity: f32) {
+    if ui.kept(i) > 0.0 { ui.keep(i, velocity.clamp(SOFTEST, 1.0)) }
+}
+
+priv fn Face.edit_bars(mut face: Face, mut ui: panel.Ui) {
+    let bars = bars_area()
+    if ui.drag("bars", bars) is .Some(d) {
+        if d.started { face.last = d.at }
+        for p in face.on_the_way(d.at) { soften(mut ui, place(face.drum, step_at(p.x)), 1.0 - (p.y - bars.y) / bars.height) }
+        face.last = d.at
+    }
+    let turned = ui.scrolled(bars)
+    if turned != 0.0 {
+        if ui.mouse() is .Some(p) {
+            let i = place(face.drum, step_at(p.x))
+            soften(mut ui, i, ui.kept(i) + turned * 0.05)
+        }
+    }
+}
+
+/// Clears the pattern, or brings it back.
+priv fn Face.clear_button(mut face: Face, mut ui: panel.Ui, r: panel.Rect) {
+    let is_empty = true
+    for i in 0..DRUMS * STEPS { if ui.kept(i) > 0.0 { is_empty = false } }
+    if !is_empty && face.cleared.len() > 0 { face.cleared.clear() }
+    let can_undo = face.cleared.len() > 0
+    if ui.clicked("clear", r) {
+        if can_undo {
+            for i in 0..DRUMS * STEPS { ui.keep(i, face.cleared[i]) }
+            face.cleared.clear()
+        } else if !is_empty {
+            face.cleared = [ui.kept(i) for i in 0..DRUMS * STEPS]
+            for i in 0..DRUMS * STEPS { ui.keep(i, 0.0) }
+        }
+    }
+    let on = ui.hovered(r) && (can_undo || !is_empty)
+    ui.canvas.fill(r, 6.0, if on { ui.theme.track.mix(ui.theme.text, 0.15) } else { ui.theme.track })
+    ui.text(r, 12.0, .Center, if can_undo { ui.theme.accent } else if is_empty { ui.theme.dim } else { ui.theme.text }, if can_undo { "Undo" } else { "Clear" })
+}
+
+/// A name to click on for hearing the drum, with a lamp, and its mute.
+priv fn Face.name(mut face: Face, mut ui: panel.Ui, drum: u64) {
+    let row = panel.rect(EDGE + 6.0, steps_area().y + drum.to_f32() * ROW, NAMES - 12.0, ROW).inset(2.0)
+    let mute = row.cut_right(24.0)
+    let _ = row.cut_right(4.0)
+    let id = vst.at(Params.Id.Drums, drum, Drum.Id.Mute)
+    let is_muted = ui.value(id) > 0.5
+    if ui.drag_nth("name", drum, row) is .Some(d) {
+        face.drum = drum
+        ui.play(key_of(drum), PAINTED)
+    }
+    if ui.clicked_nth("mute", drum, mute) { ui.set(id, if is_muted { 0.0 } else { 1.0 }) }
+
+    let color = color_of(drum)
+    let is_shown = face.drum == drum
+    ui.canvas.fill(row, 6.0, if is_shown { ui.theme.track.mix(color, 0.3) } else if ui.hovered(row) { ui.theme.track } else { ui.theme.card })
+    let lamp = panel.Point { x: row.x + 12.0, y: row.center().y }
+    let level = ui.level_at(1 + drum).clamp(0.0, 1.0).sqrt()
+    ui.canvas.disc(lamp, 4.0, ui.theme.track.mix(color, 0.35 + 0.65 * level))
+    if level > 0.02 { ui.canvas.glow(lamp, 12.0, color.fade(0.6 * level)) }
+    let _ = row.cut_left(22.0)
+    ui.text(row, 12.0, .Left, if is_muted { ui.theme.dim } else { ui.theme.text }, name_of(drum))
+
+    ui.canvas.fill(mute, 6.0, if is_muted { panel.hex(0xD8433A) } else { ui.theme.track })
+    ui.text(mute, 11.0, .Center, if is_muted { panel.hex(0xFFFFFF) } else { ui.theme.dim }, "M")
+}
+
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: WIDTH.to_u32(), height: HEIGHT.to_u32() } }
+    fn new() -> Self { Face { drum: 0, paint: 0.0, last: panel.Point { x: 0.0, y: 0.0 }, cleared: [] } }
+
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0xFF5A4F)
+        // Lamps and a step that moves on don't need more, and it halves what the window costs.
+        ui.redraw_at_most(30)
+        let theme = ui.theme
+        let (grid, bars) = (steps_area(), bars_area())
+        face.edit_steps(mut ui)
+        face.edit_bars(mut ui)
+
+        // The top.
+        let top = panel.rect(EDGE + 6.0, 12.0, WIDTH - 2.0 * EDGE - 12.0, 32.0)
+        ui.text(top.cut_left(NAMES - 6.0), 18.0, .Left, theme.text, "BONEBOX")
+        face.clear_button(mut ui, top.cut_right(64.0).middle(64.0, 26.0))
+        let presets = top.cut_left(220.0).middle(220.0, 26.0)
+        let _ = top.cut_left(20.0)
+        let _ = top.cut_right(20.0)
+        let swing = top.cut_left((top.width - 24.0) * 0.5)
+        let _ = top.cut_left(24.0)
+        ui.slider(swing.inset(2.0), Params.Id.Swing)
+        ui.slider(top.inset(2.0), Params.Id.Volume)
+
+        // The steps.
+        ui.card(panel.rect(EDGE, grid.y - 8.0, WIDTH - 2.0 * EDGE, bars.y + bars.height - grid.y + 16.0))
+        let now = ui.level(Meter.Step).to_u64()
+        let pointed: Option<(u64, u64)> = .None
+        if ui.mouse() is .Some(p) {
+            pointed = cell_at(p)
+            if bars.contains(p) { pointed = .Some((face.drum, step_at(p.x))) }
+        }
+        for s in 0..STEPS {
+            if now == s + 1 {
+                let c = column(grid, s)
+                ui.canvas.fill(panel.rect(c.x, c.y - 4.0, c.width, bars.y + bars.height - c.y + 6.0), 6.0, theme.text.fade(0.12))
+            }
+        }
+        for d in 0..DRUMS {
+            face.name(mut ui, d)
+            let is_muted = ui.value(vst.at(Params.Id.Drums, d, Drum.Id.Mute)) > 0.5
+            let color = if is_muted { theme.dim } else { color_of(d) }
+            for s in 0..STEPS {
+                let r = cell(d, s)
+                let velocity = ui.kept(place(d, s))
+                let back = if s % 8 < 4 { theme.track } else { theme.track.mix(theme.card, 0.35) }
+                ui.canvas.fill(r, 5.0, if ui.hovered(r) { back.mix(theme.text, 0.12) } else { back })
+                if velocity > 0.0 {
+                    // The harder, the fuller and the brighter.
+                    ui.canvas.fill(r, 5.0, color.fade(0.22))
+                    let full = panel.rect(r.x, r.y, r.width, r.height)
+                    let lit = full.cut_bottom((r.height * velocity).max(4.0))
+                    ui.canvas.fill(lit, 5.0, color.fade(0.5 + 0.5 * velocity))
+                    if now == s + 1 { ui.canvas.fill(r, 5.0, panel.hex(0xFFFFFF).fade(0.45)) }
+                }
+            }
+        }
+
+        // The velocities of one drum.
+        let color = color_of(face.drum)
+        let said = panel.rect(EDGE + 14.0, bars.y, NAMES - 24.0, bars.height)
+        ui.text(said.cut_top(20.0), 12.0, .Left, color, name_of(face.drum))
+        ui.text(said.cut_top(16.0), 11.0, .Left, theme.dim, "Velocity")
+        if pointed is .Some((drum, step)) {
+            let velocity = ui.kept(place(drum, step))
+            if velocity > 0.0 { ui.text(said.cut_top(22.0), 15.0, .Left, theme.text, "${(velocity * 100.0).round().to_u64()} %") }
+        }
+        for s in 0..STEPS {
+            let r = column(bars, s)
+            let track = panel.rect(r.x + 2.0, r.y, r.width - 4.0, r.height)
+            ui.canvas.fill(track, 5.0, theme.track.fade(0.5))
+            let velocity = ui.kept(place(face.drum, s))
+            if velocity > 0.0 {
+                let bar = track.cut_bottom((r.height * velocity).max(3.0))
+                ui.canvas.fill(bar, 4.0, color.fade(0.35))
+                ui.canvas.fill(bar.cut_top(3.0), 1.5, color)
+            }
+        }
+
+        // Its knobs.
+        let y = bars.y + bars.height + 18.0
+        let below = panel.rect(EDGE, y, WIDTH - 2.0 * EDGE, HEIGHT - EDGE - y)
+        ui.card(below)
+        let title = below.cut_left(NAMES)
+        ui.text(panel.rect(title.x + 14.0, title.center().y - 12.0, NAMES - 14.0, 24.0), 17.0, .Left, color, name_of(face.drum))
+        ui.theme.accent = color
+        let knobs = below.columns(5)
+        let ids = [Drum.Id.Tune, Drum.Id.Decay, Drum.Id.Tone, Drum.Id.Level, Drum.Id.Pan]
+        let labels = ["Tune", "Decay", "Tone", "Level", "Pan"]
+        for i in 0..5 {
+            let id = vst.at(Params.Id.Drums, face.drum, ids[i])
+            ui.label(id, labels[i])
+            ui.knob(knobs[i].middle(90.0, below.height - 8.0), id)
+        }
+        ui.theme.accent = theme.accent
+        ui.presets(presets)
+    }
+}

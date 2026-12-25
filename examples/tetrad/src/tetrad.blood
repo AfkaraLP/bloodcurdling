@@ -1,0 +1,467 @@
+/// Tetrad: an FM synthesizer. Four sine waves, each with its own envelope, and a matrix that says
+/// which of them bends which.
+namespace tetrad
+
+pub type Whole = u32 where self >= 0 && self <= 16
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Cents = f32 where self >= -50.0 && self <= 50.0
+pub type Seconds = f32 where self >= 0.001 && self <= 10.0
+pub type Semitones = u32 where self >= 0 && self <= 24
+pub type Depth = f32 where self >= 0.0 && self <= 200.0
+pub type Speed = f32 where self >= 0.1 && self <= 12.0
+pub type Volume = f32 where self >= -60.0 && self <= 6.0
+
+/// One place in the matrix.
+@derive(Copy, vst.Params)
+pub struct Route { @vst.Params(default: "0 %", name: "") amount: Percent }
+
+@derive(Copy, vst.Params)
+pub struct Op {
+    /// The frequency is the key's, times `ratio + fine`.
+    ratio: Whole = Whole(1)
+    @vst.Params(default: "0 %")
+    fine: Percent
+    @vst.Params(default: "0 ct")
+    detune: Cents
+    @vst.Params(default: "50 %")
+    velocity: Percent
+    @vst.Params(default: "2 ms", curve: .Log)
+    attack: Seconds
+    @vst.Params(default: "800 ms", curve: .Log)
+    decay: Seconds
+    @vst.Params(default: "50 %")
+    sustain: Percent
+    @vst.Params(default: "300 ms", curve: .Log)
+    release: Seconds
+    /// How far it bends each operator's phase, itself included.
+    to: [Route; 4]
+    @vst.Params(default: "0 %")
+    out: Percent
+}
+
+/// Two bends one, and one is heard.
+priv fn first_ops() -> [Op; 4] {
+    let op = vst.Params.start<Op>()
+    let none = Route { amount: Percent(0.0) }
+    [
+        Op { out: Percent(1.0), ..op }
+        Op { sustain: Percent(0.25), to: [Route { amount: Percent(0.45) }, none, none, none], ..op }
+        op
+        op
+    ]
+}
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    @vst.Params(name: "Op")
+    ops: [Op; 4] = first_ops()
+    @vst.Params(default: "2 st")
+    bend_range: Semitones
+    /// What the mod wheel does: vibrato, and more of every modulation.
+    @vst.Params(default: "35 ct")
+    wheel_vibrato: Depth
+    @vst.Params(default: "5.5 Hz", curve: .Log)
+    vibrato_rate: Speed
+    @vst.Params(default: "20 %", name: "Wheel FM")
+    wheel_fm: Percent
+    @vst.Params(default: "-6 dB")
+    volume: Volume
+}
+
+/// How many cycles a modulator at full level moves a phase by. Squared, as small amounts matter most.
+/// An operator that bends itself turns into a saw at about 60 % and into noise above that.
+pub fn index(amount: f32, itself: bool) -> f32 { amount * amount * (if itself { 0.5 } else { 2.0 }) }
+
+/// Eight notes, worked out at once.
+pub struct Notes {
+    oscs: [dsp.wide.Osc; 4]
+    envs: [dsp.wide.Envelope; 4]
+    /// The last two samples of each operator, averaged. That keeps feedback from ringing.
+    before: [simd<f32, 8>; 4]
+    last: [simd<f32, 8>; 4]
+    note: simd<f32, 8>
+    velocity: simd<f32, 8>
+    /// Glides to `velocity`, for a note that takes over a sounding lane.
+    loud: simd<f32, 8>
+    /// Worked out for each block: cycles per step without bend, and 0 for what is too high to play.
+    steps: [simd<f32, 8>; 4]
+    room: [simd<f32, 8>; 4]
+    sounds: bool
+}
+priv fn Notes.silent() -> Notes {
+    let zero = dsp.wide.all(0.0)
+    let (osc, env) = (dsp.wide.Osc.new(0.0), dsp.wide.Envelope.new())
+    Notes {
+        oscs: [osc; 4], envs: [env; 4], before: [zero; 4], last: [zero; 4], note: dsp.wide.all(60.0)
+        velocity: zero, loud: zero, steps: [zero; 4], room: [zero; 4], sounds: false
+    }
+}
+impl vst.Voice for Notes {
+    fn lanes() -> u64 { 8 }
+    fn press(mut voice: Self, key: vst.Key) {
+        for k in 0..4 {
+            if key.fresh {
+                voice.oscs[k].restart(key.lane, 0.0)
+                dsp.wide.put(mut voice.before[k], key.lane, 0.0)
+                dsp.wide.put(mut voice.last[k], key.lane, 0.0)
+            }
+            voice.envs[k].press(key.lane)
+        }
+        if key.fresh { dsp.wide.put(mut voice.loud, key.lane, key.velocity) }
+        dsp.wide.put(mut voice.note, key.lane, key.note.to_f32())
+        dsp.wide.put(mut voice.velocity, key.lane, key.velocity)
+    }
+    fn release(mut voice: Self, lane: u64) { for k in 0..4 { voice.envs[k].release(lane) } }
+    fn is_idle(voice: Self, lane: u64) -> bool {
+        voice.envs[0].is_idle(lane) && voice.envs[1].is_idle(lane) && voice.envs[2].is_idle(lane) && voice.envs[3].is_idle(lane)
+    }
+}
+
+/// The matrix as the sound uses it. All of it glides.
+@derive(Copy)
+priv struct Mix {
+    /// From operator `a` to `b` at `4 * a + b`.
+    low: simd<f32, 8>
+    high: simd<f32, 8>
+    /// Four times how much is heard, then four times how much velocity matters.
+    out: simd<f32, 8>
+}
+priv fn Mix.of(p: Params) -> Mix {
+    let m = Mix { low: dsp.wide.all(0.0), high: dsp.wide.all(0.0), out: dsp.wide.all(0.0) }
+    for a in 0..4 {
+        for b in 0..4 {
+            let x = index(p.ops[a].to[b].amount, a == b)
+            if a < 2 { dsp.wide.put(mut m.low, 4 * a + b, x) } else { dsp.wide.put(mut m.high, 4 * a + b - 8, x) }
+        }
+        dsp.wide.put(mut m.out, a, p.ops[a].out)
+        dsp.wide.put(mut m.out, 4 + a, p.ops[a].velocity)
+    }
+    m
+}
+
+@derive(vst.Fuzz)
+pub struct Tetrad {
+    params: Params
+    voices: vst.Voices<Notes>
+    mix: Mix
+    /// How much of the way to its target something goes in a frame.
+    glide: f32
+    /// From -1 to 1, and the wheel from 0 to 1.
+    bend: f32
+    wheel: f32
+    bend_now: dsp.Smooth
+    wheel_now: dsp.Smooth
+    volume: dsp.Smooth
+    vibrato: dsp.Lfo
+    down: dsp.Twice
+    /// FM makes a constant offset at some ratios, which nobody hears and which takes up room.
+    block: dsp.Gentle
+}
+
+impl vst.Plugin<Params> for Tetrad {
+    fn info() -> vst.Info { vst.Info { name: "Tetrad", vendor: "Examples", role: .Instrument } }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        Tetrad {
+            params, voices: vst.Voices.new([Notes.silent() for _ in 0..2]), mix: Mix.of(params)
+            glide: 1.0 - dsp.keep_for(setup.rate, 0.008), bend: 0.0, wheel: 0.0
+            bend_now: dsp.Smooth.new(setup.rate, 0.004, 0.0), wheel_now: dsp.Smooth.new(setup.rate, 0.01, 0.0)
+            volume: dsp.Smooth.new(setup.rate, 0.01, dsp.gain(params.volume)), vibrato: dsp.Lfo.new(0.0)
+            down: dsp.Twice.new(), block: dsp.Gentle.new(6.0, setup.rate)
+        }
+    }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        plugin.voices.event(event)
+        if event is .Bend { amount } { plugin.bend = amount }
+        if event is .Wheel { amount } { plugin.wheel = amount }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let rate = io.rate()
+        let goal = Mix.of(p)
+        let volume = dsp.gain(p.volume)
+        let range = p.bend_range.to_f32()
+        let glide = plugin.glide
+        let envs = [steps(p.ops[0], rate), steps(p.ops[1], rate), steps(p.ops[2], rate), steps(p.ops[3], rate)]
+
+        for v in mut plugin.voices.all {
+            v.sounds = !vst.is_silent(v)
+            if !v.sounds { continue }
+            // Operators run at twice the rate, so that the highest overtones don't fold back.
+            let key = dsp.wide.note_hz(v.note) * (0.5 / rate)
+            for k in 0..4 {
+                let step = key * times(p.ops[k])
+                v.steps[k] = step
+                v.room[k] = ((dsp.wide.all(0.5) - step) * 10.0).max(dsp.wide.all(0.0)).min(dsp.wide.all(1.0))
+            }
+        }
+
+        for i in 0..io.frames() {
+            plugin.mix.low = plugin.mix.low + (goal.low - plugin.mix.low) * glide
+            plugin.mix.high = plugin.mix.high + (goal.high - plugin.mix.high) * glide
+            plugin.mix.out = plugin.mix.out + (goal.out - plugin.mix.out) * glide
+            let mix = plugin.mix
+            let wheel = plugin.wheel_now.next(plugin.wheel)
+            let wobble = plugin.vibrato.next(.Sine, p.vibrato_rate, rate) * wheel * p.wheel_vibrato * 0.01
+            let pitch = dsp.exp2((plugin.bend_now.next(plugin.bend) * range + wobble) * (1.0 / 12.0))
+            // The wheel leaves feedback alone, which would only get noisy.
+            let more = 1.0 + 2.0 * wheel * p.wheel_fm
+
+            let (first, second) = (0.0f32, 0.0f32)
+            for v in mut plugin.voices.all {
+                if !v.sounds { continue }
+                v.loud = v.loud + (v.velocity - v.loud) * glide
+                let quiet = v.loud - 1.0
+                let g0 = v.envs[0].next(envs[0]) * (quiet * mix.out.lane(4) + 1.0) * v.room[0]
+                let g1 = v.envs[1].next(envs[1]) * (quiet * mix.out.lane(5) + 1.0) * v.room[1]
+                let g2 = v.envs[2].next(envs[2]) * (quiet * mix.out.lane(6) + 1.0) * v.room[2]
+                let g3 = v.envs[3].next(envs[3]) * (quiet * mix.out.lane(7) + 1.0) * v.room[3]
+                let top = dsp.wide.all(0.49)
+                let (s0, s1, s2, s3) = ((v.steps[0] * pitch).min(top), (v.steps[1] * pitch).min(top), (v.steps[2] * pitch).min(top), (v.steps[3] * pitch).min(top))
+                for half in 0..2 {
+                    // From four down to one, so that 4 > 3 > 2 > 1 has no delay. What goes the other
+                    // way, or back into itself, comes from the step before.
+                    let (b0, b1, b2, b3) = (v.before[0], v.before[1], v.before[2], v.before[3])
+                    let m3 = (b0 * mix.low.lane(3) + b1 * mix.low.lane(7) + b2 * mix.high.lane(3)) * more + b3 * mix.high.lane(7)
+                    let y3 = dsp.wide.sine(v.oscs[3].step(s3) + m3) * g3
+                    let m2 = (b0 * mix.low.lane(2) + b1 * mix.low.lane(6) + y3 * mix.high.lane(6)) * more + b2 * mix.high.lane(2)
+                    let y2 = dsp.wide.sine(v.oscs[2].step(s2) + m2) * g2
+                    let m1 = (b0 * mix.low.lane(1) + y2 * mix.high.lane(1) + y3 * mix.high.lane(5)) * more + b1 * mix.low.lane(5)
+                    let y1 = dsp.wide.sine(v.oscs[1].step(s1) + m1) * g1
+                    let m0 = (y1 * mix.low.lane(4) + y2 * mix.high.lane(0) + y3 * mix.high.lane(4)) * more + b0 * mix.low.lane(0)
+                    let y0 = dsp.wide.sine(v.oscs[0].step(s0) + m0) * g0
+                    v.before = [(y0 + v.last[0]) * 0.5, (y1 + v.last[1]) * 0.5, (y2 + v.last[2]) * 0.5, (y3 + v.last[3]) * 0.5]
+                    v.last = [y0, y1, y2, y3]
+                    let y = dsp.wide.sum(y0 * mix.out.lane(0) + y1 * mix.out.lane(1) + y2 * mix.out.lane(2) + y3 * mix.out.lane(3))
+                    if half == 0 { first += y } else { second += y }
+                }
+            }
+            let y = plugin.block.high(plugin.down.halve(first, second)) * plugin.volume.next(volume) * 0.2
+            for ch in 0..io.channels() { io.add(ch, i, y) }
+        }
+
+        // The lamps in the window.
+        if io.is_watched() {
+            for v in plugin.voices.all {
+                if !v.sounds { continue }
+                for k in 0..4 { for x in v.envs[k].value().to_array() { io.peak_at(k, x) } }
+            }
+        }
+    }
+
+    fn presets() -> Vec<vst.Preset> {
+        [
+            vst.Preset { name: "Tine Piano", set: [
+                "Op 1 Decay=2.5 s", "Op 1 Sustain=0 %", "Op 1 Out=80 %", "Op 2 To 1=33 %", "Op 2 Decay=1.6 s", "Op 2 Sustain=0 %", "Op 2 Velocity=80 %"
+                "Op 3 Decay=1.8 s", "Op 3 Sustain=0 %", "Op 3 Detune=4 ct", "Op 3 Out=60 %"
+                "Op 4 Ratio=14", "Op 4 To 3=25 %", "Op 4 Decay=120 ms", "Op 4 Sustain=0 %", "Op 4 Velocity=100 %"
+            ] }
+            vst.Preset { name: "Cold Bell", set: [
+                "Op 1 Decay=6 s", "Op 1 Sustain=0 %", "Op 1 Release=3 s", "Op 1 Out=70 %"
+                "Op 2 Ratio=3", "Op 2 Fine=50 %", "Op 2 To 1=42 %", "Op 2 Decay=4 s", "Op 2 Sustain=0 %", "Op 2 Release=3 s"
+                "Op 3 Ratio=2", "Op 3 Fine=1 %", "Op 3 Decay=3 s", "Op 3 Sustain=0 %", "Op 3 Release=2 s", "Op 3 Out=40 %"
+                "Op 4 Ratio=7", "Op 4 Fine=13 %", "Op 4 To 3=35 %", "Op 4 Decay=1.5 s", "Op 4 Sustain=0 %", "Op 4 Release=1.5 s"
+            ] }
+            vst.Preset { name: "Knuckle Bass", set: [
+                "Op 1 Ratio=0", "Op 1 Fine=50 %", "Op 1 Sustain=70 %", "Op 1 Release=80 ms"
+                "Op 2 To 1=60 %", "Op 2 Decay=250 ms", "Op 2 Sustain=20 %", "Op 2 Release=80 ms", "Op 2 To 2=45 %"
+                "Op 3 Ratio=3", "Op 3 To 2=30 %", "Op 3 Decay=90 ms", "Op 3 Sustain=0 %", "Op 3 Release=80 ms"
+            ] }
+            vst.Preset { name: "Slow Brass", set: [
+                "Op 1 Attack=60 ms", "Op 1 Sustain=90 %", "Op 1 Out=80 %", "Op 2 To 1=48 %", "Op 2 Attack=140 ms", "Op 2 Decay=1.2 s", "Op 2 Sustain=65 %", "Op 2 To 2=45 %"
+                "Op 3 Attack=80 ms", "Op 3 Sustain=90 %", "Op 3 Detune=7 ct", "Op 3 Out=60 %", "Op 4 To 3=40 %", "Op 4 Attack=200 ms", "Op 4 Sustain=60 %", "Wheel FM=35 %"
+            ] }
+            vst.Preset { name: "Drawbars", set: [
+                "Op 1 Sustain=100 %", "Op 1 Release=40 ms", "Op 1 Out=70 %", "Op 1 To 1=30 %", "Op 1 Velocity=0 %"
+                "Op 2 Ratio=2", "Op 2 Sustain=100 %", "Op 2 Release=40 ms", "Op 2 Out=50 %", "Op 2 To 1=0 %", "Op 2 Velocity=0 %"
+                "Op 3 Ratio=3", "Op 3 Sustain=100 %", "Op 3 Release=40 ms", "Op 3 Out=40 %", "Op 3 Velocity=0 %"
+                "Op 4 Ratio=6", "Op 4 Decay=150 ms", "Op 4 Sustain=0 %", "Op 4 Release=40 ms", "Op 4 Out=40 %", "Op 4 Velocity=0 %"
+            ] }
+            vst.Preset { name: "Ring of Four", set: [
+                "Op 1 Attack=700 ms", "Op 1 Sustain=80 %", "Op 1 Release=2 s", "Op 1 To 4=28 %", "Op 1 Out=70 %"
+                "Op 2 Attack=1.2 s", "Op 2 Sustain=60 %", "Op 2 Release=2 s", "Op 2 To 1=35 %", "Op 2 Detune=6 ct"
+                "Op 3 Ratio=2", "Op 3 Attack=900 ms", "Op 3 Sustain=70 %", "Op 3 Release=2 s", "Op 3 To 2=30 %", "Op 3 Out=30 %", "Op 3 Detune=-5 ct"
+                "Op 4 Ratio=3", "Op 4 Attack=2 s", "Op 4 Sustain=50 %", "Op 4 Release=2 s", "Op 4 To 3=30 %"
+            ] }
+        ]
+    }
+}
+
+priv fn steps(op: Op, rate: f32) -> dsp.Steps { dsp.Adsr { attack: op.attack, decay: op.decay, sustain: op.sustain, release: op.release }.steps(rate) }
+/// How many times the key's frequency an operator plays.
+priv fn times(op: Op) -> f32 { (op.ratio.to_f32() + op.fine) * dsp.exp2(op.detune * (1.0 / 1200.0)) }
+
+// The window.
+
+priv const COLORS: [u32; 4] = [0xFF5C6C, 0xFFB454, 0x5AD1B2, 0x7FA2FF]
+
+/// Where the points of an envelope are. Each time has a stretch of its own, as long as its knob
+/// would be turned, so that 2 ms and 5 s can both be taken by hand.
+@derive(Copy)
+pub struct Shape { pub start: f32, pub peak: panel.Point, pub corner: panel.Point, pub let_go: panel.Point, pub end: panel.Point, pub stretch: f32 }
+priv const GAP: f32 = 16.0
+pub fn Shape.new(g: panel.Rect, attack: f32, decay: f32, sustain: f32, release: f32) -> Shape {
+    let hold = g.width * 0.12
+    let stretch = (g.width - hold - 2.0 * GAP) / 3.0
+    let bottom = g.y + g.height
+    let y = bottom - g.height * sustain
+    let peak = panel.Point { x: g.x + attack * stretch, y: g.y }
+    let corner = panel.Point { x: peak.x + GAP + decay * stretch, y }
+    let let_go = panel.Point { x: corner.x + hold, y }
+    Shape { start: g.x, peak, corner, let_go, end: panel.Point { x: let_go.x + GAP + release * stretch, y: bottom }, stretch }
+}
+
+/// Where the line is at `x`, down the window.
+priv fn Shape.height(s: Shape, x: f32) -> f32 {
+    if x < s.peak.x { return s.end.y + (s.peak.y - s.end.y) * unit((x - s.start) / (s.peak.x - s.start).max(0.01)) }
+    if x < s.corner.x { return falling(s.peak, s.corner, 5.0, (x - s.peak.x) / (s.corner.x - s.peak.x)) }
+    if x < s.let_go.x { return s.corner.y }
+    if x < s.end.x { return falling(s.let_go, s.end, 7.0, (x - s.let_go.x) / (s.end.x - s.let_go.x)) }
+    s.end.y
+}
+/// From `a` to `b`, quick at first, as the envelope falls.
+priv fn falling(a: panel.Point, b: panel.Point, speed: f32, t: f32) -> f32 {
+    a.y + (b.y - a.y) * (1.0 - dsp.exp2(-speed * 1.4427 * t)) / (1.0 - dsp.exp2(-speed * 1.4427))
+}
+
+priv fn handle(p: panel.Point) -> panel.Rect { panel.rect(p.x - 8.0, p.y - 8.0, 16.0, 16.0) }
+priv fn fall(mut points: Vec<panel.Point>, a: panel.Point, b: panel.Point, speed: f32) {
+    for i in 1..=16 {
+        let t = i.to_f32() / 16.0
+        points.push(panel.Point { x: a.x + (b.x - a.x) * t, y: falling(a, b, speed, t) })
+    }
+}
+
+priv fn envelope(mut ui: panel.Ui, r: panel.Rect, k: u64, color: panel.Color) {
+    ui.canvas.fill(r, 6.0, ui.theme.back)
+    let g = panel.rect(r.x + 10.0, r.y + 10.0, r.width - 20.0, r.height - 20.0)
+    let (attack, decay) = (vst.at(Params.Id.Ops, k, Op.Id.Attack), vst.at(Params.Id.Ops, k, Op.Id.Decay))
+    let (sustain, release) = (vst.at(Params.Id.Ops, k, Op.Id.Sustain), vst.at(Params.Id.Ops, k, Op.Id.Release))
+
+    let was = Shape.new(g, ui.normal(attack), ui.normal(decay), ui.normal(sustain), ui.normal(release))
+    if ui.drag_within_nth("peak", k, handle(was.peak), g) is .Some(d) { ui.follow(attack, d, unit(d.x * g.width / was.stretch)) }
+    if ui.drag_within_nth("corner", k, handle(was.corner), g) is .Some(d) {
+        ui.follow(decay, d, unit((g.x + d.x * g.width - was.peak.x - GAP) / was.stretch))
+        ui.follow(sustain, d, unit(d.y))
+    }
+    if ui.drag_within_nth("end", k, handle(was.end), g) is .Some(d) { ui.follow(release, d, unit((g.x + d.x * g.width - was.let_go.x - GAP) / was.stretch)) }
+
+    let s = Shape.new(g, ui.normal(attack), ui.normal(decay), ui.normal(sustain), ui.normal(release))
+    let start = panel.Point { x: g.x, y: g.y + g.height }
+    let line: Vec<panel.Point> = [start, s.peak]
+    fall(mut line, s.peak, s.corner, 5.0)
+    line.push(s.let_go)
+    fall(mut line, s.let_go, s.end, 7.0)
+    ui.canvas.area(g, color.fade(0.14)) { x => (start.y - s.height(g.x + x * g.width)) / g.height }
+    ui.canvas.path(line, 2.0, color)
+    for p in [s.peak, s.corner, s.end] {
+        let over = ui.hovered(handle(p))
+        ui.canvas.disc(p, if over { 6.5 } else { 5.0 }, color)
+        ui.canvas.disc(p, if over { 3.5 } else { 2.5 }, ui.theme.back)
+    }
+}
+priv fn unit(x: f32) -> f32 { x.max(0.0).min(1.0) }
+
+/// Rows bend columns. Every cell turns like a knob.
+priv fn matrix(mut ui: panel.Ui, area: panel.Rect) {
+    let r = area
+    let heads = r.cut_top(20.0)
+    let side = r.cut_left(52.0)
+    let (cells, names) = (r.columns(5), side.rows(4))
+    for b in 0..5 {
+        let head = panel.rect(cells[b].x, heads.y, cells[b].width, heads.height)
+        let color = if b < 4 { panel.hex(COLORS[b]) } else { ui.theme.text }
+        ui.text(head, 12.0, .Center, color, if b < 4 { "to ${b + 1}" } else { "Out" })
+    }
+    for a in 0..4 {
+        let color = panel.hex(COLORS[a])
+        ui.text(names[a], 12.0, .Left, color, "Op ${a + 1}")
+        for b in 0..5 {
+            let cell = cells[b].rows(4)[a].inset(3.0)
+            let id = if b < 4 { vst.at(Params.Id.Ops, a, vst.at(Op.Id.To, b, Route.Id.Amount)) } else { vst.at(Params.Id.Ops, a, Op.Id.Out) }
+            let active = ui.turn(cell, id)
+            let x = ui.normal(id)
+            ui.canvas.fill(cell, 6.0, if a == b { ui.theme.track.mix(ui.theme.back, 0.45) } else { ui.theme.track })
+            if x > 0.0 {
+                let full = cell
+                ui.canvas.fill(full.cut_bottom((cell.height * x).max(6.0)), 6.0, color.fade(0.35 + 0.4 * x))
+            }
+            if active { ui.canvas.stroke(cell, 6.0, 1.5, color) }
+            ui.text(cell, 12.0, .Center, if x > 0.0 { ui.theme.text } else { ui.theme.dim.fade(0.6) }, if x > 0.0 || active { "${(x * 100.0).round().to_u64()}" } else { "-" })
+        }
+    }
+}
+
+@derive(Copy)
+pub struct Face {}
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 960, height: 620 } }
+    fn new() -> Self { Face {} }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.dark(0xB9BEC8)
+        ui.redraw_at_most(30)
+        let all = ui.area().inset(12.0)
+        let top = all.cut_top(30.0)
+        ui.text(top.cut_left(200.0), 20.0, .Left, ui.theme.text, "Tetrad")
+        ui.presets(top.cut_right(260.0))
+        all.cut_top(10.0)
+
+        let left = all.cut_left(350.0)
+        all.cut_left(12.0)
+        let routes = ui.group(left.cut_top(330.0), "Routing")
+        ui.text(routes.cut_bottom(18.0), 11.0, .Left, ui.theme.dim, "Drag a cell up or down. A row bends its columns.")
+        matrix(mut ui, routes)
+        left.cut_top(12.0)
+        let play = ui.group(left, "Playing").rows(2)
+        let (above, below) = (play[0].columns(3), play[1].columns(3))
+        ui.knob(above[0], Params.Id.BendRange)
+        ui.knob(above[1], Params.Id.WheelVibrato)
+        ui.knob(above[2], Params.Id.VibratoRate)
+        ui.knob(below[0], Params.Id.WheelFm)
+        ui.knob(below[1], Params.Id.Volume)
+
+        for k in 0..4 {
+            let half = all.rows(2)[k / 2]
+            let card = half.columns(2)[k % 2]
+            if k % 2 == 0 { card.cut_right(6.0) } else { card.cut_left(6.0) }
+            if k < 2 { card.cut_bottom(6.0) } else { card.cut_top(6.0) }
+            operator(mut ui, card, k)
+        }
+    }
+}
+
+priv fn operator(mut ui: panel.Ui, card: panel.Rect, k: u64) {
+    let color = panel.hex(COLORS[k])
+    ui.theme.accent = color
+    ui.card(card)
+    let r = card.inset(12.0)
+    let head = r.cut_top(18.0)
+    let lamp = head.cut_left(16.0).center()
+    ui.canvas.disc(lamp, 5.0, color.fade(0.25 + 0.75 * unit(ui.level_at(k))))
+    let op = ui.params<Params>().ops[k]
+    ui.text(head.cut_right(60.0), 13.0, .Right, color, "x${vst.fixed((op.ratio.to_f32() + op.fine).to_f64(), 2)}")
+    ui.text(head, 13.0, .Left, ui.theme.text, "Operator ${k + 1}")
+    r.cut_top(6.0)
+    let knobs = r.cut_bottom(82.0).columns(4)
+    r.cut_bottom(4.0)
+    let times = r.cut_bottom(16.0).columns(4)
+    r.cut_bottom(2.0)
+    envelope(mut ui, r, k, color)
+    let stages = [Op.Id.Attack, Op.Id.Decay, Op.Id.Sustain, Op.Id.Release]
+    let letters = ["A", "D", "S", "R"]
+    for i in 0..4 {
+        // For setting one exactly: these turn like knobs too.
+        let id = vst.at(Params.Id.Ops, k, stages[i])
+        let color = if ui.turn(times[i], id) { ui.theme.text } else { ui.theme.dim }
+        ui.text(times[i], 11.0, .Center, color, "${letters[i]} ${ui.shown(id)}")
+    }
+    let turns = [Op.Id.Ratio, Op.Id.Fine, Op.Id.Detune, Op.Id.Velocity]
+    let names = ["Ratio", "Fine", "Detune", "Velocity"]
+    for i in 0..4 {
+        let id = vst.at(Params.Id.Ops, k, turns[i])
+        ui.label(id, names[i])
+        ui.knob(knobs[i], id)
+    }
+}

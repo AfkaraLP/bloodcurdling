@@ -1,0 +1,203 @@
+/// Mausoleum: plays sound through an impulse response of up to ten seconds, without latency, and shows it as a waterfall to turn around.
+namespace mausoleum
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Decay = f32 where self >= 0.1 && self <= 1.0
+pub type Wait = f32 where self >= 0.0 && self <= 0.25
+pub type LowCut = f32 where self >= 20.0 && self <= 1000.0
+pub type HighCut = f32 where self >= 1000.0 && self <= 20_000.0
+pub type Level = f32 where self >= -24.0 && self <= 12.0
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    @vst.Params(default: "0 ms", name: "Pre-Delay")
+    wait: Wait
+    @vst.Params(default: "100 %")
+    decay: Decay
+    reverse: bool = false
+    @vst.Params(default: "20 Hz", curve: .Log)
+    low_cut: LowCut
+    @vst.Params(default: "20 kHz", curve: .Log)
+    high_cut: HighCut
+    @vst.Params(default: "0 dB", name: "Wet Level")
+    level: Level
+    @vst.Params(default: "30 %")
+    mix: Percent
+}
+// At the end of its range a cut is off.
+pub fn cuts_low(p: Params) -> bool { let hz: f32 = p.low_cut; hz > 20.5 }
+pub fn cuts_high(p: Params) -> bool { let hz: f32 = p.high_cut; hz < 19_900.0 }
+
+/// What one channel needs.
+pub struct Side {
+    room: dsp.Convolver
+    past: dsp.Delay
+    wait: dsp.Glide
+    low: dsp.Filter
+    high: dsp.Filter
+    /// How much of the filters is heard, so that they come and go without a click.
+    low_on: dsp.Smooth
+    high_on: dsp.Smooth
+    level: dsp.Smooth
+    mix: dsp.Smooth
+}
+
+@derive(vst.Fuzz)
+@vst.Fuzz(huge: true)
+pub struct Mausoleum {
+    params: Params
+    sides: [Side; 2]
+    low_cut: dsp.Smooth
+    high_cut: dsp.Smooth
+    slow: dsp.Every
+    /// Whether another room is being made.
+    asked: bool
+}
+
+impl vst.Plugin<Params> for Mausoleum {
+    fn info() -> vst.Info { vst.Info { name: "Mausoleum", vendor: "Examples", category: "Reverb", sounds: 1 } }
+
+    fn presets() -> Vec<vst.Preset> {
+        [
+            vst.Preset { name: "Short and Dark", set: ["Decay=35 %", "High Cut=4 kHz", "Low Cut=120 Hz"] }
+            vst.Preset { name: "Behind the Voice", set: ["Pre-Delay=60 ms", "Low Cut=250 Hz", "High Cut=9 kHz", "Mix=20 %"] }
+            vst.Preset { name: "Backwards", set: ["Reverse=On", "Decay=50 %", "Mix=50 %"] }
+        ]
+    }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let p = params
+        Mausoleum {
+            params, sides: [new_side(setup.rate, p, 0), new_side(setup.rate, p, 1)]
+            low_cut: dsp.Smooth.new(setup.rate, 0.02, p.low_cut), high_cut: dsp.Smooth.new(setup.rate, 0.02, p.high_cut)
+            slow: dsp.Every.new(), asked: false
+        }
+    }
+
+    /// The room, in pieces of frequencies for the convolvers. What the window shows travels along.
+    fn prepare(setup: vst.Setup, slot: u64, params: Params, kept: [f32], move file: Option<vst.Sound>) -> vst.Sound {
+        let (all, file_seconds) = shaped(file, setup.rate, setup.channels, params.decay, params.reverse)
+        let frames: u64 = if all.is_empty() { 0 } else { all[0].len() }
+        let found: Vec<f32> = [frames.to_f32() / setup.rate, params.decay, if params.reverse { 1.0 } else { 0.0 }, file_seconds, 0.0]
+        for x in waterfall(all, setup.rate) { found.push(x) }
+        let samples: Vec<f32> = []
+        for xs in all { for x in dsp.response(xs, setup.rate, setup.rate) { samples.push(x) } }
+        vst.Sound { rate: setup.rate, channels: std.num.max(all.len(), 1), samples, found }
+    }
+    fn picture(slot: u64, sound: vst.Sound) -> Vec<f32> { sound.found.clone() }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        if event is .Sound { .. } {
+            plugin.asked = false
+            for ch in 0..2 { plugin.sides[ch].room.changed() }
+        }
+    }
+
+    fn tail(plugin: Self) -> vst.Tail { .Seconds { length: LONGEST + 0.25 } }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let (level, wait) = (dsp.gain(p.level), (p.wait * io.rate()).round())
+        let (low_on, high_on): (f32, f32) = (if cuts_low(p) { 1.0 } else { 0.0 }, if cuts_high(p) { 1.0 } else { 0.0 })
+        for i in 0..io.frames() {
+            let (low, high) = (plugin.low_cut.next(p.low_cut), plugin.high_cut.next(p.high_cut))
+            if plugin.slow.due(16) {
+                let (low, high) = (dsp.high_pass(low, 0.7, io.rate()), dsp.low_pass(high.min(io.rate() * 0.45), 0.7, io.rate()))
+                for ch in 0..2 { plugin.sides[ch].low.set(low); plugin.sides[ch].high.set(high) }
+                // One room at a time: the next is made once the last has faded in completely.
+                if !plugin.asked && plugin.sides[0].room.is_settled() && Facts.read(io.sound(0).found.view_of()) is .Some(now) {
+                    let decay: f32 = p.decay
+                    if now.decay != decay || now.reverse != p.reverse { plugin.asked = true; io.prepare(0) }
+                }
+            }
+            for ch in 0..io.channels() {
+                let x = io.get(ch, i)
+                plugin.sides[ch].past.push(x)
+                let late = plugin.sides[ch].past.read_far(plugin.sides[ch].wait.next(wait))
+                let wet = plugin.sides[ch].room.next(late, io.sound(0).channel(ch), io.sound_before(0).channel(ch))
+                wet = dsp.mix(wet, plugin.sides[ch].low.next(wet), plugin.sides[ch].low_on.next(low_on))
+                wet = dsp.mix(wet, plugin.sides[ch].high.next(wet), plugin.sides[ch].high_on.next(high_on))
+                io.set(ch, i, dsp.mix(x, wet * plugin.sides[ch].level.next(level), plugin.sides[ch].mix.next(p.mix)))
+            }
+        }
+    }
+}
+priv fn new_side(rate: f32, p: Params, ch: u64) -> Side {
+    Side {
+        room: dsp.Convolver.new(rate, LONGEST, ch), past: dsp.Delay.new(rate, 0.3), wait: dsp.Glide.new(rate, 0.05, (p.wait * rate).round())
+        low: dsp.Filter.new(dsp.high_pass(p.low_cut, 0.7, rate)), high: dsp.Filter.new(dsp.low_pass(p.high_cut.min(rate * 0.45), 0.7, rate))
+        low_on: dsp.Smooth.new(rate, 0.02, if cuts_low(p) { 1.0 } else { 0.0 }), high_on: dsp.Smooth.new(rate, 0.02, if cuts_high(p) { 1.0 } else { 0.0 })
+        level: dsp.Smooth.new(rate, 0.02, dsp.gain(p.level)), mix: dsp.Smooth.new(rate, 0.02, p.mix)
+    }
+}
+
+/// How it's looked at first: from the front, a little from the right and above.
+priv const YAW: f32 = -0.55
+priv const PITCH: f32 = 0.52
+
+pub struct Face {
+    pub view: View
+    from: panel.Point
+    hill: Hill
+}
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 820, height: 580 } }
+    fn new() -> Self { Face { view: View { yaw: YAW, pitch: PITCH, zoom: 1.0 }, from: panel.Point { x: 0.0, y: 0.0 }, hill: Hill.new() } }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        ui.theme = panel.Theme { back: panel.hex(BACK), ..panel.dark(0xFF8A4C) }
+        let theme = ui.theme
+        ui.canvas.clear(theme.back)
+        let area = ui.area().inset(12.0)
+        let head = area.cut_top(28.0)
+        ui.text(head.cut_left(100.0), 16.0, .Left, theme.text, "Mausoleum")
+        ui.presets(head.cut_right(150.0))
+        let _ = head.cut_right(10.0)
+        let facts = Facts.read(ui.picture(0))
+        if facts is .Some(f) { ui.text(head.cut_right(190.0), 11.0, .Right, theme.dim, length_of(f)) }
+        let _ = head.cut_right(10.0)
+        ui.canvas.fill(head, 6.0, theme.card)
+        ui.file_line(head, 0)
+        if ui.file_name(0) == "" { let r = head; let _ = r.cut_right(10.0); ui.text(r, 11.0, .Right, theme.dim, "now: a hall of its own") }
+
+        let knobs = area.cut_bottom(112.0)
+        let _ = area.cut_bottom(8.0)
+
+        // The view follows the mouse, a turn for about its width.
+        let turning = false
+        if ui.drag("view", area) is .Some(d) {
+            if d.twice { face.view = View { yaw: YAW, pitch: PITCH, zoom: 1.0 } }
+            if !d.started { face.view = face.view.turned((d.at.x - face.from.x) * 0.009, (d.at.y - face.from.y) * 0.009) }
+            face.from = d.at
+            turning = !d.ended
+        }
+        let notches = ui.scrolled(area)
+        if notches != 0.0 { face.view = View { zoom: (face.view.zoom * dsp.exp2(notches * 0.15)).clamp(0.6, 4.0), ..face.view } }
+
+        let p = ui.params<Params>()
+        let (w, h) = ui.canvas.pixels_in(area)
+        // On a dense screen every second pixel will do while it turns.
+        let part: u64 = if turning && w * h > DENSE { 2 } else { 1 }
+        if face.hill.look(ui.picture(0), p, ui.rate(), face.view, w / part, h / part, turning) { ui.animate() }
+        ui.canvas.image(area, face.hill.picture, face.hill.width, face.hill.height)
+        ui.clip(area)
+        if facts is .Some(f) { face.hill.labels(mut ui, area, face.view, f.seconds) }
+        ui.unclip()
+        let hint = area.inset(8.0)
+        ui.text(hint.cut_bottom(14.0), 10.0, .Right, theme.dim.fade(0.7), "drag to turn, wheel to zoom, double click to reset")
+
+        ui.card(knobs)
+        let cells = knobs.inset(8.0).columns(7)
+        ui.knob(cells[0], Params.Id.Wait)
+        ui.knob(cells[1], Params.Id.Decay)
+        ui.toggle(cells[2].middle(80.0, 28.0), Params.Id.Reverse)
+        ui.knob(cells[3], Params.Id.LowCut)
+        ui.knob(cells[4], Params.Id.HighCut)
+        ui.knob(cells[5], Params.Id.Level)
+        ui.knob(cells[6], Params.Id.Mix)
+    }
+}
+priv fn length_of(f: Facts) -> str {
+    let now = time_text(f.seconds)
+    if f.file_seconds > LONGEST + 0.001 { "$now, the file has ${time_text(f.file_seconds)}" } else { now }
+}
+pub fn time_text(s: f32) -> str { if s < 0.9995 { "${vst.fixed((s * 1000.0).to_f64(), 0)} ms" } else { "${vst.fixed(s.to_f64(), if s < 9.95 { 1 } else { 0 })} s" } }

@@ -1,0 +1,182 @@
+/// In a file of their own, as the compiler takes ten seconds longer over tests beside what they test.
+namespace bonebox
+
+const RATE: f32 = 48000.0
+/// A step at 120, in frames.
+const STEP: u64 = 6000
+
+priv fn silent_pattern() -> vst.Rehearsal<Bonebox, Params> {
+    let r = vst.Rehearsal.new<Bonebox, Params>(RATE, 2)
+    for i in 0..DRUMS * STEPS { r.keep(i, 0.0) }
+    r
+}
+/// The first frame that isn't silent.
+priv fn starts_at(xs: [f32]) -> u64 {
+    for i in 0..xs.len() { if xs[i].abs() > 0.0005 { return i } }
+    xs.len()
+}
+priv fn piece(xs: [f32], from: u64, count: u64) -> Vec<f32> { [xs[from + i] for i in 0..count] }
+
+test "every drum has a key, is heard, stays below full scale, and ends" {
+    for d in 0..DRUMS {
+        let r = silent_pattern()
+        r.song_plays(false)
+        r.press(key_of(d), 1.0)
+        let out = r.play(96_000) { _, _ => 0.0 }
+        assert vst.peak(out[0]) > 0.15
+        assert vst.peak(out[0]) < 1.0
+        assert vst.peak(piece(out[0], 90_000, 6000)) < 0.001
+    }
+}
+
+test "a step sounds on its frame" {
+    let r = silent_pattern()
+    r.keep(place(1, 5), 1.0)
+    let out = r.play(STEP * 8) { _, _ => 0.0 }
+    let at = starts_at(out[0])
+    assert at >= STEP * 5 && at < STEP * 5 + 20
+}
+
+test "the pattern repeats after sixteen steps" {
+    let r = silent_pattern()
+    r.keep(place(3, 2), 1.0)
+    let first = r.play(STEP * 16) { _, _ => 0.0 }
+    let second = r.play(STEP * 16) { _, _ => 0.0 }
+    assert starts_at(first[0]).to_i64() - (STEP * 2).to_i64() < 20
+    let late = starts_at(second[0])
+    assert late >= STEP * 2 && late < STEP * 2 + 20
+}
+
+test "swing moves every other step, and only those" {
+    let r = silent_pattern()
+    r.set(Params.Id.Swing, 0.5)
+    r.keep(place(3, 1), 1.0)
+    let odd = starts_at(r.play(STEP * 4) { _, _ => 0.0 }[0])
+    assert odd >= STEP * 3 / 2 && odd < STEP * 3 / 2 + 20
+
+    let s = silent_pattern()
+    s.set(Params.Id.Swing, 0.5)
+    s.keep(place(3, 2), 1.0)
+    let even = starts_at(s.play(STEP * 4) { _, _ => 0.0 }[0])
+    assert even >= STEP * 2 && even < STEP * 2 + 20
+}
+
+test "a step is as loud as its velocity" {
+    let r = silent_pattern()
+    r.keep(place(0, 0), 1.0)
+    r.keep(place(0, 8), 0.3)
+    let out = r.play(STEP * 16) { _, _ => 0.0 }
+    let loud = vst.peak(piece(out[0], 0, STEP * 2))
+    let soft = vst.peak(piece(out[0], STEP * 8, STEP * 2))
+    assert soft > 0.02 && soft < loud * 0.4
+}
+
+test "nothing plays while the song stands still" {
+    let r = vst.Rehearsal.new<Bonebox, Params>(RATE, 2)
+    r.song_plays(false)
+    assert vst.peak(r.play(STEP * 16) { _, _ => 0.0 }[0]) == 0.0
+    assert r.meter(Meter.Step) == 0.0
+}
+
+test "the closed hat ends the open one" {
+    let r = silent_pattern()
+    r.song_plays(false)
+    r.set(vst.at(Params.Id.Drums, OPEN_HAT, Drum.Id.Decay), 4.0)
+    r.press(key_of(OPEN_HAT), 1.0)
+    assert vst.peak(piece(r.play(9600) { _, _ => 0.0 }[0], 7200, 2400)) > 0.05
+    r.press(key_of(CLOSED_HAT), 0.1)
+    assert vst.peak(piece(r.play(9600) { _, _ => 0.0 }[0], 7200, 2400)) < 0.002
+}
+
+test "a muted drum is silent" {
+    let r = silent_pattern()
+    r.keep(place(0, 0), 1.0)
+    r.set(vst.at(Params.Id.Drums, 0, Drum.Id.Mute), 1.0)
+    assert vst.peak(r.play(STEP * 4) { _, _ => 0.0 }[0]) == 0.0
+}
+
+test "hitting a long kick again doesn't click" {
+    let r = silent_pattern()
+    r.song_plays(false)
+    r.set(vst.at(Params.Id.Drums, 0, Drum.Id.Decay), 4.0)
+    r.set(vst.at(Params.Id.Drums, 0, Drum.Id.Tone), 0.0)
+    r.press(36, 1.0)
+    let before = r.play(5120) { _, _ => 0.0 }
+    r.press(36, 1.0)
+    let after = r.play(480) { _, _ => 0.0 }
+    let last = before[0][5119]
+    assert (after[0][0] - last).abs() < 0.05
+}
+
+test "the tom is in tune" {
+    let r = silent_pattern()
+    r.song_plays(false)
+    r.set(vst.at(Params.Id.Drums, 6, Drum.Id.Decay), 4.0)
+    r.set(vst.at(Params.Id.Drums, 6, Drum.Id.Tune), 12.0)
+    r.press(key_of(6), 1.0)
+    let out = r.play(48_000) { _, _ => 0.0 }
+    assert vst.cents_off(piece(out[0], 24_000, 24_000), 210.0, RATE).abs() < 5.0
+}
+
+// The window.
+
+priv fn window() -> panel.Rehearsal<Face, Bonebox, Params> {
+    let w = panel.Rehearsal.new<Face, Bonebox, Params>()
+    for i in 0..DRUMS * STEPS { w.ui.keep(i, 0.0) }
+    w.draw()
+    w
+}
+priv fn middle(drum: u64, step: u64) -> panel.Point { cell(drum, step).center() }
+
+test "a click puts a step on, and another puts it out" {
+    let w = window()
+    let p = middle(3, 6)
+    w.click(p.x, p.y)
+    assert w.ui.kept(place(3, 6)) == PAINTED
+    w.click(p.x, p.y)
+    assert w.ui.kept(place(3, 6)) == 0.0
+}
+
+test "a fast drag paints every step on its way, and another takes them out" {
+    let w = window()
+    let (from, to) = (middle(4, 0), middle(4, 15))
+    w.press(from.x, from.y)
+    w.drag_to(to.x, to.y)
+    w.release()
+    for s in 0..STEPS { assert w.ui.kept(place(4, s)) == PAINTED }
+    for s in 0..STEPS { assert w.ui.kept(place(3, s)) == 0.0 && w.ui.kept(place(5, s)) == 0.0 }
+    w.press(to.x, to.y)
+    w.drag_to(from.x, from.y)
+    w.release()
+    for s in 0..STEPS { assert w.ui.kept(place(4, s)) == 0.0 }
+}
+
+test "the bars and the wheel set velocities, and only of steps that are on" {
+    let w = window()
+    let p = middle(2, 4)
+    w.click(p.x, p.y)
+    let bars = bars_area()
+    w.press(middle(2, 0).x, bars.y + bars.height * 0.75)
+    w.drag_to(middle(2, 15).x, bars.y + bars.height * 0.75)
+    w.release()
+    assert (w.ui.kept(place(2, 4)) - 0.25).abs() < 0.01
+    assert w.ui.kept(place(2, 5)) == 0.0
+    w.wheel(p.x, p.y, 2.0)
+    assert (w.ui.kept(place(2, 4)) - 0.35).abs() < 0.01
+}
+
+test "Clear can be taken back" {
+    let w = window()
+    let p = middle(7, 1)
+    w.click(p.x, p.y)
+    w.click(868.0, 28.0)
+    assert w.ui.kept(place(7, 1)) == 0.0
+    w.click(868.0, 28.0)
+    assert w.ui.kept(place(7, 1)) == PAINTED
+}
+
+test "M mutes" {
+    let w = window()
+    w.click(130.0, middle(2, 0).y)
+    assert w.value(vst.at(Params.Id.Drums, 2, Drum.Id.Mute)) == 1.0
+}

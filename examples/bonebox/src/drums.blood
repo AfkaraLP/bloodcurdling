@@ -1,0 +1,231 @@
+/// How the drums sound. Each is a body, which is two sine waves that can fall in pitch, and air, which is
+/// noise and eight square waves through two filters. A recipe says how much of what.
+namespace bonebox
+
+pub const CLOSED_HAT: u64 = 4
+pub const OPEN_HAT: u64 = 5
+/// How far down a drum is when it counts as over.
+pub const SILENCE_DB: f32 = 100.0
+
+/// Something that starts at 1 and falls by the same factor on every frame.
+@derive(Copy)
+priv struct Fall { value: f32, keep: f32 }
+/// Falls by 60 dB in `seconds`.
+priv fn keep_over(seconds: f32, rate: f32) -> f32 { dsp.exp2(-9.966 / (seconds * rate).max(1.0)) }
+priv fn Fall.over(seconds: f32, rate: f32) -> Fall { Fall { value: 1.0, keep: keep_over(seconds, rate) } }
+priv fn Fall.next(mut f: Fall) -> f32 {
+    let now = f.value
+    f.value *= f.keep
+    now
+}
+
+/// One drum. What it sounds like is settled when it's hit, so turning a knob is heard from the next hit on and never clicks.
+pub struct Voice {
+    // The body.
+    phases: [f32; 2]
+    turns: [f32; 2]
+    parts: [f32; 2]
+    sweep: f32
+    sweeping: Fall
+    body: Fall
+    drive: f32
+    // The air.
+    noise: dsp.Noise
+    hiss: f32
+    squares: dsp.wide.Osc
+    square_steps: simd<f32, 8>
+    metal: f32
+    first: dsp.Filter
+    second: dsp.Filter
+    air: Fall
+    /// A short push at the start of the air.
+    punch: f32
+    punching: Fall
+    // A clap is several hands: how many are still to come, when the next one does, and how the last one fades.
+    hands: u64
+    wait: u64
+    apart: u64
+    last_hand: f32
+    // Everything.
+    gain: f32
+    /// What it was at when it was hit again, fading out fast below the new sound, as cutting it off would click.
+    rest: Fall
+    rest_from: f32
+    out: f32
+    pub sides: [dsp.Smooth; 2]
+}
+
+pub fn Voice.silent(rate: f32, drum: u64) -> Voice {
+    let over = Fall { value: 0.0, keep: 0.0 }
+    let filter = dsp.Filter.new(dsp.low_pass(1000.0, 0.7, rate))
+    let side = dsp.Smooth.new(rate, 0.005, 0.0)
+    Voice {
+        phases: [0.0, 0.0], turns: [0.0, 0.0], parts: [0.0, 0.0], sweep: 0.0, sweeping: over, body: over, drive: 1.0
+        noise: dsp.Noise.new(drum + 1), hiss: 0.0, squares: dsp.wide.Osc.new(0.0), square_steps: dsp.wide.all(0.01), metal: 0.0
+        first: filter, second: filter, air: over, punch: 0.0, punching: over
+        hands: 0, wait: 0, apart: 0, last_hand: 0.0
+        gain: 0.0, rest: over, rest_from: 0.0, out: 0.0, sides: [side, side]
+    }
+}
+
+pub fn Voice.is_idle(v: Voice) -> bool {
+    let quiet: f32 = 0.00001
+    v.body.value < quiet && v.air.value < quiet && v.hands == 0 && v.rest.value < quiet
+}
+
+/// Ends it within a few milliseconds.
+pub fn Voice.choke(mut v: Voice, rate: f32) {
+    let keep = keep_over(0.02, rate)
+    v.body.keep = v.body.keep.min(keep)
+    v.air.keep = v.air.keep.min(keep)
+}
+
+/// The squares of a hat are far from any chord. They are the 808's, and two more.
+priv fn hat_hz(lane: u64) -> f32 {
+    let all: [f32; 8] = [205.3, 304.4, 369.6, 522.7, 540.0, 800.0, 1047.0, 1481.0]
+    all[lane]
+}
+
+pub fn Voice.hit(mut v: Voice, drum: u64, d: Drum, velocity: f32, sides: [f32; 2], rate: f32) {
+    if v.is_idle() { for ch in 0..2 { v.sides[ch] = dsp.Smooth.new(rate, 0.005, sides[ch]) } }
+    v.rest_from = v.out
+    v.rest = Fall.over(0.008, rate)
+
+    let tone: f32 = d.tone
+    let decay: f32 = d.decay
+    let pitch = dsp.exp2(d.tune / 12.0)
+    v.phases = [0.0, 0.0]
+    v.parts = [0.0, 0.0]
+    v.sweep = 0.0
+    v.drive = 1.0
+    v.hiss = 0.0
+    v.metal = 0.0
+    v.punch = 0.0
+    v.hands = 0
+    v.body = Fall.over(decay, rate)
+    v.air = Fall.over(decay, rate)
+    v.punching = Fall.over(0.03, rate)
+    // Twice as hard is 9 dB louder or so.
+    v.gain = 0.8 * velocity * velocity.sqrt()
+    match drum {
+        // Kick: a sine that drops onto its note, and a click of noise.
+        0 => {
+            v.tune_body(48.0 * pitch, 96.0 * pitch, rate)
+            v.parts = [1.0, 0.0]
+            v.sweep = 2.0 + 5.0 * tone
+            v.sweeping = Fall.over(0.11, rate)
+            v.drive = 1.6
+            v.hiss = (0.15 + 1.1 * tone) * velocity
+            v.air = Fall.over(0.012, rate)
+            v.first = dsp.Filter.new(dsp.low_pass(safe(2500.0 + 5000.0 * tone, rate), 0.7, rate))
+            v.second = dsp.Filter.new(dsp.high_pass(safe(300.0, rate), 0.7, rate))
+            v.gain *= 0.85
+        }
+        // Snare: two modes of the skin, and the snares under it.
+        1 => {
+            v.tune_body(182.0 * pitch, 331.0 * pitch, rate)
+            v.parts = [0.75 - 0.4 * tone, 0.45 - 0.25 * tone]
+            v.sweep = 0.6
+            v.sweeping = Fall.over(0.04, rate)
+            v.body = Fall.over(decay * 0.7, rate)
+            v.hiss = 0.35 + 1.2 * tone
+            v.punch = 0.6
+            v.first = dsp.Filter.new(dsp.high_pass(safe(1400.0 * pitch, rate), 0.7, rate))
+            v.second = dsp.Filter.new(dsp.low_pass(safe(9500.0, rate), 0.7, rate))
+            v.gain *= 0.75
+        }
+        // Clap: three hands almost together, and a fourth that rings.
+        2 => {
+            v.hiss = 2.9
+            v.apart = (0.0105 * rate).to_u64() + 1
+            v.wait = v.apart
+            v.hands = 3
+            v.last_hand = v.air.keep
+            v.air = Fall.over(0.02, rate)
+            v.body = Fall { value: 0.0, keep: 0.0 }
+            v.first = dsp.Filter.new(dsp.band_pass(safe((750.0 + 900.0 * tone) * pitch, rate), 1.4, rate))
+            v.second = dsp.Filter.new(dsp.high_pass(safe(500.0 * pitch, rate), 0.7, rate))
+        }
+        // Rim: two short notes that don't belong together.
+        3 => {
+            v.tune_body(480.0 * pitch, 1710.0 * pitch, rate)
+            v.parts = [0.9 - 0.6 * tone, 0.35 + 0.5 * tone]
+            v.drive = 2.0
+            v.hiss = 0.5 * tone
+            v.air = Fall.over(0.01, rate)
+            v.first = dsp.Filter.new(dsp.high_pass(safe(2000.0, rate), 0.7, rate))
+            v.second = dsp.Filter.new(dsp.low_pass(safe(9000.0, rate), 0.7, rate))
+            v.gain *= 0.6
+        }
+        // Hats: only the top of the squares is left.
+        CLOSED_HAT | OPEN_HAT => {
+            v.body = Fall { value: 0.0, keep: 0.0 }
+            for lane in 0..8 { dsp.wide.put(mut v.square_steps, lane, hat_hz(lane) * pitch / rate) }
+            v.metal = 1.3
+            v.hiss = 0.2
+            v.punch = 0.5
+            let edge = safe((3000.0 + 5500.0 * tone) * pitch, rate)
+            v.first = dsp.Filter.new(dsp.high_pass(edge, 0.9, rate))
+            v.second = dsp.Filter.new(dsp.high_pass(edge, 0.7, rate))
+        }
+        // Tom: the kick's sine, higher up and falling less, with a little skin.
+        6 => {
+            v.tune_body(105.0 * pitch, 105.0 * 1.59 * pitch, rate)
+            v.parts = [0.85, 0.15]
+            v.sweep = 0.2 + 1.2 * tone
+            v.sweeping = Fall.over(0.16, rate)
+            v.drive = 1.3
+            v.hiss = 0.8 * tone * velocity
+            v.air = Fall.over(0.05, rate)
+            v.first = dsp.Filter.new(dsp.low_pass(safe(2200.0, rate), 0.7, rate))
+            v.second = dsp.Filter.new(dsp.high_pass(safe(200.0, rate), 0.7, rate))
+            v.gain *= 0.75
+        }
+        // Cowbell: two squares.
+        _ => {
+            v.body = Fall { value: 0.0, keep: 0.0 }
+            for lane in 0..8 { dsp.wide.put(mut v.square_steps, lane, (if lane % 2 == 0 { 540.0 } else { 800.0 }) * pitch / rate) }
+            v.metal = 0.7
+            v.punch = 1.0
+            v.first = dsp.Filter.new(dsp.band_pass(safe((900.0 + 2400.0 * tone) * pitch, rate), 0.9, rate))
+            v.second = dsp.Filter.new(dsp.high_pass(safe(420.0 * pitch, rate), 0.7, rate))
+        }
+    }
+}
+
+/// Filters stay clear of half the rate, wherever the knobs are.
+priv fn safe(hz: f32, rate: f32) -> f32 { hz.min(rate * 0.45) }
+
+priv fn Voice.tune_body(mut v: Voice, low: f32, high: f32, rate: f32) { v.turns = [low / rate, high / rate] }
+
+/// The next sample, before the drum's level and place.
+pub fn Voice.next(mut v: Voice) -> f32 {
+    let y: f32 = 0.0
+    let body = v.body.next()
+    if body > 0.0 {
+        let faster = 1.0 + v.sweep * v.sweeping.next()
+        let sum: f32 = 0.0
+        for i in 0..2 {
+            sum += dsp.sine(v.phases[i]) * v.parts[i]
+            let phase = v.phases[i] + v.turns[i] * faster
+            v.phases[i] = phase - phase.floor()
+        }
+        y = dsp.soft_clip(sum * body * v.drive)
+    }
+    if v.hands > 0 {
+        v.wait -= 1
+        if v.wait == 0 {
+            v.hands -= 1
+            v.wait = v.apart
+            v.air.value = 1.0
+            if v.hands == 0 { v.air = Fall { value: 0.8, keep: v.last_hand } }
+        }
+    }
+    if v.air.value > 0.000_001 || v.hands > 0 {
+        let raw = v.noise.next() * v.hiss
+        if v.metal > 0.0 { raw += dsp.wide.sum(v.squares.next(.Square, v.square_steps)) * 0.125 * v.metal }
+        y += v.second.next(v.first.next(raw)) * v.air.next() * (1.0 + v.punch * v.punching.next())
+    }
+    v.out = y * v.gain + v.rest_from * v.rest.next()
+    v.out
+}

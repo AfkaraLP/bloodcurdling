@@ -1,0 +1,82 @@
+/// The speakers, the box they are in, and the microphone in front, as an impulse response that is worked out
+/// here, or somebody's own from a file.
+namespace sanguine
+
+/// Seconds that it may last.
+pub const LONGEST: f32 = 0.5
+
+/// What sets one box apart from another.
+@derive(Copy)
+priv struct Box { low: f32, thump: f32, thump_db: f32, hollow: f32, hollow_db: f32, bite: f32, bite_db: f32, top: f32, others: f32, seed: f32 }
+priv fn Cab.box_(c: Cab) -> Box {
+    match c {
+        // Its back is open, so the lowest notes come around from behind and cancel out.
+        .One => Box { low: 95.0, thump: 135.0, thump_db: 3.5, hollow: 330.0, hollow_db: -2.0, bite: 3100.0, bite_db: 2.5, top: 6600.0, others: 0.0, seed: 0.13 }
+        .Two => Box { low: 80.0, thump: 120.0, thump_db: 3.5, hollow: 400.0, hollow_db: -3.0, bite: 2800.0, bite_db: 2.0, top: 6300.0, others: 0.16, seed: 0.41 }
+        .Four => Box { low: 68.0, thump: 108.0, thump_db: 4.5, hollow: 430.0, hollow_db: -4.0, bite: 2500.0, bite_db: 2.0, top: 6000.0, others: 0.22, seed: 0.77 }
+        .Off => Box { low: 20.0, thump: 100.0, thump_db: 0.0, hollow: 400.0, hollow_db: 0.0, bite: 3000.0, bite_db: 0.0, top: 20_000.0, others: 0.0, seed: 0.0 }
+    }
+}
+
+/// `edge` is where the microphone points, from the middle of a cone at 0 to its edge at 1, and `away` how far off
+/// it stands, from the grille at 0 to half a metre at 1.
+pub fn Cab.response(c: Cab, edge: f32, away: f32, rate: f32) -> Vec<f32> {
+    if c == .Off { return [1.0f32] }
+    let b = c.box_()
+    let top = (b.top * dsp.exp2(-0.75 * edge) * (1.0 - 0.12 * away)).min(rate * 0.4)
+    let tones: Vec<dsp.Tone> = [
+        dsp.high_pass(b.low, 0.95, rate)
+        dsp.high_pass(b.low * 0.6, 0.6, rate)
+        dsp.bell(b.thump, 1.3, b.thump_db, rate)
+        dsp.bell(b.hollow, 0.8, b.hollow_db + 2.0 * edge, rate)
+        dsp.bell(b.bite, 1.1, b.bite_db - 5.5 * edge, rate)
+        // Close up, this kind of microphone makes the lows louder.
+        dsp.low_shelf(210.0, 0.7, 4.0 * (1.0 - away), rate)
+        // A cone beams: above a kilohertz the middle of it hears less of the edges, and slopes down.
+        dsp.high_shelf(1100.0, 0.6, -4.0, rate)
+        dsp.low_pass(top, 0.9, rate)
+        dsp.low_pass(top * 1.12, 0.65, rate)
+    ]
+    // Paper doesn't move as one piece. Where it bends there are peaks and dips, which wander with the microphone.
+    for i in 0..14 {
+        let n = i.to_f32()
+        let hz = 520.0 * dsp.exp2(n * 0.255 + 0.12 * dsp.sine((n * 0.377 + b.seed).fract()))
+        let db = (1.2 + 0.16 * n) * dsp.sine((n * 0.618 + b.seed * 3.0 + 0.35 * edge + 0.2 * away).fract())
+        tones.push(dsp.bell(hz, 5.0, db, rate))
+    }
+    let filters = [dsp.Filter.new(t) for t in tones]
+    let count = (rate * 0.09).to_u64()
+    let direct: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let x: f32 = if i == 0 { 1.0 } else { 0.0 }
+        for f in mut filters { x = f.next(x) }
+        direct.push(x)
+    }
+    // What else gets to the microphone, later and darker: the other cones, the back wall of the box, the floor.
+    let late: [(f32, f32, f32); 5] = [
+        (0.00062 + 0.0003 * away, b.others * (0.5 + away), 2600.0)
+        (0.00141 + 0.0002 * away, -b.others * 0.6 * (0.4 + away), 1700.0)
+        (0.0021, 0.10, 900.0)
+        (0.0031 - 0.0008 * away, 0.30 * away, 3000.0)
+        (0.0107, 0.13 * away, 2200.0)
+    ]
+    let all = direct.clone()
+    for l in late {
+        let (seconds, amount, dark) = l
+        if amount == 0.0 { continue }
+        let (dull, start) = (dsp.Gentle.new(dark, rate), (seconds * rate).to_u64())
+        for i in start..count { all[i] = all[i] + amount * dull.low(direct[i - start]) }
+    }
+    let fade = (count / 5).to_f32()
+    for i in 0..count { all[i] = all[i] * ((count - i).to_f32() / fade).min(1.0) }
+    evened(all, rate)
+}
+
+/// As loud as any other, whatever it was, as judged by where a guitar is loudest.
+pub fn evened(xs: [f32], rate: f32) -> Vec<f32> {
+    let (sum, high, low): (f32, dsp.Gentle, dsp.Gentle) = (0.0, dsp.Gentle.new(150.0, rate), dsp.Gentle.new(1500.0, rate))
+    for x in xs { let y = low.low(high.high(x)); sum += y * y }
+    // What the two filters leave of the energy of a click, which is a cabinet that changes nothing.
+    let gain = if sum > 1.0e-12 { (std.f32.PI * 1200.0 / rate / sum).sqrt() } else { 0.0 }
+    [x * gain for x in xs]
+}

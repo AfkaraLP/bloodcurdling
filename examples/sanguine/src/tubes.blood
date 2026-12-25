@@ -1,0 +1,288 @@
+/// The tubes: curves worked out from Norman Koren's equations, and what stands around them on the board.
+///
+/// The left and the right amp are the first two lanes of every `simd` number, so the second one costs nothing.
+///
+/// Volts are volts here, and currents are in mA for the small tubes and in A for the large ones.
+namespace sanguine
+
+/// How many times the plugin's rate everything with a tube in it runs at.
+pub const OVER: f32 = 4.0
+
+/// A function as a table, with straight lines in between.
+pub struct Curve { low: f32, per_step: f32, last: f32, values: Vec<f32> }
+pub fn Curve.new(low: f32, high: f32, steps: u64, f: (f32) -> f32) -> Curve {
+    let step = (high - low) / steps.to_f32()
+    let values: Vec<f32> = Vec.with_capacity(steps + 1)
+    for i in 0..steps + 1 { values.push(f(low + step * i.to_f32())) }
+    Curve { low, per_step: 1.0 / step, last: steps.to_f32() - 0.001, values }
+}
+@inline
+pub fn Curve.one(c: Curve, x: f32) -> f32 {
+    let place = ((x - c.low) * c.per_step).max(0.0).min(c.last)
+    let i = place.to_u64()
+    let here = c.values[i]
+    here + (c.values[i + 1] - here) * (place - i.to_f32())
+}
+/// For both amps.
+@inline
+pub fn Curve.at(c: Curve, x: simd<f32, 8>) -> simd<f32, 8> {
+    let place = ((x - c.low) * c.per_step).max(dsp.wide.all(0.0)).min(dsp.wide.all(c.last))
+    let (left, right) = (place.lane(0), place.lane(1))
+    let (i, j) = (left.to_u64(), right.to_u64())
+    let (from_left, from_right) = (c.values[i], c.values[j])
+    let here = both(from_left, from_right)
+    here + (both(c.values[i + 1], c.values[j + 1]) - here) * (place - both(i.to_f32(), j.to_f32()))
+}
+/// The left amp's number and the right one's. Putting them together in an array would have the processor wait for it.
+@inline
+pub fn both(left: f32, right: f32) -> simd<f32, 8> {
+    dsp.wide.pick(std.simd.f32x8.from_array([0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]) < dsp.wide.all(0.5), dsp.wide.all(left), dsp.wide.all(right))
+}
+
+/// A [[Curve]] and everything below it, to go through it without the harsh tones that a sharp bend folds back from
+/// above half the rate: what comes out is the curve's average over the way from the last sample to this one.
+pub struct Bend { curve: Curve, step: f32, sums: Vec<f32> }
+pub fn Bend.new(move curve: Curve) -> Bend {
+    let step = 1.0 / curve.per_step
+    let sums: Vec<f32> = [0.0]
+    let total: f64 = 0.0
+    for i in 1..curve.values.len() {
+        total += (curve.values[i - 1] + curve.values[i]).to_f64() * 0.5 * step.to_f64()
+        sums.push(total.to_f32())
+    }
+    // Counted from where the tube rests, as small numbers are the exact ones.
+    let rest = sums[(-curve.low * curve.per_step).max(0.0).to_u64()]
+    Bend { curve, step, sums: [x - rest for x in sums] }
+}
+/// How much there is below the curve up to `x`.
+@inline
+pub fn Bend.sum(b: Bend, x: simd<f32, 8>) -> simd<f32, 8> {
+    let c = b.curve
+    let far = (x - c.low) * c.per_step
+    let place = far.max(dsp.wide.all(0.0)).min(dsp.wide.all(c.last))
+    let (left, right) = (place.lane(0), place.lane(1))
+    let (i, j) = (left.to_u64(), right.to_u64())
+    let here = both(c.values[i], c.values[j])
+    let rise = both(c.values[i + 1], c.values[j + 1]) - here
+    let t = place - both(i.to_f32(), j.to_f32())
+    // Past either end the curve goes on level.
+    both(b.sums[i], b.sums[j]) + (here * t + rise * t * t * 0.5 + (here + rise * t) * (far - place)) * b.step
+}
+/// Where something was on the curve.
+@derive(Copy)
+pub struct Trail { x: simd<f32, 8>, sum: simd<f32, 8> }
+@inline
+pub fn Trail.next(mut t: Trail, b: Bend, x: simd<f32, 8>) -> simd<f32, 8> {
+    let (sum, way) = (b.sum(x), x - t.x)
+    // Over a short way the sums are too much alike to tell apart, and the middle is as good.
+    let is_short = dsp.wide.abs(way) < dsp.wide.all(0.05)
+    let y = dsp.wide.pick(is_short, b.curve.at((x + t.x) * 0.5), (sum - t.sum) / dsp.wide.pick(is_short, dsp.wide.all(1.0), way))
+    t = Trail { x, sum }
+    y
+}
+/// The same for a soft curve into ±1, x / sqrt(1 + x²), below which there is sqrt(1 + x²).
+@inline
+pub fn Trail.squash(mut t: Trail, x: simd<f32, 8>) -> simd<f32, 8> {
+    let (sum, way, middle) = ((x * x + 1.0).sqrt(), x - t.x, (x + t.x) * 0.5)
+    let is_short = dsp.wide.abs(way) < dsp.wide.all(0.05)
+    let y = dsp.wide.pick(is_short, middle, sum - t.sum) / dsp.wide.pick(is_short, (middle * middle + 1.0).sqrt(), way)
+    t = Trail { x, sum }
+    y
+}
+
+/// Zero below `-knee`, `x` above `knee`, and a smooth bend between: a grid that begins to conduct.
+@inline
+pub fn past(x: simd<f32, 8>, knee: f32) -> simd<f32, 8> {
+    let bend = (x + knee).max(dsp.wide.all(0.0)).min(dsp.wide.all(2.0 * knee))
+    bend * bend * (0.25 / knee) + (x - knee).max(dsp.wide.all(0.0))
+}
+priv fn past_one(x: f32, knee: f32) -> f32 { past(dsp.wide.all(x), knee).lane(0) }
+/// How much a 12AX7 lets through, in mA.
+priv fn triode(grid: f32, plate: f32) -> f32 {
+    let v = plate.max(0.01)
+    let e = v / 600.0 * (1.0 + (600.0 * (0.01 + grid / (300.0 + v * v).sqrt())).min(60.0).exp()).ln()
+    2000.0 * e.pow(1.4) / 1060.0
+}
+/// The current that settles in a stage with 100k at the plate and `cathode` kilohms below, off 300 V.
+priv fn settled(grid: f32, cathode: f32) -> f32 {
+    let (low, high): (f32, f32) = (0.0, 3.0)
+    for _ in 0..22 {
+        let i = (low + high) * 0.5
+        if triode(grid - i * cathode, 300.0 - i * (100.0 + cathode)) > i { low = i } else { high = i }
+    }
+    (low + high) * 0.5
+}
+
+/// What a stage is built from. The same for both channels.
+pub struct Build {
+    /// The current for a voltage between grid and cathode, or for one at the grid if the cathode follows it.
+    bend: Bend
+    /// The current at rest.
+    idle: f32
+    /// Where the grid starts to conduct.
+    conducts: f32
+    /// The voltage at the cathode at rest, with a capacitor there. Without one the curve has it.
+    rest: f32
+    leak: f32, charge: f32, treble: f32, drain: f32, fill: f32
+}
+/// `cathode` in kilohms, `farads` in µF across it (0 for none), `grid` the seconds in which the coupling capacitor
+/// empties, and `treble` where the grid's own capacitance begins to swallow the highs.
+pub fn Build.new(rate: f32, cathode: f32, farads: f32, grid: f32, treble: f32) -> Build {
+    let is_bypassed = farads > 0.0
+    let inside = if is_bypassed { 0.0 } else { cathode }
+    let fast = rate * OVER
+    let conducts: f32 = 0.0
+    if !is_bypassed { while conducts < 20.0 && conducts < settled(conducts, cathode) * cathode { conducts += 0.05 } }
+    // Once the grid conducts, the stage before has trouble pushing it any further up.
+    let bend = Bend.new(Curve.new(-8.0, conducts + 32.0, 2048) { v => settled(v - 0.85 * past_one(v - conducts, 0.25), inside) })
+    let idle = bend.curve.one(0.0)
+    if is_bypassed {
+        let (low, high): (f32, f32) = (0.0, 3.0)
+        for _ in 0..24 { let i = (low + high) * 0.5; if bend.curve.one(-i * cathode) > i { low = i } else { high = i } }
+        idle = low
+    }
+    Build {
+        bend, idle, conducts, rest: if is_bypassed { idle * cathode } else { 0.0 }
+        leak: 1.0 / (fast * grid), charge: 1.0 / (fast * 0.004), treble: one_pole(treble, fast)
+        drain: if is_bypassed { 1000.0 / (fast * farads * cathode) } else { 0.0 }
+        fill: if is_bypassed { 1000.0 / (fast * farads) } else { 0.0 }
+    }
+}
+/// How far a one-pole low-pass moves in one step.
+pub fn one_pole(hz: f32, rate: f32) -> f32 { 1.0 - (-std.f32.TAU * hz / rate).exp() }
+
+/// One half of a 12AX7, with the capacitor in front of its grid and the one at its cathode.
+@derive(Copy)
+pub struct Stage { cap: simd<f32, 8>, grid: simd<f32, 8>, cathode: simd<f32, 8>, trail: Trail }
+pub fn Stage.new(b: Build) -> Stage {
+    let x = dsp.wide.all(-b.rest)
+    Stage { cap: dsp.wide.all(0.0), grid: dsp.wide.all(0.0), cathode: dsp.wide.all(b.rest), trail: Trail { x, sum: b.bend.sum(x) } }
+}
+/// Takes the voltage from the stage before, and gives how far the plate moves: down when the grid goes up.
+@inline
+pub fn Stage.next(mut s: Stage, b: Build, x: simd<f32, 8>) -> simd<f32, 8> {
+    s.grid += (x - s.cap - s.grid) * b.treble
+    // Above its cathode a grid conducts: that flattens the top of the wave, and charges the capacitor, which
+    // moves the tube towards cutoff for a while. Hit hard, the amp chokes and comes back.
+    let bias = s.grid - s.cathode
+    let over = past(bias - b.conducts, 0.25)
+    s.cap += s.grid * b.leak + over * b.charge
+    let current = s.trail.next(b.bend, bias)
+    s.cathode += current * b.fill - s.cathode * b.drain
+    (dsp.wide.all(b.idle) - current) * 100.0
+}
+
+/// At full charge.
+pub const PLATE: f32 = 450.0
+priv const BIAS: f32 = -38.0
+/// What one tube sees of the speaker through the transformer, in ohms.
+priv const LOAD: f32 = 850.0
+
+/// The large tubes, their transformer and the supply they drink from, as far as both channels share it.
+pub struct Output {
+    /// What an EL34 lets through for a grid voltage over the screen's, before the screen's own part.
+    curve: Curve
+    /// The screen's own part.
+    strength: Curve
+    idle: f32
+    step: f32
+    leak: f32, charge: f32, transformer: f32, presence: f32, coil: f32
+    cone: dsp.wide.Tone
+}
+pub fn Output.new(rate: f32) -> Output {
+    let fast = rate * OVER
+    // Koren's pentode, with everything that scales with the screen voltage left to `Power.breathe`.
+    let curve = Curve.new(-0.3, 0.06, 1024) { x =>
+        let e = (1.0 + (60.0 * (1.0 / 11.0 + x)).exp()).ln() / 60.0
+        2.0 * e.pow(1.35) / 650.0 * 1.5
+    }
+    let idle = 2.0 * curve.one(BIAS / PLATE) * PLATE.pow(1.35)
+    Output {
+        curve, strength: Curve.new(0.0, 600.0, 512) { v => v.pow(1.35) }, idle, step: 1.0 / rate, leak: 1.0 / (fast * 0.01), charge: 1.0 / (fast * 0.003)
+        transformer: one_pole(12_000.0, fast), presence: one_pole(1_400.0, fast), coil: one_pole(2_800.0, fast)
+        cone: dsp.band_pass(92.0, 1.3, fast).wide()
+    }
+}
+
+/// One pair of EL34s that push and pull, a speaker that pushes back, and a power supply that gives in.
+@derive(Copy)
+pub struct Power {
+    /// The voltage at the plates, and at the screens a little later.
+    supply: simd<f32, 8>
+    screen: simd<f32, 8>
+    /// Worked out from the screen's, once a frame.
+    part: simd<f32, 8>, strength: simd<f32, 8>, swing: simd<f32, 8>
+    /// The current since the last frame.
+    load: simd<f32, 8>
+    /// What the capacitors in front of the two grids hold.
+    upper: simd<f32, 8>, lower: simd<f32, 8>
+    out: simd<f32, 8>, dull: simd<f32, 8>, coil: simd<f32, 8>
+    feedback: simd<f32, 8>
+    inverter: Trail
+    cone: dsp.wide.Filter
+}
+pub fn Power.new(o: Output, on: bool) -> Power {
+    let (volts, zero) = (dsp.wide.all(if on { PLATE } else { 0.0 }), dsp.wide.all(0.0))
+    let p = Power {
+        supply: volts, screen: volts, part: zero, strength: zero, swing: zero, load: zero, upper: zero, lower: zero
+        out: zero, dull: zero, coil: zero, feedback: zero, inverter: Trail { x: zero, sum: dsp.wide.all(1.0) }, cone: dsp.wide.Filter.new()
+    }
+    p.weigh(o)
+    p
+}
+@inline
+priv fn Power.weigh(mut p: Power, o: Output) {
+    let screen = p.screen.max(dsp.wide.all(1.0))
+    p.part = dsp.wide.all(1.0) / screen
+    p.strength = o.strength.at(screen)
+    p.swing = screen * (62.0 / PLATE)
+}
+/// Once a frame: the tubes take their current out of the capacitor, and the rectifier puts it back through
+/// `ohms`. The more it takes to get through, the more the voltage falls under a loud chord.
+@inline
+pub fn Power.breathe(mut p: Power, o: Output, ohms: f32, on: bool) {
+    let full = if on { PLATE + ohms * o.idle } else { 0.0 }
+    // A rectifier only ever fills. 100 µF, and a resistor across it that empties it when it's switched off.
+    let bleed: f32 = if on { 0.0 } else { 1.0 / 4000.0 }
+    let zero = dsp.wide.all(0.0)
+    let flow = ((dsp.wide.all(full) - p.supply) * (1.0 / ohms)).max(zero) - p.load * (1.0 / OVER) - p.supply * bleed
+    p.supply = (p.supply + flow * (o.step * 10_000.0)).max(zero)
+    p.screen += (p.supply - p.screen) * (o.step * 40.0)
+    p.load = zero
+    p.weigh(o)
+}
+/// Takes what the master volume lets through, in volts, and gives the voltage at the speaker, about ±1.
+@inline
+pub fn Power.next(mut p: Power, o: Output, x: simd<f32, 8>, presence: f32) -> simd<f32, 8> {
+    // The phase inverter: one wave up, one down, not quite the same.
+    let drive = p.swing * p.inverter.squash((x - p.feedback) * 25.0 / p.swing)
+    let (up, down) = (drive - p.upper + BIAS, drive * -0.94 - p.lower + BIAS)
+    let (over_up, over_down) = (past(up, 1.5), past(down, 1.5))
+    p.upper += (up - BIAS) * o.leak + over_up * o.charge
+    p.lower += (down - BIAS) * o.leak + over_down * o.charge
+    let a = o.curve.at((up - over_up * 0.85) * p.part) * p.strength
+    let b = o.curve.at((down - over_down * 0.85) * p.part) * p.strength
+
+    // A speaker isn't a resistor: it resists most where its cone resonates, and again in the highs. Tubes hold
+    // the current rather than the voltage, so both come out louder.
+    let push = (a - b) * LOAD
+    p.coil += (push - p.coil) * o.coil
+    let wanted = push * 0.85 + p.cone.next(o.cone, push) * 1.2 + (push - p.coil) * 0.5
+    let room = p.supply.max(dsp.wide.all(1.0))
+    let s = wanted / room
+    let s = s * s
+    // Straight up to a hard corner, as a pentode runs out of plate voltage.
+    let held = dsp.wide.all(1.0) / (s * s + 1.0).sqrt().sqrt()
+    let volts = wanted * held
+    // What the plates can't deliver isn't drawn from the supply either.
+    p.load += a + b - dsp.wide.abs(a - b) * (dsp.wide.all(1.0) - held)
+
+    p.out += (volts - p.out) * o.transformer
+    // Some of it goes back to the phase inverter, which straightens the amp out until it runs out of volts.
+    // Presence keeps the highs from going back.
+    p.dull += (p.out - p.dull) * o.presence
+    p.feedback = (p.out - (p.out - p.dull) * presence) * 0.0035
+    p.out * (1.0 / PLATE)
+}
+/// How hard the tubes of the busier amp work: 0 at rest, 1 flat out.
+pub fn Power.effort(p: Power, o: Output) -> f32 { ((p.load.reduce_max() * (1.0 / OVER) - o.idle) / 0.35).max(0.0).min(1.0) }

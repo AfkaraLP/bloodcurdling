@@ -1,0 +1,138 @@
+/// In a file of their own, as the compiler takes ten seconds longer over tests beside what they test.
+namespace tetrad
+
+priv fn route(from: u64, to: u64) -> vst.Inside { vst.at(Params.Id.Ops, from, vst.at(Op.Id.To, to, Route.Id.Amount)) }
+priv fn of(k: u64, id: Op.Id) -> vst.Inside { vst.at(Params.Id.Ops, k, id) }
+/// Only operator 1, at a level that holds.
+priv fn plain() -> vst.Rehearsal<Tetrad, Params> {
+    let r = vst.Rehearsal.new<Tetrad, Params>(48000.0, 2)
+    r.set(route(1, 0), 0.0)
+    r.set(of(0, .Sustain), 1.0)
+    r
+}
+priv fn play(mut r: vst.Rehearsal<Tetrad, Params>, frames: u64) -> Vec<f32> { r.play(frames) { _, _ => 0.0 }[0].clone() }
+
+test "in tune, and a sine without modulation" {
+    let r = plain()
+    r.press(69, 1.0)
+    play(mut r, 4800)
+    let out = play(mut r, 48000)
+    assert vst.cents_off(out, 440.0, 48000.0).abs() < 1.0
+    assert vst.strength(out, 880.0, 48000.0) < 0.001 * vst.strength(out, 440.0, 48000.0)
+}
+
+test "every operator can bend every other, and itself" {
+    for from in 0..4 {
+        for to in 0..4 {
+            let r = plain()
+            for k in 0..4 { r.set(of(k, .Sustain), 1.0); r.set(of(k, .Out), if k == to { 1.0 } else { 0.0 }) }
+            r.press(69, 1.0)
+            play(mut r, 9600)
+            let before = vst.strength(play(mut r, 9600), 880.0, 48000.0)
+            r.set(route(from, to), 0.5)
+            play(mut r, 9600)
+            let after = vst.strength(play(mut r, 9600), 880.0, 48000.0)
+            assert before < 0.001 && after > 0.01
+        }
+    }
+}
+
+test "the bend goes as far as its range" {
+    let r = plain()
+    r.set(Params.Id.BendRange, 12.0)
+    r.press(57, 1.0)
+    r.event(.Bend { amount: 1.0 })
+    play(mut r, 9600)
+    assert vst.cents_off(play(mut r, 48000), 440.0, 48000.0).abs() < 1.0
+    r.event(.Bend { amount: -1.0 })
+    play(mut r, 9600)
+    assert vst.cents_off(play(mut r, 48000), 110.0, 48000.0).abs() < 1.0
+}
+
+test "the wheel brings vibrato, and more modulation" {
+    let r = plain()
+    r.press(69, 1.0)
+    play(mut r, 9600)
+    let still = vst.strength(play(mut r, 48000), 440.0, 48000.0)
+    r.set(Params.Id.WheelVibrato, 200.0)
+    r.event(.Wheel { amount: 1.0 })
+    play(mut r, 9600)
+    assert vst.strength(play(mut r, 48000), 440.0, 48000.0) < 0.5 * still
+
+    let f = plain()
+    f.set(Params.Id.WheelVibrato, 0.0)
+    f.set(Params.Id.WheelFm, 1.0)
+    f.set(of(1, .Sustain), 1.0)
+    f.set(route(1, 0), 0.2)
+    f.press(69, 1.0)
+    play(mut f, 9600)
+    let dull = vst.strength(play(mut f, 9600), 880.0, 48000.0)
+    f.event(.Wheel { amount: 1.0 })
+    play(mut f, 9600)
+    assert vst.strength(play(mut f, 9600), 880.0, 48000.0) > 2.0 * dull
+}
+
+test "sixteen notes sound at once, and a seventeenth takes the oldest" {
+    let r = plain()
+    for k in 0..16 { r.press((40 + 3 * k).to_u8(), 1.0) }
+    play(mut r, 9600)
+    let out = play(mut r, 48000)
+    for k in 0..16 { assert vst.strength(out, dsp.note_hz((40 + 3 * k).to_f32()), 48000.0) > 0.05 }
+    r.press(100, 1.0)
+    play(mut r, 9600)
+    let next = play(mut r, 48000)
+    assert vst.strength(next, dsp.note_hz(100.0), 48000.0) > 0.05
+    assert vst.strength(next, dsp.note_hz(40.0), 48000.0) < 0.01
+}
+
+test "each operator follows its own envelope" {
+    let r = plain()
+    r.set(of(1, .Out), 1.0)
+    r.set(of(1, .Ratio), 3.0)
+    r.set(of(1, .Decay), 0.1)
+    r.set(of(1, .Sustain), 0.0)
+    r.press(57, 1.0)
+    let early = play(mut r, 2400)
+    play(mut r, 24000)
+    let late = play(mut r, 24000)
+    assert vst.strength(early, 660.0, 48000.0) > 0.03
+    assert vst.strength(late, 660.0, 48000.0) < 0.001 && vst.strength(late, 220.0, 48000.0) > 0.05
+}
+
+// Places in the window are the ones in the picture that `mise run look tetrad` draws, halved.
+
+test "a cell in the matrix can be dragged" {
+    let w = panel.Rehearsal.new<Face, Tetrad, Params>()
+    w.press(325.0, 323.0)
+    w.drag_to(325.0, 263.0)
+    w.release()
+    assert w.value(of(3, .Out)) > 0.2
+    w.press(156.0, 258.0)
+    w.drag_to(156.0, 200.0)
+    w.release()
+    assert w.value(route(2, 1)) > 0.2 && w.value(route(1, 0)) == 0.45
+}
+
+test "the points of an envelope can be dragged, and stay under the mouse" {
+    let w = panel.Rehearsal.new<Face, Tetrad, Params>()
+    // The attack of operator 1.
+    w.press(400.0, 98.0)
+    w.drag_to(430.0, 120.0)
+    w.release()
+    assert w.value(of(0, .Attack)) > 0.02 && w.value(of(0, .Sustain)) == 0.5
+    // The decay and sustain of operator 4, twice, so that the second one needs the first to have landed.
+    w.press(752.0, 432.0)
+    w.drag_to(730.0, 400.0)
+    w.release()
+    let (decay, sustain) = (w.value(of(3, .Decay)), w.value(of(3, .Sustain)))
+    assert decay < 0.5 && sustain > 0.75
+    w.press(730.0, 400.0)
+    w.drag_to(760.0, 470.0)
+    w.release()
+    assert w.value(of(3, .Decay)) > 0.8 && w.value(of(3, .Sustain)) < 0.2
+    // The release of operator 2, further than it goes.
+    w.press(833.0, 198.0)
+    w.drag_to(955.0, 198.0)
+    w.release()
+    assert w.value(of(1, .Release)) > 9.9
+}

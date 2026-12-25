@@ -1,0 +1,294 @@
+/// Sanguine 50: a guitar amp from the input jack to the microphone.
+///
+/// guitar -> tubes and the gain knob (tubes.blood) -> bass, middle, treble (tone_stack.blood) -> master volume
+/// -> a pair of EL34s on a supply that sags (tubes.blood) -> speakers and a microphone (cabinet.blood).
+/// The window is in face.blood.
+namespace sanguine
+
+/// As the numbers around the knobs.
+pub type Turn = f32 where self >= 0.0 && self <= 10.0
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Level = f32 where self >= -36.0 && self <= 12.0
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Channel { Clean, Crunch, Lead }
+/// Whose tone stack it is.
+@derive(Copy, Eq, vst.Choice)
+pub enum Era { @vst.Choice(name: "US") American, @vst.Choice(name: "UK") British }
+@derive(Copy, Eq, vst.Choice)
+pub enum Cab { @vst.Choice(name: "1x12") One, @vst.Choice(name: "2x12") Two, @vst.Choice(name: "4x12") Four, @vst.Choice(name: "Off") Off }
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    channel: Channel = .Crunch
+    /// A capacitor across the gain knob, which matters less the further it's turned up.
+    bright: bool = false
+    @vst.Params(default: "5")
+    gain: Turn
+    @vst.Params(default: "5")
+    bass: Turn
+    @vst.Params(default: "6")
+    middle: Turn
+    @vst.Params(default: "6")
+    treble: Turn
+    @vst.Params(name: "Tone Stack")
+    era: Era = .British
+    @vst.Params(default: "5")
+    presence: Turn
+    @vst.Params(default: "5")
+    master: Turn
+    @vst.Params(default: "5")
+    sag: Turn
+    /// Off is standby: the tubes stay warm, and their supply drains.
+    power: bool = true
+    @vst.Params(name: "Cabinet")
+    cab: Cab = .Four
+    @vst.Params(default: "30 %", name: "Mic Position")
+    edge: Percent
+    @vst.Params(default: "15 %", name: "Mic Distance")
+    away: Percent
+    @vst.Params(default: "0 dB")
+    level: Level
+}
+@derive(Copy, vst.Choice)
+pub enum Meter { Level, Preamp, Effort, Supply }
+
+/// The seconds the knobs take to get somewhere.
+priv const GLIDE: f32 = 0.015
+/// Volts from a pickup at full scale.
+priv const PICKUP: f32 = 2.0
+
+/// What is the same for both channels, and never changes.
+pub struct Board { first: Build, clean: Build, cold: Build, last: Build, output: Output, bright: f32 }
+/// What the amps remember, the left one in the first lane and the right one in the second. A stereo track goes
+/// through two of them.
+@derive(Copy)
+pub struct Amps {
+    first: Stage, clean: Stage, cold: Stage, last: Stage
+    bright: simd<f32, 8>
+    stack: Stack
+    power: Power
+}
+/// What the knobs come down to in the circuit.
+@derive(Copy)
+pub struct Knobs {
+    gain: f32, bright: f32, driven: f32, heat: f32, bass: f32, middle: f32, treble: f32
+    master: f32, presence: f32, ohms: f32, level: f32
+}
+pub fn Knobs.of(p: Params) -> Knobs {
+    let gain = taper(p.gain)
+    Knobs {
+        gain, bright: if p.bright { (0.01 + 0.8 * gain) * (1.0 - gain) } else { 0.0 }
+        driven: if p.channel == .Clean { 0.0 } else { 1.0 }
+        heat: if p.channel == .Lead { 1.8 } else { 0.22 }
+        bass: p.bass * 0.1, middle: p.middle * 0.1, treble: p.treble * 0.1
+        master: 0.5 * taper(p.master), presence: p.presence * 0.09
+        // What the rectifier and the transformer put in the way.
+        ohms: 15.0 + 9.0 * p.sag * p.sag, level: dsp.gain(p.level)
+    }
+}
+/// As a logarithmic pot does it: a tenth of the volts in the middle.
+pub fn taper(turn: f32) -> f32 { (dsp.exp2(turn * 0.634) - 1.0) / 80.0 }
+
+/// The same on their way there, so that nothing clicks.
+@derive(Copy)
+pub struct Glides { gain: dsp.Smooth, bright: dsp.Smooth, driven: dsp.Smooth, heat: dsp.Smooth, bass: dsp.Smooth, middle: dsp.Smooth, treble: dsp.Smooth, master: dsp.Smooth, presence: dsp.Smooth, ohms: dsp.Smooth, level: dsp.Smooth }
+priv fn Glides.new(k: Knobs, rate: f32) -> Glides {
+    Glides {
+        gain: dsp.Smooth.new(rate, GLIDE, k.gain)
+        bright: dsp.Smooth.new(rate, GLIDE, k.bright)
+        driven: dsp.Smooth.new(rate, GLIDE, k.driven)
+        heat: dsp.Smooth.new(rate, GLIDE, k.heat)
+        bass: dsp.Smooth.new(rate, GLIDE, k.bass)
+        middle: dsp.Smooth.new(rate, GLIDE, k.middle)
+        treble: dsp.Smooth.new(rate, GLIDE, k.treble)
+        master: dsp.Smooth.new(rate, GLIDE, k.master)
+        presence: dsp.Smooth.new(rate, GLIDE, k.presence)
+        ohms: dsp.Smooth.new(rate, GLIDE, k.ohms)
+        level: dsp.Smooth.new(rate, GLIDE, k.level)
+    }
+}
+@inline
+priv fn Glides.next(mut g: Glides, k: Knobs) -> Knobs {
+    Knobs {
+        gain: g.gain.next(k.gain)
+        bright: g.bright.next(k.bright)
+        driven: g.driven.next(k.driven)
+        heat: g.heat.next(k.heat)
+        bass: g.bass.next(k.bass)
+        middle: g.middle.next(k.middle)
+        treble: g.treble.next(k.treble)
+        master: g.master.next(k.master)
+        presence: g.presence.next(k.presence)
+        ohms: g.ohms.next(k.ohms)
+        level: g.level.next(k.level)
+    }
+}
+
+@inline
+pub fn Amps.next(mut a: Amps, b: Board, n: Network, k: Knobs, x: simd<f32, 8>) -> simd<f32, 8> {
+    let plate = a.first.next(b.first, x)
+    a.bright += (plate - a.bright) * b.bright
+    let wiper = plate * k.gain + (plate - a.bright) * k.bright
+    // The clean channel has one more tube, and the others have two: a cold one that cuts off half of the wave, and
+    // a hot one that flattens the other half.
+    let signal = dsp.wide.all(0.0)
+    if k.driven < 0.9999 { signal = a.clean.next(b.clean, wiper) * (0.7 * (1.0 - k.driven)) }
+    if k.driven > 0.0001 {
+        let cut = a.cold.next(b.cold, wiper * k.heat)
+        // The follower behind it can't lift the tone stack as high as it can let it fall.
+        let hot = a.last.next(b.last, cut * 0.8)
+        signal += (hot - past(hot - 55.0, 20.0) * 0.45) * k.driven
+    }
+    a.power.next(b.output, a.stack.next(n, signal) * k.master, k.presence)
+}
+
+/// To four times the rate and back, for one channel: [[dsp.Four]] in two halves, so that both channels can be
+/// up there together.
+@derive(Copy)
+pub struct Lift { up: dsp.Four, inner: dsp.Twice, outer: dsp.Twice, block: dsp.Gentle }
+pub fn Lift.new(rate: f32) -> Lift { Lift { up: dsp.Four.new(), inner: dsp.Twice.new(), outer: dsp.Twice.new(), block: dsp.Gentle.new(18.0, rate) } }
+@inline
+pub fn Lift.raise(mut l: Lift, x: f32) -> [f32; 4] {
+    let (four, n): ([f32; 4], u64) = ([0.0; 4], 0)
+    let _ = l.up.next(x) { v =>
+        four[n] = v
+        n += 1
+        0.0
+    }
+    four
+}
+@inline
+pub fn Lift.lower(mut l: Lift, xs: [f32; 4]) -> f32 {
+    let first = l.inner.halve(xs[0], xs[1])
+    let second = l.inner.halve(xs[2], xs[3])
+    l.block.high(l.outer.halve(first, second))
+}
+
+@derive(vst.Fuzz)
+@vst.Fuzz(huge: true)
+pub struct Sanguine {
+    /// The framework keeps this up to date.
+    params: Params
+    board: Board
+    lifts: [Lift; 2]
+    amps: Amps
+    network: Network
+    glides: Glides
+    /// How hard the large tubes work, for their glow.
+    effort: dsp.Follower
+    /// When to solve the tone stack again.
+    slow: dsp.Every
+    cabs: [dsp.Convolver; 2]
+    /// The cabinet and microphone that was asked for last, and whether it's still being made.
+    asked: (Cab, f32, f32)
+    is_waiting: bool
+}
+priv fn place(p: Params) -> (Cab, f32, f32) {
+    let edge: f32 = p.edge
+    let away: f32 = p.away
+    (p.cab, edge, away)
+}
+
+impl vst.Plugin<Params> for Sanguine {
+    fn info() -> vst.Info { vst.Info { name: "Sanguine 50", vendor: "Examples", category: "Fx|Distortion", sounds: 1 } }
+
+    fn presets() -> Vec<vst.Preset> {
+        [
+            vst.Preset { name: "Glass", set: ["Channel=Clean", "Bright=On", "Gain=4.5", "Bass=7", "Middle=7", "Treble=3.5", "Tone Stack=US", "Master=7", "Presence=4", "Cabinet=1x12", "Mic Position=35 %", "Level=2 dB"] }
+            vst.Preset { name: "Edge of Breakup", set: ["Channel=Clean", "Gain=7", "Bass=6", "Middle=8", "Treble=4", "Tone Stack=US", "Master=7.5", "Sag=7", "Cabinet=2x12", "Level=1 dB"] }
+            vst.Preset { name: "Classic Rock", set: ["Channel=Crunch", "Gain=6.5", "Bass=4", "Middle=7", "Treble=6.5", "Master=6", "Level=-1 dB"] }
+            vst.Preset { name: "Tight Lead", set: ["Channel=Lead", "Gain=6", "Bass=3.5", "Middle=6", "Treble=6.5", "Master=4", "Sag=1.5", "Presence=6"] }
+            vst.Preset { name: "Singing Lead", set: ["Channel=Lead", "Gain=7.5", "Bass=4.5", "Middle=8", "Treble=5", "Master=5", "Sag=8", "Presence=4", "Mic Position=50 %"] }
+            vst.Preset { name: "Dying Supply", set: ["Channel=Crunch", "Gain=5", "Master=10", "Sag=10", "Middle=8", "Bass=6", "Cabinet=1x12"] }
+        ]
+    }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let rate = setup.rate
+        let board = Board {
+            first: Build.new(rate, 1.8, 2.2, 0.022, 15_000.0)
+            clean: Build.new(rate, 1.5, 22.0, 0.022, 14_000.0)
+            cold: Build.new(rate, 10.0, 0.0, 0.0022, 10_000.0)
+            last: Build.new(rate, 0.82, 0.0, 0.008, 9_000.0)
+            output: Output.new(rate), bright: one_pole(1_600.0, rate * OVER)
+        }
+        let amps = Amps {
+            first: Stage.new(board.first), clean: Stage.new(board.clean), cold: Stage.new(board.cold)
+            last: Stage.new(board.last), bright: dsp.wide.all(0.0), stack: Stack.new(), power: Power.new(board.output, params.power)
+        }
+        let k = Knobs.of(params)
+        Sanguine {
+            params, board, lifts: [Lift.new(rate); 2], amps
+            network: Network.new(params.era.parts(), k.bass, k.middle, k.treble, rate), glides: Glides.new(k, rate)
+            effort: dsp.Follower.new(rate, 0.03, 0.15), slow: dsp.Every.new(), cabs: [dsp.Convolver.new(rate, LONGEST, 0), dsp.Convolver.new(rate, LONGEST, 1)]
+            asked: place(params), is_waiting: false
+        }
+    }
+
+    fn prepare(setup: vst.Setup, slot: u64, params: Params, kept: [f32], move file: Option<vst.Sound>) -> vst.Sound {
+        if file is .Some(s) {
+            if !s.is_empty() {
+                let most = (s.rate * LONGEST).to_u64()
+                let samples: Vec<f32> = []
+                for ch in 0..s.channels {
+                    let xs = s.channel(ch)
+                    let heard = evened(dsp.resampled(xs[0..std.num.min(xs.len(), most)], s.rate, setup.rate), setup.rate)
+                    for x in dsp.response(heard, setup.rate, setup.rate) { samples.push(x) }
+                }
+                return vst.Sound { rate: setup.rate, channels: s.channels, samples }
+            }
+        }
+        vst.Sound.of(setup.rate, dsp.response(params.cab.response(params.edge, params.away, setup.rate), setup.rate, setup.rate))
+    }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        if event is .Sound { .. } {
+            plugin.is_waiting = false
+            for ch in 0..2 { plugin.cabs[ch].changed() }
+        }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let (goal, parts, microphone) = (Knobs.of(p), p.era.parts(), place(p))
+        let (loudest, effort, preamp, supply): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, PLATE)
+        for i in 0..io.frames() {
+            let now = plugin.glides.next(goal)
+            if plugin.slow.due(16) {
+                plugin.network = Network.new(parts, now.bass, now.middle, now.treble, io.rate())
+                // Moving the microphone fades from one response to the next, so the next one waits for that.
+                if !plugin.is_waiting && plugin.asked != microphone && plugin.cabs[0].is_settled() && plugin.cabs[1].is_settled() {
+                    plugin.asked = microphone
+                    plugin.is_waiting = true
+                    io.prepare(0)
+                }
+            }
+            let (low, high): ([[f32; 4]; 2], [[f32; 4]; 2]) = ([[0.0; 4]; 2], [[0.0; 4]; 2])
+            for ch in 0..io.channels() { low[ch] = plugin.lifts[ch].raise(io.get(ch, i) * PICKUP) }
+            for n in 0..4 {
+                let x = both(low[0][n], low[1][n])
+                let y = plugin.amps.next(plugin.board, plugin.network, now, x)
+                high[0][n] = y.lane(0)
+                high[1][n] = y.lane(1)
+            }
+            effort = effort.max(plugin.effort.next(plugin.amps.power.effort(plugin.board.output)))
+            plugin.amps.power.breathe(plugin.board.output, now.ohms, p.power)
+            supply = supply.min(plugin.amps.power.supply.lane(0))
+            preamp = preamp.max(plugin.amps.last.grid.lane(0).abs())
+            for ch in 0..io.channels() {
+                let y = plugin.lifts[ch].lower(high[ch])
+                let heard = plugin.cabs[ch].next(y, io.sound(0).channel(ch), io.sound_before(0).channel(ch)) * now.level * 0.35
+                io.set(ch, i, heard)
+                loudest = loudest.max(heard.abs())
+            }
+        }
+        io.peak(Meter.Level, loudest)
+        io.peak(Meter.Effort, effort)
+        io.peak(Meter.Preamp, preamp)
+        io.dip(Meter.Supply, supply / PLATE)
+    }
+
+    fn latency(plugin: Self) -> u32 { plugin.lifts[0].up.latency() }
+    fn tail(plugin: Self) -> vst.Tail { .Seconds { length: 0.6 } }
+}

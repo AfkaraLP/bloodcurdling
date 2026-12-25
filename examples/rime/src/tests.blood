@@ -1,0 +1,142 @@
+namespace rime
+
+priv const RATE: f32 = 48_000.0
+priv const LATE: u64 = 4096 + 512
+
+priv fn tone(frame: u64, hz: f32) -> f32 { 0.25 * dsp.sine((frame.to_f64() * hz.to_f64() / RATE.to_f64()).fract().to_f32()) }
+priv fn start() -> vst.Rehearsal<Rime, Params> { vst.Rehearsal.new<Rime, Params>(RATE, 2) }
+/// Paints between two frequencies, and nothing else.
+priv fn paint(mut r: vst.Rehearsal<Rime, Params>, low: f32, high: f32) { for i in 0..BANDS { r.keep(i, between(i, low, high)) } }
+priv fn db(x: f32) -> f32 { dsp.decibels(x) }
+
+test "without smear, pitch and shift the sound is only late, however it's painted" {
+    let r = start()
+    r.set(Params.Id.Smear, 0.02)
+    let noise = dsp.Noise.new(3)
+    let xs = [noise.next() * 0.3 for _ in 0..24_000]
+    let out = r.play(24_000) { frame, _ => xs[frame] }
+    for i in LATE..24_000 { assert (out[0][i] - xs[i - LATE]).abs() < 1.0e-4 }
+}
+
+test "a frozen tone stays as loud and as high as it was" {
+    let r = start()
+    paint(mut r, 20.0, 30_000.0)
+    r.play(48_000) { frame, _ => tone(frame, 1003.3) }
+    r.set(Params.Id.Freeze, 1.0)
+    // The song goes on with another sound, which isn't let in.
+    r.play(48_000) { frame, _ => tone(frame, 3000.0) }
+    r.play(480_000) { _, _ => 0.0 }
+    let out = r.play(48_000) { _, _ => 0.0 }
+    assert (db(vst.loudness(out[0])) - db(0.25 * 0.7071)).abs() < 0.3
+    assert vst.cents_off(out[0], 1003.3, RATE).abs() < 1.0
+    assert vst.strength(out[0], 3000.0, RATE) < 0.001
+}
+
+test "only what is painted is frozen" {
+    let r = start()
+    paint(mut r, 800.0, 30_000.0)
+    r.play(48_000) { frame, _ => tone(frame, 200.0) + tone(frame, 2000.0) }
+    r.set(Params.Id.Freeze, 1.0)
+    r.play(24_000) { frame, _ => tone(frame, 200.0) + tone(frame, 2000.0) }
+    r.play(24_000) { _, _ => 0.0 }
+    let out = r.play(48_000) { _, _ => 0.0 }
+    assert (db(vst.strength(out[0], 2000.0, RATE)) - db(0.25)).abs() < 0.5
+    assert vst.strength(out[0], 200.0, RATE) < 0.001
+}
+
+test "painting on a frozen sound uncovers what was there" {
+    let r = start()
+    paint(mut r, 800.0, 30_000.0)
+    r.play(48_000) { frame, _ => tone(frame, 200.0) + tone(frame, 2000.0) }
+    r.set(Params.Id.Freeze, 1.0)
+    r.play(48_000) { _, _ => 0.0 }
+    paint(mut r, 20.0, 800.0)
+    r.play(24_000) { _, _ => 0.0 }
+    let out = r.play(48_000) { _, _ => 0.0 }
+    assert (db(vst.strength(out[0], 200.0, RATE)) - db(0.25)).abs() < 0.5
+    assert vst.strength(out[0], 2000.0, RATE) < 0.001
+}
+
+test "a freeze that begins in silence takes the first sound" {
+    let r = start()
+    r.set(Params.Id.Freeze, 1.0)
+    r.play(48_000) { _, _ => 0.0 }
+    r.play(48_000) { frame, _ => tone(frame, 1000.0) }
+    r.play(48_000) { _, _ => 0.0 }
+    let out = r.play(48_000) { _, _ => 0.0 }
+    assert vst.strength(out[0], 1000.0, RATE) > 0.1
+}
+
+test "smear fades by 60 dB in the time it says" {
+    let r = start()
+    r.set(Params.Id.Smear, 2.0)
+    r.play(96_000) { frame, _ => tone(frame, 1000.0) }
+    // After the window that is still full of the tone.
+    r.play(9600) { _, _ => 0.0 }
+    let first = vst.loudness(r.play(2400) { _, _ => 0.0 }[0])
+    r.play(45_600) { _, _ => 0.0 }
+    let second = vst.loudness(r.play(2400) { _, _ => 0.0 }[0])
+    assert (db(first) - db(second) - 30.0).abs() < 1.0
+}
+
+test "pitch and shift arrive where they say, as loud as before" {
+    for (st, hz, target) in [(12.0f32, 0.0f32, 2006.6f32), (-7.0, 0.0, 669.64), (0.37, 0.0, 1024.97), (0.0, 137.0, 1140.3), (0.0, -500.5, 502.8), (12.0, 100.0, 2106.6)] {
+        let r = start()
+        r.set(Params.Id.Smear, 0.02)
+        r.set(Params.Id.Pitch, st)
+        r.set(Params.Id.Shift, hz)
+        r.play(24_000) { frame, _ => tone(frame, 1003.3) }
+        let out = r.play(48_000) { frame, _ => tone(frame + 24_000, 1003.3) }
+        assert vst.cents_off(out[0], target, RATE).abs() < 2.0
+        assert (db(vst.loudness(out[0])) - db(0.25 * 0.7071)).abs() < 0.2
+    }
+}
+
+test "both sides stay together" {
+    let r = start()
+    r.set(Params.Id.Pitch, 5.0)
+    let out = r.play(96_000) { frame, channel => if channel == 0 { tone(frame, 1000.0) } else { tone(frame, 1000.0) * 0.5 } }
+    for i in 48_000..96_000 { assert (out[0][i] * 0.5 - out[1][i]).abs() < 1.0e-3 }
+}
+
+priv fn window_of() -> panel.Rehearsal<Face, Rime, Params> { panel.Rehearsal.new<Face, Rime, Params>() }
+priv fn kept(w: panel.Rehearsal<Face, Rime, Params>, hz: f32) -> f32 { w.ui.kept((dsp.place_of_hz(hz) * BANDS.to_f32()).to_u64()) }
+priv fn y_of(hz: f32) -> f32 { GRAPH.y + GRAPH.height * (1.0 - dsp.place_of_hz(hz)) }
+
+test "a stroke paints all it went over, and erasing takes it away" {
+    let w = window_of()
+    assert kept(w, 100.0) == 0.0 && kept(w, 1000.0) == 1.0
+    w.press(300.0, y_of(60.0))
+    w.drag_to(320.0, y_of(200.0))
+    w.release()
+    assert kept(w, 60.0) == 1.0 && kept(w, 110.0) == 1.0 && kept(w, 200.0) == 1.0 && kept(w, 12_000.0) == 0.0
+    // Erase.
+    w.click(120.0, 357.0)
+    assert w.face.tool == .Erase
+    w.click(300.0, y_of(1000.0))
+    assert kept(w, 1000.0) == 0.0 && kept(w, 3000.0) == 1.0 && kept(w, 100.0) == 1.0
+}
+
+test "the smallest brush still paints, and the wheel makes it larger" {
+    let w = window_of()
+    w.wheel(300.0, 200.0, -40.0)
+    w.click(300.0, y_of(10_000.0))
+    assert kept(w, 10_000.0) > 0.9 && kept(w, 12_000.0) == 0.0
+    let small = w.face.brush
+    w.wheel(300.0, 200.0, 4.0)
+    assert w.face.brush > small * 1.9
+}
+
+test "all, none, invert and freeze" {
+    let w = window_of()
+    w.click(549.0, 357.0)
+    assert kept(w, 30.0) == 1.0 && kept(w, 19_000.0) == 1.0
+    w.click(621.0, 357.0)
+    assert kept(w, 1000.0) == 0.0
+    w.click(693.0, 357.0)
+    assert kept(w, 1000.0) == 1.0
+    w.click(90.0, 420.0)
+    assert w.value(Params.Id.Freeze) == 1.0
+    w.click(90.0, 420.0)
+    assert w.value(Params.Id.Freeze) == 0.0
+}

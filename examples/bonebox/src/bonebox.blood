@@ -1,0 +1,231 @@
+/// Bonebox: a drum machine. Eight drums made from nothing, sixteen steps, in time with the song.
+///
+/// The drums are one kind of voice with eight recipes, in `drums.blood`. The window is in `face.blood`.
+namespace bonebox
+
+pub const DRUMS: u64 = 8
+pub const STEPS: u64 = 16
+
+pub type Tune = f32 where self >= -24.0 && self <= 24.0
+pub type Decay = f32 where self >= 0.02 && self <= 4.0
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Level = f32 where self >= -40.0 && self <= 6.0
+pub type Pan = f32 where self >= -1.0 && self <= 1.0
+/// How late every other step is, as a part of a step. A third makes triplets.
+pub type Swing = f32 where self >= 0.0 && self <= 0.75
+
+@derive(Copy, vst.Params)
+pub struct Drum {
+    @vst.Params(default: "0 st")
+    tune: Tune
+    /// How long it takes to fall by 60 dB.
+    @vst.Params(default: "300 ms", curve: .Log)
+    decay: Decay
+    /// What this does is up to the drum: click, snares or brightness.
+    @vst.Params(default: "50 %")
+    tone: Percent
+    @vst.Params(default: "0 dB")
+    level: Level
+    @vst.Params(default: "0 %")
+    pan: Pan
+    mute: bool = false
+}
+priv fn drum(decay: Decay, pan: Pan) -> Drum { Drum { decay, pan, ..vst.Params.start<Drum>() } }
+priv fn all_drums() -> [Drum; 8] {
+    [
+        drum(Decay(0.7), Pan(0.0))
+        drum(Decay(0.4), Pan(0.0))
+        drum(Decay(0.4), Pan(-0.1))
+        drum(Decay(0.08), Pan(0.25))
+        drum(Decay(0.1), Pan(0.2))
+        drum(Decay(0.8), Pan(0.2))
+        drum(Decay(0.6), Pan(-0.3))
+        drum(Decay(0.5), Pan(-0.25))
+    ]
+}
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    @vst.Params(names: "Kick, Snare, Clap, Rim, Closed Hat, Open Hat, Tom, Cowbell")
+    drums: [Drum; 8] = all_drums()
+    @vst.Params(default: "0 %")
+    swing: Swing
+    @vst.Params(default: "0 dB")
+    volume: Level
+}
+
+/// The key that plays a drum, as General MIDI has it.
+pub fn key_of(drum: u64) -> u8 {
+    let keys: [u8; 8] = [36, 38, 39, 37, 42, 46, 45, 56]
+    keys[drum]
+}
+
+/// `Step` is the one that sounds now, counted from 1, and 0 while the song is stopped.
+/// The rest are how loud each drum is.
+@derive(Copy, vst.Choice)
+pub enum Meter { Step, Kick, Snare, Clap, Rim, ClosedHat, OpenHat, Tom, Cowbell }
+
+/// Where a step's velocity is among the numbers that the song keeps. 0 is a step that is off.
+pub fn place(drum: u64, step: u64) -> u64 { drum * STEPS + step }
+
+/// Patterns are written as one row per drum: `9` is as hard as it goes, `1` barely there, and a dot is nothing.
+priv fn velocity_in(row: str, step: u64) -> f32 {
+    let c = row.byte(step)
+    if c >= '1' && c <= '9' { (c - '0').to_f32() / 9.0 } else { 0.0 }
+}
+priv fn pattern(rows: [str; 8]) -> Vec<f32> {
+    let all: Vec<f32> = Vec.with_capacity(DRUMS * STEPS)
+    for d in 0..DRUMS { for s in 0..STEPS { all.push(velocity_in(rows[d], s)) } }
+    all
+}
+priv fn first_row(drum: u64) -> str {
+    match drum {
+        0 => "9.....6.8......."
+        1 => "....8.......8..3"
+        4 => "7.4.7.4.7.4.7..."
+        5 => "..............6."
+        _ => "................"
+    }
+}
+
+@derive(vst.Fuzz)
+pub struct Bonebox { params: Params, voices: Vec<Voice>, volume: [dsp.Smooth; 2] }
+
+/// How loud a drum is on the left and on the right.
+priv fn sides(d: Drum, channels: u64) -> [f32; 2] {
+    let level = if d.mute { 0.0 } else { dsp.gain(d.level) }
+    if channels < 2 { return [level, level] }
+    let (left, right) = dsp.pan(d.pan)
+    [level * left, level * right]
+}
+
+priv fn Bonebox.hit(mut plugin: Bonebox, drum: u64, velocity: f32, io: vst.Block) {
+    let d = plugin.params.drums[drum]
+    plugin.voices[drum].hit(drum, d, velocity, sides(d, io.channels()), io.rate())
+    // The two hats are one instrument: closing it ends the open sound.
+    if drum == CLOSED_HAT { plugin.voices[OPEN_HAT].choke(io.rate()) }
+}
+
+impl vst.Plugin<Params> for Bonebox {
+    fn info() -> vst.Info {
+        vst.Info { name: "Bonebox", vendor: "Examples", role: .Instrument, category: "Drum", keeps: vst.Kept { count: DRUMS * STEPS, low: 0.0, high: 1.0 } }
+    }
+    fn kept_at_first(index: u64) -> f32 { velocity_in(first_row(index / STEPS), index % STEPS) }
+
+    fn presets() -> Vec<vst.Preset> {
+        [
+            vst.Preset { name: "Empty", set: [], keeps: [0.0f32 for _ in 0..DRUMS * STEPS] }
+            vst.Preset {
+                name: "Four on the Floor"
+                set: ["Kick Decay=500 ms", "Kick Tone=65 %", "Open Hat Decay=350 ms", "Clap Decay=500 ms"]
+                keeps: pattern([
+                    "9...9...9...9..."
+                    "................"
+                    "....8.......8..."
+                    ".......4..5....."
+                    "5.3.5.3.5.3.5.36"
+                    "..7...7...7...7."
+                    "................"
+                    "................"
+                ])
+            }
+            vst.Preset {
+                name: "Slow and Heavy"
+                set: ["Kick Decay=2 s", "Kick Tone=35 %", "Kick Tune=-3 st", "Snare Tune=-2 st", "Closed Hat Decay=60 ms", "Swing=12 %"]
+                keeps: pattern([
+                    "9......7..8....."
+                    "........9......."
+                    "........7......."
+                    "...4..........5."
+                    "8.5.8.558.5.8456"
+                    "................"
+                    "................"
+                    "................"
+                ])
+            }
+            vst.Preset {
+                name: "Shuffled"
+                set: ["Swing=33 %", "Snare Decay=280 ms", "Kick Decay=400 ms", "Closed Hat Tone=65 %"]
+                keeps: pattern([
+                    "9..5..8...8..4.."
+                    "....9..2.2..9..3"
+                    "................"
+                    "................"
+                    "8386838683868386"
+                    "................"
+                    "................"
+                    "................"
+                ])
+            }
+            vst.Preset {
+                name: "Cemetery Samba"
+                set: ["Tom Tune=4 st", "Tom Decay=350 ms", "Cowbell Decay=250 ms", "Swing=8 %"]
+                keeps: pattern([
+                    "8..59..58..59..5"
+                    "................"
+                    "................"
+                    "7..6..7...6..6.."
+                    "6346634663466346"
+                    "................"
+                    "..7.....7.87...."
+                    "8.6.68.6.68.6.6."
+                ])
+            }
+        ]
+    }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let volume = dsp.Smooth.new(setup.rate, 0.01, dsp.gain(params.volume))
+        Bonebox { params, voices: [Voice.silent(setup.rate, i) for i in 0..DRUMS], volume: [volume, volume] }
+    }
+
+    fn grid(plugin: Self) -> Option<vst.Grid> { .Some(vst.Grid { beats: 0.25, swing: plugin.params.swing }) }
+
+    // The next `process` starts on the very frame this happened on.
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        match event {
+            .Step { number, .. } => {
+                let step = vst.nth(number, STEPS)
+                io.meter(Meter.Step, (step + 1).to_f32())
+                for d in 0..DRUMS {
+                    let velocity = io.kept(place(d, step))
+                    if velocity > 0.0 { plugin.hit(d, velocity, io) }
+                }
+            }
+            .NoteOn { note, velocity, .. } => {
+                for d in 0..DRUMS { if key_of(d) == note { plugin.hit(d, velocity, io) } }
+            }
+            _ => {}
+        }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        if !io.transport().playing { io.meter(Meter.Step, 0.0) }
+        let channels = io.channels()
+        for d in 0..DRUMS {
+            let loudest: f32 = 0.0
+            if !plugin.voices[d].is_idle() {
+                let to = sides(plugin.params.drums[d], channels)
+                for i in 0..io.frames() {
+                    if plugin.voices[d].is_idle() { break }
+                    let y = plugin.voices[d].next()
+                    for ch in 0..channels {
+                        let out = y * plugin.voices[d].sides[ch].next(to[ch])
+                        io.add(ch, i, out)
+                        loudest = loudest.max(out.abs())
+                    }
+                }
+            }
+            io.peak_at(1 + d, loudest)
+        }
+        let volume = dsp.gain(plugin.params.volume)
+        // Eight drums on one step would go far over, so the sum bends instead of clipping.
+        io.map { channel, x => dsp.soft_clip(x * plugin.volume[channel].next(volume)) }
+    }
+
+    fn tail(plugin: Self) -> vst.Tail {
+        let longest: f32 = 0.0
+        for d in plugin.params.drums { longest = longest.max(d.decay) }
+        .Seconds { length: 0.05 + longest * SILENCE_DB / 60.0 }
+    }
+}

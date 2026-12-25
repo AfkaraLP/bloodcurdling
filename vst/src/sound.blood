@@ -10,7 +10,7 @@ pub struct Sound { pub rate: f32, pub channels: u64, pub samples: Vec<f32>
     pub made: u64 = 0 }
 pub fn Sound.silent() -> Sound { Sound { rate: 48000.0, channels: 1, samples: [] } }
 /// One channel of anything: it doesn't have to be sound.
-pub fn Sound.of(rate: f32, samples: [f32]) -> Sound { Sound { rate, channels: 1, samples: [x for x in samples] } }
+pub fn Sound.of(rate: f32, samples: Vec<f32>) -> Sound { Sound { rate, channels: 1, samples: samples.clone() } }
 pub fn Sound.frames(s: Sound) -> u64 { if s.channels == 0 { 0 } else { s.samples.len() / s.channels } }
 pub fn Sound.is_empty(s: Sound) -> bool { s.samples.is_empty() }
 /// A mono sound is the same on every channel, and one that isn't there is empty on every one.

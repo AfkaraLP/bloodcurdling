@@ -1,0 +1,469 @@
+/// Rime: paint frost on a spectrogram. Where there is frost the sound freezes, smears and shifts,
+/// and everywhere else it goes through untouched.
+///
+/// Every quarter of a window, `Core` takes the frequencies of all channels at once:
+///
+/// 1. what is heard is caught in `held`, where each frequency rings on at its own pitch: for as long as
+///    the smear says, or for good while it's frozen;
+/// 2. the painted part of `held` is moved, a peak at a time;
+/// 3. that takes the place of the painted part of what was heard.
+///
+/// All of the sound is held, painted or not, so painting on a frozen sound uncovers more of it.
+///
+/// Done at once, that is too much for a short block at a high rate. So it's cut into some seventy pieces of
+/// work, one every few frames, and the sound waits an eighth of a window longer for them.
+namespace rime
+
+pub type Smear = f32 where self >= 0.02 && self <= 20.0
+pub type Pitch = f32 where self >= -24.0 && self <= 24.0
+pub type Shift = f32 where self >= -2000.0 && self <= 2000.0
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    freeze: bool = false
+    /// How long a sound takes to fade by 60 dB. The shortest is none at all.
+    @vst.Params(default: "1.5 s", curve: .Log)
+    smear: Smear
+    /// Keeps harmonies in tune.
+    @vst.Params(default: "0 st")
+    pitch: Pitch
+    /// Moves every frequency by as many hertz, which bends harmonies into bells.
+    @vst.Params(default: "0 Hz")
+    shift: Shift
+    @vst.Params(default: "100 %")
+    mix: Percent
+    /// Only what is painted.
+    solo: bool = false
+}
+
+/// How finely the frost is painted, from 20 Hz to 20 kHz: 16 to an octave.
+pub const BANDS: u64 = 160
+/// How many levels the window gets of what comes in, and after them as many of what the plugin makes of it.
+pub const PLACES: u64 = 240
+/// The meter that counts these rows.
+pub const ROW: u64 = 2 * PLACES
+/// The counter starts over here, where an `f32` still counts exactly.
+pub const ROWS_COUNTED: u64 = 1_048_576
+
+/// How much frost there is at `place`, from 0 at 20 Hz to 1 at 20 kHz.
+pub fn frost(bands: [f32], place: f32) -> f32 requires bands.len() == BANDS {
+    let at = (place * BANDS.to_f32() - 0.5).clamp(0.0, (BANDS - 1).to_f32())
+    let low = std.num.min(at.to_u64(), BANDS - 2)
+    dsp.mix(bands[low], bands[low + 1], at - low.to_f32())
+}
+/// Band `index` of frost between two frequencies, with soft edges.
+pub fn between(index: u64, low: f32, high: f32) -> f32 {
+    let place = (index.to_f32() + 0.5) / BANDS.to_f32()
+    let inside = (place - dsp.place_of_hz(low)).min(dsp.place_of_hz(high) - place)
+    (inside * BANDS.to_f32() / 6.0 + 0.5).clamp(0.0, 1.0)
+}
+priv fn painted(low: f32, high: f32) -> Vec<f32> { [between(i, low, high) for i in 0..BANDS] }
+
+/// The sound as frequencies, held.
+pub struct Core {
+    priv size: u64
+    priv fft: dsp.RealFft
+    priv window: Vec<f32>
+    /// Two windows of what came in and of what goes out, going round, and the place in them.
+    priv heard_sound: [Vec<f32>; 2]
+    priv made_sound: [Vec<f32>; 2]
+    priv at: u64
+    /// Frames since the last window was full, and where that began.
+    priv clock: u64
+    priv begin: u64
+    /// Frames from one piece of work to the next.
+    priv gap: u64
+    priv piece: Vec<f32>
+    priv bins: [dsp.Bins; 2]
+    /// Between which bands each frequency lies.
+    priv from: Vec<f32>
+    priv to: Vec<f32>
+    /// How much frost is on each, gliding there.
+    priv mask: Vec<f32>
+    /// Whether it's on its way.
+    priv gliding: bool
+    /// What was heard now and one step ago, and how loud it is over all channels.
+    priv last: [dsp.Bins; 2]
+    priv heard: Vec<f32>
+    priv before: Vec<f32>
+    /// Which peak each belongs to.
+    priv peaks: Vec<u64>
+    /// The exact frequency of that peak, in bins.
+    priv tuned: Vec<f32>
+    priv held: [dsp.Bins; 2]
+    priv loud: Vec<f32>
+    priv held_tuned: Vec<f32>
+    /// The painted part of `loud`.
+    priv worked: Vec<f32>
+    /// How far moving has turned each, in cycles.
+    priv turned: Vec<f32>
+    priv turned_before: Vec<f32>
+    priv made: [dsp.Bins; 2]
+    priv frozen: bool
+    /// For how many steps there has been something to freeze.
+    priv ripe: u64
+    /// Between which frequencies each place in the window lies.
+    priv edges: Vec<f32>
+    priv rows: u64
+}
+
+/// About a twelfth of a second: 4096 at 44.1 and 48 kHz.
+priv fn window_size(rate: f32) -> u64 {
+    let size: u64 = 1024
+    while size.to_f32() < rate * 0.06 { size *= 2 }
+    size
+}
+/// How many steps of sound there have to be before a freeze that began in silence takes it.
+priv const RIPE: u64 = 5
+/// Below this there is no smear.
+priv const SHARP: f32 = 0.021
+
+/// In how many pieces a window is read and written.
+priv const PIECES: u64 = 4
+/// And in how many its frequencies are changed.
+priv const PARTS: u64 = 7
+
+pub fn Core.new(rate: f32) -> Core {
+    let size = window_size(rate)
+    let fft = dsp.RealFft.new(size)
+    let gap = size / 8 / (4 * (PIECES + fft.steps()) + PARTS)
+    let angle = std.f64.TAU / size.to_f64()
+    let count = size / 2 + 1
+    let hz = rate / size.to_f32()
+    Core {
+        size, fft: move fft, window: [(0.5 - 0.5 * (i.to_f64() * angle).cos()).sqrt().to_f32() for i in 0..size]
+        heard_sound: [Vec.filled(2 * size, 0.0), Vec.filled(2 * size, 0.0)], made_sound: [Vec.filled(2 * size, 0.0), Vec.filled(2 * size, 0.0)]
+        at: 0, clock: 0, begin: 0, gap, piece: Vec.filled(size, 0.0), bins: [dsp.Bins.new(size), dsp.Bins.new(size)]
+        from: [dsp.place_of_hz(((k.to_f32() - 0.5) * hz).max(1.0)) * BANDS.to_f32() - 0.5 for k in 0..count]
+        to: [dsp.place_of_hz((k.to_f32() + 0.5) * hz) * BANDS.to_f32() - 0.5 for k in 0..count]
+        mask: Vec.filled(count, 0.0), gliding: true
+        last: [dsp.Bins.new(size), dsp.Bins.new(size)], heard: Vec.filled(count, 0.0), before: Vec.filled(count, 0.0)
+        peaks: Vec.filled(count, 0), tuned: Vec.filled(count, 0.0)
+        held: [dsp.Bins.new(size), dsp.Bins.new(size)], loud: Vec.filled(count, 0.0), held_tuned: Vec.filled(count, 0.0)
+        worked: Vec.filled(count, 0.0), turned: Vec.filled(count, 0.0), turned_before: Vec.filled(count, 0.0)
+        made: [dsp.Bins.new(size), dsp.Bins.new(size)], frozen: false, ripe: 0
+        edges: [(dsp.hz_at(i.to_f32() / PLACES.to_f32()) / hz).min((count - 2).to_f32()) for i in 0..=PLACES], rows: 0
+    }
+}
+
+pub fn Core.latency(c: Core) -> u32 { (c.size + c.size / 8).to_u32() }
+/// Takes a sample of one channel, and returns one from [[Core.latency]] frames ago.
+@inline
+priv fn Core.pass(mut c: Core, ch: u64, x: f32) -> f32 requires ch < 2 {
+    c.heard_sound[ch][c.at] = x
+    let y = c.made_sound[ch][c.at]
+    c.made_sound[ch][c.at] = 0.0
+    y
+}
+/// Goes on to the next frame, and says which piece of work is due before it, if any.
+@inline
+priv fn Core.go_on(mut c: Core) -> Option<u64> {
+    c.at = (c.at + 1) & (2 * c.size - 1)
+    c.clock += 1
+    if c.clock == c.size / 4 {
+        c.clock = 0
+        c.begin = (c.at + c.size) & (2 * c.size - 1)
+    }
+    if c.clock % c.gap == 0 { .Some(c.clock / c.gap) } else { .None }
+}
+/// Does piece `n` of the work on the last window: in, change, and out again. Says whether there's a new row to show.
+priv fn Core.work(mut c: Core, n: u64, channels: u64, rate: f32, p: Params, bands: [f32]) -> bool requires channels > 0 && channels <= 2 && bands.len() == BANDS {
+    let steps = c.fft.steps()
+    let one = PIECES + steps
+    if n < channels * one {
+        let (ch, i) = (n / one, n % one)
+        if i < PIECES { c.take(ch, i) } else { c.fft.forward_step(i - PIECES, c.piece, mut c.bins[ch]) }
+        return false
+    }
+    let part = n - channels * one
+    if part >= PARTS {
+        let (ch, i) = ((part - PARTS) / one, (part - PARTS) % one)
+        if ch < channels { if i < steps { c.fft.backward_step(i, c.bins[ch], mut c.piece) } else { c.give(ch, i - steps) } }
+        return false
+    }
+    if part == 0 { if c.gliding { c.gliding = c.paint(bands) } }
+    else if part == 1 { c.listen(channels) }
+    else if part == 2 { c.tune_all(channels) }
+    else if part == 3 { c.hold(channels, rate, p) }
+    else if part == 4 { c.settle(p) }
+    else if part == 5 {
+        let ratio = dsp.exp2(p.pitch / 12.0)
+        let far = p.shift * c.size.to_f32() / rate
+        if ratio == 1.0 && far == 0.0 { c.stay(channels) } else { c.move_by(channels, ratio, far) }
+    } else { c.put_together(channels, p) }
+    part == PARTS - 1
+}
+priv fn Core.take(mut c: Core, ch: u64, n: u64) requires ch < 2 && n < PIECES {
+    let (some, all) = (c.size / PIECES, 2 * c.size - 1)
+    for i in n * some..(n + 1) * some { c.piece[i] = c.heard_sound[ch][(c.begin + i) & all] * c.window[i] }
+}
+/// Four windows overlap everywhere, and their squares add up to 2.
+priv fn Core.give(mut c: Core, ch: u64, n: u64) requires ch < 2 && n < PIECES {
+    let (some, all) = (c.size / PIECES, 2 * c.size - 1)
+    let to = c.begin + c.size + c.size / 8
+    for i in n * some..(n + 1) * some { c.made_sound[ch][(to + i) & all] += c.piece[i] * c.window[i] * 0.5 }
+}
+/// What isn't painted stays, and what was made comes in place of the rest. Without smear, pitch or shift
+/// `made` is just what is painted, and the two add up to what came in.
+priv fn Core.put_together(mut c: Core, channels: u64, p: Params) requires channels <= 2 {
+    let rest: f32 = if p.solo { 0.0 } else { 1.0 }
+    let mix: f32 = p.mix
+    for ch in 0..channels {
+        for k in 0..c.mask.len() {
+            let dry = (1.0 - c.mask[k]) * rest + c.mask[k] * (1.0 - mix)
+            let (re, im) = (c.bins[ch].re[k], c.bins[ch].im[k])
+            c.last[ch].re[k] = re
+            c.last[ch].im[k] = im
+            c.bins[ch].re[k] = re * dry + c.made[ch].re[k] * mix
+            c.bins[ch].im[k] = im * dry + c.made[ch].im[k] * mix
+        }
+    }
+}
+/// Says whether there is more to do.
+priv fn Core.paint(mut c: Core, bands: [f32]) -> bool requires bands.len() == BANDS {
+    let most = (BANDS - 1).to_f32()
+    let gliding = false
+    for k in 0..c.mask.len() {
+        let (from, to) = (c.from[k].clamp(0.0, most), c.to[k].clamp(0.0, most))
+        let target = frost(bands, ((from + to) * 0.5 + 0.5) / BANDS.to_f32())
+        // A low frequency covers many bands, and one of them painted is enough.
+        for b in from.ceil().to_u64()..to.floor().to_u64() + 1 { target = target.max(bands[b]) }
+        let now = dsp.mix(c.mask[k], target, 0.6)
+        if (now - target).abs() < 0.001 { c.mask[k] = target } else { c.mask[k] = now; gliding = true }
+    }
+    gliding
+}
+/// Finds out how loud each frequency is.
+priv fn Core.listen(mut c: Core, channels: u64) requires channels <= 2 {
+    std.mem.swap(mut c.heard, mut c.before)
+    for k in 0..c.heard.len() {
+        let power: f32 = 0.0
+        for ch in 0..channels {
+            let (re, im) = (c.bins[ch].re[k], c.bins[ch].im[k])
+            power += re * re + im * im
+        }
+        c.heard[k] = power.sqrt()
+    }
+}
+/// Finds the peaks, and what each is tuned to.
+priv fn Core.tune_all(mut c: Core, channels: u64) requires channels <= 2 {
+    find_peaks(c.heard, mut c.peaks)
+    for k in 0..c.heard.len() {
+        let peak = c.peaks[k]
+        // The peak of a stretch comes first or was tuned with the first of it.
+        c.tuned[k] = if k > 0 && c.peaks[k - 1] == peak { c.tuned[k - 1] } else { c.tune(channels, peak) }
+    }
+}
+/// The exact frequency of a peak, in bins.
+priv fn Core.tune(c: Core, channels: u64, peak: u64) -> f32 requires channels <= 2 {
+    let at = peak.to_f32()
+    if peak == 0 || peak + 1 >= c.heard.len() || c.heard[peak] < 1.0e-6 { return at }
+    // The top of a parabola through the three around it. It's a little off, but only needs this moment.
+    let (a, b, d) = (dsp.log2(c.heard[peak - 1] + 1.0e-9), dsp.log2(c.heard[peak] + 1.0e-9), dsp.log2(c.heard[peak + 1] + 1.0e-9))
+    let bend = a - 2.0 * b + d
+    let rough = if bend < -1.0e-6 { at + (0.5 * (a - d) / bend).clamp(-0.5, 0.5) } else { at }
+    // A sound that has only just begun had no phase to compare with.
+    if c.before[peak] < 0.25 * c.heard[peak] { return rough }
+    let (re, im): (f32, f32) = (0.0, 0.0)
+    for ch in 0..channels {
+        let (x, y) = (c.bins[ch].re[peak], c.bins[ch].im[peak])
+        let (u, v) = (c.last[ch].re[peak], c.last[ch].im[peak])
+        re += x * u + y * v
+        im += y * u - x * v
+    }
+    // A step is a quarter of a window, in which bin `k` turns by `k` quarters of a cycle.
+    let quarters = im.atan2(re) * (2.0 / std.f32.PI) - (peak % 4).to_f32()
+    let exact = at + quarters - 4.0 * (quarters * 0.25).round()
+    if (exact - rough).abs() < 0.7 { exact } else { rough }
+}
+/// Lets what is held ring on, and catches what is louder.
+priv fn Core.hold(mut c: Core, channels: u64, rate: f32, p: Params) requires channels <= 2 {
+    c.frozen = p.freeze && (c.frozen || c.ripe >= RIPE)
+    let step = c.size.to_f32() * 0.25 / rate
+    let smear: f32 = p.smear
+    let sharp = smear < SHARP
+    let fall = if c.frozen { 1.0 } else if sharp { 0.0 } else { dsp.exp2(-9.966 * step / smear) }
+    let rise = if sharp { 1.0 } else { 1.0 - dsp.exp2(-1.4427 * step / (0.02 * smear).min(0.15)) }
+    for k in 0..c.loud.len() {
+        let kept = c.loud[k] * fall
+        let heard = c.heard[k]
+        if !c.frozen && heard >= kept {
+            // What starts anew also starts with its own phase, so that a hit stays a hit when it's moved.
+            if heard > 4.0 * c.loud[k] { c.turned[k] = 0.0 }
+            let now = if heard > c.loud[k] { dsp.mix(c.loud[k], heard, rise) } else { heard }
+            let gain = if heard > 1.0e-9 { now / heard } else { 0.0 }
+            for ch in 0..channels {
+                c.held[ch].re[k] = c.bins[ch].re[k] * gain
+                c.held[ch].im[k] = c.bins[ch].im[k] * gain
+            }
+            c.loud[k] = now
+            c.held_tuned[k] = c.tuned[k]
+        } else if kept > 1.0e-7 {
+            let (cos, sin) = turn(c.held_tuned[k] * 0.25)
+            for ch in 0..channels {
+                let (re, im) = (c.held[ch].re[k], c.held[ch].im[k])
+                c.held[ch].re[k] = (re * cos - im * sin) * fall
+                c.held[ch].im[k] = (re * sin + im * cos) * fall
+            }
+            c.loud[k] = kept
+        } else {
+            for ch in 0..channels { c.held[ch].re[k] = 0.0; c.held[ch].im[k] = 0.0 }
+            c.loud[k] = 0.0
+        }
+    }
+}
+/// Tunes all that belongs to a peak to it, though some was caught a step earlier, or it would beat.
+priv fn Core.settle(mut c: Core, p: Params) {
+    if !c.frozen && p.smear >= SHARP {
+        find_peaks(c.loud, mut c.peaks)
+        for k in 0..c.loud.len() { c.held_tuned[k] = c.held_tuned[c.peaks[k]] }
+    }
+    let power: f32 = 0.0
+    for x in c.loud { power += x * x }
+    // -60 dB.
+    let enough = c.size.to_f32() * 0.000_318
+    c.ripe = if power < enough * enough { 0 } else { std.num.min(c.ripe + 1, RIPE) }
+}
+/// The cosine and sine of a number of cycles. Their squares add up to 1 as exactly as an `f32` can, or a
+/// sound that is frozen for an hour would grow or fade.
+@inline
+priv fn turn(cycles: f32) -> (f32, f32) {
+    let x = cycles - cycles.floor()
+    let (cos, sin) = (dsp.sine(x + 0.25), dsp.sine(x))
+    let right = 1.5 - 0.5 * (cos * cos + sin * sin)
+    (cos * right, sin * right)
+}
+/// The painted part of what is held, where it is.
+priv fn Core.stay(mut c: Core, channels: u64) requires channels <= 2 {
+    for k in 0..c.mask.len() {
+        c.turned[k] = 0.0
+        for ch in 0..channels {
+            c.made[ch].re[k] = c.held[ch].re[k] * c.mask[k]
+            c.made[ch].im[k] = c.held[ch].im[k] * c.mask[k]
+        }
+    }
+}
+/// The same with every peak moved, together with all that belongs to it.
+priv fn Core.move_by(mut c: Core, channels: u64, ratio: f32, far: f32) requires channels <= 2 {
+    let count = c.mask.len()
+    for k in 0..count {
+        c.worked[k] = c.loud[k] * c.mask[k]
+        for ch in 0..channels { c.made[ch].re[k] = 0.0; c.made[ch].im[k] = 0.0 }
+    }
+    find_peaks(c.worked, mut c.peaks)
+    std.mem.swap(mut c.turned, mut c.turned_before)
+    let k: u64 = 0
+    while k < count {
+        let peak = c.peaks[k]
+        let end = k + 1
+        while end < count && c.peaks[end] == peak { end += 1 }
+        let way = c.held_tuned[peak] * (ratio - 1.0) + far
+        let bins = way.round()
+        // Each step it gets ahead by what the new frequency turns faster than the old one.
+        let turned = c.turned_before[peak] + way * 0.25
+        let turned = turned - turned.floor()
+        // Whole bins don't get it there exactly, and it's the middle of the window where the phase has to fit.
+        let left = way - bins
+        let (cos, sin) = turn(turned + left * 0.5)
+        // The overlapping windows then no longer agree at their ends, which costs up to 1.4 dB.
+        let gain = 1.0 + left * left * (0.66 + 0.2 * left * left)
+        for from in k..end {
+            c.turned[from] = turned
+            let to = from.to_i64() + bins.to_i64()
+            if c.worked[from] > 0.0 && to > 0 && to < count.to_i64() - 1 {
+                let to = to.to_u64()
+                for ch in 0..channels {
+                    let (re, im) = (c.held[ch].re[from] * c.mask[from] * gain, c.held[ch].im[from] * c.mask[from] * gain)
+                    c.made[ch].re[to] += re * cos - im * sin
+                    c.made[ch].im[to] += re * sin + im * cos
+                }
+            }
+        }
+        k = end
+    }
+}
+/// Tells for each frequency which peak it belongs to: the one on its side of the quietest between two.
+priv fn find_peaks(xs: [f32], mut peaks: Vec<u64>) requires peaks.len() == xs.len() && xs.len() > 4 {
+    let count = xs.len()
+    let (last, next, found): (u64, u64, bool) = (0, 0, false)
+    for k in 1..count - 1 {
+        let x = xs[k]
+        let is_peak = x > xs[k - 1] && x >= xs[k + 1] && (k < 2 || x > xs[k - 2]) && (k + 2 >= count || x >= xs[k + 2])
+        if is_peak {
+            let border = next
+            if found {
+                border = last + 1
+                for i in last + 1..k { if xs[i] < xs[border] { border = i } }
+            }
+            for i in next..border { peaks[i] = last }
+            next = border
+            last = k
+            found = true
+        }
+    }
+    for i in next..count { peaks[i] = if found { last } else { i } }
+}
+/// Shows a row of the spectrogram.
+priv fn Core.show(mut c: Core, mut io: vst.Block, channels: u64, mix: f32) requires channels <= 2 && channels > 0 {
+    for k in 0..c.worked.len() {
+        let power: f32 = 0.0
+        for ch in 0..channels { power += c.made[ch].re[k] * c.made[ch].re[k] + c.made[ch].im[k] * c.made[ch].im[k] }
+        c.worked[k] = power.sqrt() * mix
+    }
+    // A full sine is 0 dB.
+    let scale = 1.0 / (c.size.to_f32() * 0.3183 * channels.to_f32().sqrt())
+    for i in 0..PLACES {
+        let (low, high) = (c.edges[i], c.edges[i + 1])
+        io.meter_at(i, dsp.decibels(loudest(c.heard, low, high) * scale + 1.0e-6))
+        io.meter_at(PLACES + i, dsp.decibels(loudest(c.worked, low, high) * scale + 1.0e-6))
+    }
+    c.rows = (c.rows + 1) % ROWS_COUNTED
+    io.meter_at(ROW, c.rows.to_f32())
+}
+priv fn loudest(xs: [f32], low: f32, high: f32) -> f32 {
+    let from = low.to_u64()
+    let most = dsp.mix(xs[from], xs[from + 1], low - from.to_f32())
+    for k in from + 1..high.to_u64() + 1 { most = most.max(xs[k]) }
+    most
+}
+
+@derive(vst.Fuzz)
+@vst.Fuzz(huge: true)
+pub struct Rime { params: Params, core: Core }
+
+impl vst.Plugin<Params> for Rime {
+    fn info() -> vst.Info {
+        vst.Info { name: "Rime", vendor: "Examples", keeps: vst.Kept { count: BANDS, low: 0.0, high: 1.0 } }
+    }
+    fn kept_at_first(index: u64) -> f32 { between(index, 350.0, 5000.0) }
+
+    fn presets() -> Vec<vst.Preset> {
+        [
+            vst.Preset { name: "Frozen Air", set: ["Freeze=on"], keeps: painted(2500.0, 30_000.0) }
+            vst.Preset { name: "Fog Bank", set: ["Smear=9 s", "Mix=60 %"], keeps: painted(250.0, 9000.0) }
+            vst.Preset { name: "Octave Frost", set: ["Smear=4 s", "Pitch=12 st", "Mix=50 %"], keeps: painted(300.0, 4000.0) }
+            vst.Preset { name: "Under the Ice", set: ["Smear=2 s", "Pitch=-12 st"], keeps: painted(120.0, 30_000.0) }
+            vst.Preset { name: "Cracked Bells", set: ["Smear=3 s", "Shift=137 Hz"], keeps: painted(700.0, 12_000.0) }
+            vst.Preset { name: "Icicles", set: ["Smear=6 s"], keeps: [if i % 16 < 5 && i > 40 { 1.0 } else { 0.0 } for i in 0..BANDS] }
+        ]
+    }
+
+    fn new(setup: vst.Setup, params: Params) -> Self { Rime { params, core: Core.new(setup.rate) } }
+    fn latency(plugin: Self) -> u32 { plugin.core.latency() }
+    fn tail(plugin: Self) -> vst.Tail { if plugin.params.freeze { .Endless } else { .Seconds { length: plugin.params.smear + 0.1 } } }
+
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        if event is .Kept { .. } { plugin.core.gliding = true }
+    }
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let channels = io.channels()
+        for i in 0..io.frames() {
+            for ch in 0..channels { io.set(ch, i, plugin.core.pass(ch, io.get(ch, i))) }
+            if plugin.core.go_on() is .Some(n) {
+                let is_new = plugin.core.work(n, channels, io.rate(), plugin.params, io.all_kept())
+                if is_new && io.is_watched() { plugin.core.show(mut io, channels, plugin.params.mix) }
+            }
+        }
+    }
+}

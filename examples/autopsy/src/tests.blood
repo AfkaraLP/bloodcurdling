@@ -1,0 +1,261 @@
+namespace autopsy
+
+// The sound.
+
+/// A second of a wave that rises from 0 to 1, so that a sample says which place it is from.
+priv fn ramp() -> vst.Sound { vst.Sound.of(48000.0, [i.to_f32() / 48000.0 for i in 0..48000]) }
+priv fn playing(sound: vst.Sound) -> vst.Rehearsal<Autopsy, Params> {
+    let r = vst.Rehearsal.new<Autopsy, Params>(48000.0, 2)
+    r.load(0, sound)
+    r.set(Params.Id.Level, 0.0)
+    r.set(Params.Id.Sustain, 1.0)
+    let _ = r.play(9600) { _, _ => 0.0 }
+    r
+}
+priv fn left(mut r: vst.Rehearsal<Autopsy, Params>, frames: u64) -> Vec<f32> { r.play(frames) { _, _ => 0.0 }[0].clone() }
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.002 }
+/// The furthest that one sample is from the one before.
+priv fn steepest(xs: [f32]) -> f32 {
+    let most: f32 = 0.0
+    for i in 1..xs.len() { most = most.max((xs[i] - xs[i - 1]).abs()) }
+    most
+}
+priv fn slice(mut r: vst.Rehearsal<Autopsy, Params>, i: u64, place: f32, key: f32) {
+    r.keep(i, place)
+    r.keep(SLICES + i, key)
+}
+
+test "the root plays the file as it is, from the start to the end" {
+    let r = playing(ramp())
+    r.set(Params.Id.Start, 0.25)
+    r.set(Params.Id.End, 0.5)
+    r.press(60, 1.0)
+    let out = left(mut r, 14400)
+    assert near(out[1000], 0.25 + 1000.0 / 48000.0) && near(out[11000], 0.25 + 11000.0 / 48000.0)
+    assert vst.peak(out[13500..]) == 0.0
+}
+test "an octave up is twice as fast, and a file at half the rate half as fast" {
+    let r = playing(ramp())
+    r.press(72, 1.0)
+    assert near(left(mut r, 4800)[4000], 8000.0 / 48000.0)
+    let half = playing(vst.Sound { rate: 24000.0, ..ramp() })
+    half.press(60, 1.0)
+    assert near(left(mut half, 4800)[4000], 2000.0 / 48000.0)
+}
+test "a tone keeps its pitch" {
+    let r = playing(vst.Sound.of(44100.0, [dsp.sine((i.to_f32() * 441.0 / 44100.0).fract()) * 0.5 for i in 0..88200]))
+    r.press(67, 1.0)
+    assert vst.cents_off(left(mut r, 24000)[4800..], 441.0 * 1.498_307, 48000.0).abs() < 1.0
+}
+
+test "a loop goes round for as long as the key is down" {
+    let r = playing(ramp())
+    r.set(Params.Id.LoopMode, 1.0)
+    r.set(Params.Id.LoopFade, 0.0)
+    r.press(60, 1.0)
+    let out = left(mut r, 96000)
+    // From 0.25 to 0.75 of the file, so 24000 frames later is the same place again.
+    assert near(out[30000], 0.625) && near(out[37000], 37000.0 / 48000.0 - 0.5) && near(out[61000], out[37000]) && near(out[85000], out[37000])
+}
+test "a crossfade ends where the loop begins" {
+    let r = playing(ramp())
+    r.set(Params.Id.LoopMode, 1.0)
+    r.set(Params.Id.FadeShape, 1.0)
+    r.set(Params.Id.LoopFade, 0.5)
+    r.press(60, 1.0)
+    let out = left(mut r, 72000)
+    // Halfway through the fade it's halfway between 0.625 and 0.125.
+    assert near(out[24000], 0.5) && near(out[30000], 0.375)
+    // The fade falls by 0.25 in 12000 frames. A click would be steeper.
+    assert steepest(out[100..]) < 0.000_1
+}
+test "a loop that lasts until release plays to the end after it" {
+    let r = playing(ramp())
+    r.set(Params.Id.LoopMode, 2.0)
+    r.set(Params.Id.LoopFade, 0.0)
+    r.set(Params.Id.Release, 10.0)
+    r.press(60, 1.0)
+    let _ = left(mut r, 48000)
+    r.release(60)
+    let out = left(mut r, 48000)
+    // It was at 0.5 when the key came up.
+    assert out[20000] > 0.0 && vst.peak(out[26000..]) == 0.0
+}
+test "a single cycle loops without a seam" {
+    let r = playing(vst.Sound.of(48000.0, [dsp.sine(i.to_f32() / 100.0) for i in 0..100]))
+    r.set(Params.Id.LoopMode, 1.0)
+    r.set(Params.Id.LoopStart, 0.0)
+    r.set(Params.Id.LoopEnd, 1.0)
+    r.press(55, 1.0)
+    let out = left(mut r, 24000)
+    let hz = 480.0 * dsp.exp2(-5.0 / 12.0)
+    assert vst.cents_off(out[4800..], hz, 48000.0).abs() < 1.0
+    // A sine is no steeper than this anywhere.
+    assert steepest(out[4800..]) < 6.2832 * hz / 48000.0 * 1.01
+}
+test "nothing clicks when the loop is dragged away from under a note, or a note is played again" {
+    let r = playing(ramp())
+    r.set(Params.Id.LoopMode, 1.0)
+    r.press(60, 1.0)
+    let _ = left(mut r, 30000)
+    r.set(Params.Id.LoopEnd, 0.4)
+    assert steepest(left(mut r, 4800)) < 0.02
+    r.press(60, 1.0)
+    assert steepest(left(mut r, 4800)) < 0.02
+}
+
+test "slices sit on keys of their own, and other keys play the rest" {
+    let r = playing(ramp())
+    slice(mut r, 0, 0.5, 36.0)
+    slice(mut r, 1, 0.1, 90.0)
+    r.press(36, 1.0)
+    // At the speed of the file, though the key is far from the root, and to the end of it.
+    let first = left(mut r, 48000)
+    assert near(first[1000], 0.5 + 1000.0 / 48000.0) && near(first[23000], 0.5 + 23000.0 / 48000.0) && vst.peak(first[26000..]) == 0.0
+    // This one ends where the other begins.
+    r.press(90, 1.0)
+    let second = left(mut r, 48000)
+    assert near(second[1000], 0.1 + 1000.0 / 48000.0) && near(second[19000], 0.1 + 19000.0 / 48000.0) && vst.peak(second[21000..]) == 0.0
+    r.press(60, 1.0)
+    assert near(left(mut r, 4800)[4000], 4000.0 / 48000.0)
+}
+test "slices ring out, if they should" {
+    for rings in [true, false] {
+        let r = playing(ramp())
+        slice(mut r, 0, 0.5, 36.0)
+        r.set(Params.Id.RingOut, if rings { 1.0 } else { 0.0 })
+        r.press(36, 1.0)
+        let _ = left(mut r, 1000)
+        r.release(36)
+        assert (left(mut r, 20000)[19000] > 0.5) == rings
+    }
+}
+
+// What the window is told.
+
+test "hits are found where they are" {
+    let found = hits(beat(48000.0))
+    assert found.len() == 8
+    for i in 0..8 { assert (found[i].0 - i.to_f32() / 8.0).abs() < 0.002 }
+    assert hits(vst.Sound.of(48000.0, Vec.filled(48000, 0.0))).is_empty()
+}
+test "the outline is right at every zoom" {
+    let xs = Vec.filled(1_000_000, 0.0f32)
+    xs[700_000] = 0.75
+    xs[200_000] = -0.5
+    let picture = picture_of(vst.Sound.of(48000.0, xs))
+    let o = outline(picture)
+    assert o.frames == 1_000_000 && extent(picture, o, 0.0, 1.0) == (-0.5, 0.75)
+    assert extent(picture, o, 0.69, 0.71) == (0.0, 0.75) && extent(picture, o, 0.3, 0.6) == (0.0, 0.0)
+    assert extent(picture, o, 0.699_99, 0.700_01) == (0.0, 0.75) && extent(picture, o, 0.710, 0.710_01) == (0.0, 0.0)
+}
+
+// The window.
+
+priv fn window() -> panel.Rehearsal<Face, Autopsy, Params> {
+    let w = panel.Rehearsal.new<Face, Autopsy, Params>()
+    w.load(0, "/sounds/beat.wav", beat(48000.0))
+    w.draw()
+    w
+}
+priv fn along(r: panel.Rect, x: f32) -> f32 { r.x + r.width * x }
+priv fn close(a: f32, b: f32) -> bool { (a - b).abs() < 0.004 }
+
+test "the start and the end follow the mouse, and stop at each other" {
+    let w = window()
+    let r = places().wave
+    let y = r.y + 100.0
+    w.press(r.x + 1.0, y)
+    w.drag_to(along(r, 0.3), y)
+    w.release()
+    w.press(along(r, 1.0) - 1.0, y)
+    w.drag_to(along(r, 0.8), y)
+    w.release()
+    assert close(w.value(Params.Id.Start), 0.3) && close(w.value(Params.Id.End), 0.8)
+    w.press(along(r, 0.3), y)
+    w.drag_to(along(r, 0.95), y)
+    w.release()
+    assert close(w.value(Params.Id.Start), 0.8) && close(w.value(Params.Id.End), 0.8)
+}
+test "the loop's ends, all of it, and its fade can be dragged, and that turns it on" {
+    let w = window()
+    let at = places()
+    let y = at.loops.y + 8.0
+    w.press(along(at.wave, 0.25) - 2.0, y)
+    w.drag_to(along(at.wave, 0.4) - 2.0, y)
+    w.release()
+    w.draw()
+    assert close(w.value(Params.Id.LoopStart), 0.4) && w.value(Params.Id.LoopMode) == 1.0
+    w.press(along(at.wave, 0.75) + 2.0, y)
+    w.drag_to(along(at.wave, 0.6) + 2.0, y)
+    w.release()
+    w.draw()
+    assert close(w.value(Params.Id.LoopEnd), 0.6)
+    w.press(along(at.wave, 0.5), y)
+    w.drag_to(along(at.wave, 0.7), y)
+    w.release()
+    w.draw()
+    assert close(w.value(Params.Id.LoopStart), 0.6) && close(w.value(Params.Id.LoopEnd), 0.8)
+    // The fade is a tenth of it now.
+    w.press(along(at.wave, 0.78), at.fade.y + 8.0)
+    w.drag_to(along(at.wave, 0.7), at.fade.y + 8.0)
+    w.release()
+    assert (w.value(Params.Id.LoopFade) - 0.5).abs() < 0.03
+}
+test "a double click cuts, a flag drags, and a double click on it takes the slice away" {
+    let w = window()
+    let at = places()
+    w.double_click(along(at.wave, 0.5), at.wave.y + 90.0)
+    w.draw()
+    w.draw()
+    let all = slices([w.ui.kept(i) for i in 0..2 * SLICES])
+    assert all.len() == 1 && close(all[0].from, 0.5) && all[0].key == 36
+    w.press(along(at.wave, 0.5) + 10.0, at.flags.y + 9.0)
+    w.drag_to(along(at.wave, 0.2) + 10.0, at.flags.y + 9.0)
+    w.release()
+    w.draw()
+    assert close(w.ui.kept(0), 0.2)
+    w.double_click(along(at.wave, 0.2) + 10.0, at.flags.y + 9.0)
+    w.draw()
+    assert slices([w.ui.kept(i) for i in 0..2 * SLICES]).is_empty()
+}
+test "a double click on the start cuts right there" {
+    let w = window()
+    let r = places().wave
+    w.double_click(r.x + 3.0, r.y + 90.0)
+    w.draw()
+    assert w.ui.kept(0) == 0.0 && w.value(Params.Id.Start) < 0.001
+}
+test "slices are laid on the hits, and dragged to other keys" {
+    let w = window()
+    let at = places()
+    // The slider is what is left of the tools: its right end is all of the hits.
+    w.click(at.tools.x + 170.0, at.tools.y + 10.0)
+    w.draw()
+    let all = slices([w.ui.kept(i) for i in 0..2 * SLICES])
+    assert all.len() > 4 && all[1].key == 37
+    let (from, to) = (key_place(at.keys, 36).center(), key_place(at.keys, 48).center())
+    w.press(from.x, at.keys.y + 45.0)
+    w.drag_to(to.x, at.keys.y + 45.0)
+    w.release()
+    w.draw()
+    assert slice_key([w.ui.kept(i) for i in 0..2 * SLICES], 0) == 48
+}
+test "the loop moves with the mouse even when it is larger than what is shown" {
+    let w = window()
+    let at = places()
+    for _ in 0..5 { w.wheel(along(at.wave, 0.5), at.wave.y + 50.0, 1.0) }
+    let shown = (w.face.to - w.face.from).to_f32()
+    w.press(along(at.wave, 0.5), at.loops.y + 8.0)
+    for x in [0.55f32, 0.6, 0.6, 0.6] { w.drag_to(along(at.wave, x), at.loops.y + 8.0) }
+    w.release()
+    assert (w.value(Params.Id.LoopStart) - 0.25 - 0.1 * shown).abs() < 0.001 && (w.value(Params.Id.LoopEnd) - 0.75 - 0.1 * shown).abs() < 0.001
+}
+test "the wheel zooms in on what is under the mouse" {
+    let w = window()
+    let r = places().wave
+    for _ in 0..5 { w.wheel(along(r, 0.25), r.y + 50.0, 1.0) }
+    assert w.face.to - w.face.from < 0.3
+    let under = w.face.from + 0.25 * (w.face.to - w.face.from)
+    assert (under - 0.25).abs() < 0.001
+}

@@ -1,0 +1,195 @@
+/// What the window needs to know of a sound, worked out in the background: its outline at every zoom,
+/// and where its hits are. And the sound that is there before anybody has loaded one.
+namespace autopsy
+
+// The picture is one row of numbers: this head, a place and a strength for each hit, and then the
+// outline: the lowest and the highest sample of every bin, first with the finest bins, and then again
+// and again with bins `COARSER` times as long, until a few are left.
+pub const HEAD: u64 = 5
+pub const COARSER: u64 = 4
+/// The finest outline has at most this many bins, which is every single sample of a short sound.
+const MOST_BINS: u64 = 131_072
+const MOST_HITS: u64 = 256
+
+/// How many bins there are at the next zoom.
+priv fn coarser(bins: u64) -> u64 { (bins + COARSER - 1) / COARSER }
+
+/// Reads the head of a picture.
+@derive(Copy)
+pub struct Outline {
+    pub frames: u64, pub rate: f32, pub hits: u64
+    /// How many of the finest bins there are.
+    pub bins: u64
+    /// Differs from sound to sound.
+    pub mark: f32
+}
+pub fn outline(picture: [f32]) -> Outline {
+    if picture.len() < HEAD { return Outline { frames: 0, rate: 48000.0, hits: 0, bins: 0, mark: 0.0 } }
+    Outline { frames: picture[0].to_u64(), rate: picture[1], hits: picture[2].to_u64(), bins: picture[3].to_u64(), mark: picture[4] }
+}
+pub fn hit(picture: [f32], i: u64) -> (f32, f32) { (picture[HEAD + 2 * i], picture[HEAD + 2 * i + 1]) }
+
+/// The lowest and the highest sample between two places of the sound, from 0 to 1.
+pub fn extent(picture: [f32], o: Outline, from: f64, to: f64) -> (f32, f32) {
+    if o.bins == 0 { return (0.0, 0.0) }
+    let first = HEAD + 2 * o.hits
+    let bins = o.bins
+    let (a, b) = (from.clamp(0.0, 1.0), to.clamp(0.0, 1.0))
+    // The coarsest bins that are still shorter than what is asked for.
+    while (b - a) * bins.to_f64() > 2.0 * COARSER.to_f64() && bins > COARSER {
+        first += 2 * bins
+        bins = coarser(bins)
+    }
+    let begin = std.num.min((a * bins.to_f64()).to_u64(), bins - 1)
+    let end = std.num.clamp((b * bins.to_f64()).ceil().to_u64(), begin + 1, bins)
+    let (low, high) = (picture[first + 2 * begin], picture[first + 2 * begin + 1])
+    for k in begin + 1..end {
+        low = low.min(picture[first + 2 * k])
+        high = high.max(picture[first + 2 * k + 1])
+    }
+    (low, high)
+}
+
+/// The same for a column of a drawing that is `step` wide. Where that is less than a bin, it's on the line
+/// from one to the next.
+pub fn outline_at(picture: [f32], o: Outline, place: f64, step: f64) -> (f32, f32) {
+    if o.bins == 0 || step * o.bins.to_f64() >= 1.0 { return extent(picture, o, place, place + step) }
+    // A single sample is a moment, and a bin of several has a middle.
+    let at = (place * o.bins.to_f64() - (if o.bins == o.frames { 0.0 } else { 0.5 })).clamp(0.0, (o.bins - 1).to_f64())
+    let i = at.to_u64()
+    let j = std.num.min(i + 1, o.bins - 1)
+    let t = (at - i.to_f64()).to_f32()
+    let first = HEAD + 2 * o.hits
+    (dsp.mix(picture[first + 2 * i], picture[first + 2 * j], t), dsp.mix(picture[first + 2 * i + 1], picture[first + 2 * j + 1], t))
+}
+
+pub fn picture_of(sound: vst.Sound) -> Vec<f32> {
+    let frames = sound.frames()
+    if frames == 0 { return [] }
+    let found = hits(sound)
+    let bins = std.num.min(frames, MOST_BINS)
+    let out: Vec<f32> = [frames.to_f32(), sound.rate, found.len().to_f32(), bins.to_f32(), 0.0]
+    for h in found { out.push(h.0); out.push(h.1) }
+    let mark: u64 = frames
+    for k in 0..bins {
+        let (low, high) = (sound.at(0, k * frames / bins), sound.at(0, k * frames / bins))
+        for ch in 0..std.num.min(sound.channels, 2) {
+            for x in sound.channel(ch)[k * frames / bins..(k + 1) * frames / bins] { low = low.min(x); high = high.max(x) }
+        }
+        out.push(low)
+        out.push(high)
+        mark = (mark ^ high.to_bits().to_u64()).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        mark = mark ^ (mark >> 32)
+    }
+    out[4] = (mark >> 44).to_f32()
+    let (first, count) = (HEAD + 2 * found.len(), bins)
+    while count > COARSER {
+        let next = coarser(count)
+        for k in 0..next {
+            let (low, high) = (out[first + 2 * k * COARSER], out[first + 2 * k * COARSER + 1])
+            for j in k * COARSER + 1..std.num.min((k + 1) * COARSER, count) {
+                low = low.min(out[first + 2 * j])
+                high = high.max(out[first + 2 * j + 1])
+            }
+            out.push(low)
+            out.push(high)
+        }
+        first += 2 * count
+        count = next
+    }
+    out
+}
+
+/// Where something starts to sound, in order: each place from 0 to 1, and how suddenly it got louder.
+pub fn hits(sound: vst.Sound) -> Vec<(f32, f32)> {
+    let frames = sound.frames()
+    // Five milliseconds at a time.
+    let hop = std.num.max((sound.rate * 0.005).to_u64(), 1)
+    let count = frames / hop
+    if count < 2 { return [] }
+    // How loud each piece is, all of it and only the high part, as a hi-hat is easily lost under a bass.
+    let (all, high): (Vec<f32>, Vec<f32>) = (Vec.with_capacity(count), Vec.with_capacity(count))
+    let (most, most_high) = (0.0f32, 0.0f32)
+    let last: f32 = 0.0
+    for k in 0..count {
+        let (a, h) = (0.0f32, 0.0f32)
+        for i in k * hop..(k + 1) * hop {
+            let x = (sound.at(0, i) + sound.at(1, i)) * 0.5
+            a += x * x
+            h += (x - last) * (x - last)
+            last = x
+        }
+        all.push(a)
+        high.push(h)
+        most = most.max(a)
+        most_high = most_high.max(h)
+    }
+    if most <= 0.0 { return [] }
+    // Everything 50 dB below the loudest piece counts as silence.
+    let jumps = [jump(all, most * 0.000_01, k) + jump(high, most_high * 0.000_01 + most * 0.000_000_1, k) for k in 0..count]
+    let out: Vec<(f32, f32)> = []
+    for k in 0..count {
+        let here = jumps[k]
+        // Twice as strong is an octave of energy: 3 dB in either part.
+        if here < 2.0 { continue }
+        let is_top = true
+        for j in k.saturating_sub(8)..std.num.min(k + 9, count) { if jumps[j] > here || (jumps[j] == here && j < k) { is_top = false } }
+        if !is_top { continue }
+        if out.len() == MOST_HITS { break }
+        out.push((beginning(sound, k.saturating_sub(1) * hop, std.num.min((k + 2) * hop, frames)).to_f32() / frames.to_f32(), here))
+    }
+    out
+}
+/// By how many times 3 dB piece `k` is louder than the five before it. That is 25 ms, longer than a cycle
+/// of a bass, whose waves would count as hits otherwise.
+priv fn jump(xs: [f32], floor: f32, k: u64) -> f32 {
+    let before: f32 = 0.0
+    for j in k.saturating_sub(5)..k { before = before.max(xs[j]) }
+    (dsp.log2(xs[k] + floor) - dsp.log2(before + floor)).max(0.0)
+}
+/// The frame between two others where the sound sets off: before the first sample that is a fifth as
+/// loud as the loudest, back to where the wave last crossed zero.
+priv fn beginning(sound: vst.Sound, from: u64, to: u64) -> u64 {
+    let most: f32 = 0.0
+    for i in from..to { most = most.max(sound.at(0, i).abs()) }
+    let at = from
+    while at + 1 < to && sound.at(0, at).abs() < most * 0.2 { at += 1 }
+    let up = sound.at(0, at) >= 0.0
+    while at > from && (sound.at(0, at - 1) >= 0.0) == up && sound.at(0, at - 1).abs() > most * 0.005 { at -= 1 }
+    at
+}
+
+/// A bar of drums and bass at 120 beats a minute, to have something to cut up before there is a file.
+pub fn beat(rate: f32) -> vst.Sound {
+    let frames = (rate * 2.0).to_u64()
+    let half = frames / 8
+    let samples: Vec<f32> = Vec.filled(frames * 2, 0.0)
+    let noise = dsp.Noise.new(7)
+    // What each eighth note has: a kick, a snare, and the bass in semitones from A1.
+    let kicks = [true, false, false, false, false, true, false, false]
+    let snares = [false, false, true, false, false, false, true, false]
+    let bass = [0.0f32, 0.0, 12.0, 0.0, 3.0, 3.0, 15.0, 10.0]
+    for step in 0..8 {
+        let hz = dsp.note_hz(33.0 + bass[step])
+        let (kick, tone, low, crisp) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        for i in 0..half {
+            let t = i.to_f32() / rate
+            let n = noise.next()
+            // Noise without its low part is a hi-hat.
+            low += (n - low) * 0.5
+            crisp = n - low
+            kick += (45.0 + 220.0 * dsp.exp2(-t * 60.0)) / rate
+            tone += hz / rate
+            // Everything is gone just before the next step.
+            let left = ((half - i).to_f32() / (rate * 0.005)).min(1.0)
+            let middle = dsp.sine(tone.fract()) * dsp.exp2(-t * 8.0) * 0.3 + dsp.sine((tone * 2.0).fract()) * dsp.exp2(-t * 20.0) * 0.1
+            if kicks[step] { middle += dsp.sine(kick.fract()) * dsp.exp2(-t * 14.0) * 0.7 }
+            if snares[step] { middle += n * dsp.exp2(-t * 30.0) * 0.4 + dsp.sine((t * 190.0).fract()) * dsp.exp2(-t * 35.0) * 0.4 }
+            let hat = crisp * dsp.exp2(-t * (if step % 2 == 1 { 40.0 } else { 90.0 })) * 0.35
+            let side = if step % 4 < 2 { 0.7 } else { 0.4 }
+            samples[step * half + i] = (middle + hat * side) * left
+            samples[frames + step * half + i] = (middle + hat * (1.1 - side)) * left
+        }
+    }
+    vst.Sound { rate, channels: 2, samples }
+}

@@ -1,0 +1,128 @@
+/// In a file of their own, as the compiler takes ten seconds longer over tests beside what they test.
+namespace sanguine
+
+priv const RATE: f32 = 48000.0
+priv fn amp() -> vst.Rehearsal<Sanguine, Params> { vst.Rehearsal.new<Sanguine, Params>(RATE, 1) }
+priv fn tone(hz: f32, loud: f32, frame: u64) -> f32 { loud * dsp.sine((frame.to_f32() * hz / RATE).fract()) }
+/// How much of a 220 Hz tone comes out as something else, out of 1.
+priv fn dirt(channel: f32, gain: f32, loud: f32) -> f32 {
+    let r = amp()
+    r.set(Params.Id.Channel, channel)
+    r.set(Params.Id.Gain, gain)
+    r.set(Params.Id.Master, 3.0)
+    r.set(Params.Id.Cab, 3.0)
+    let _ = r.play(24000) { i, _ => tone(220.0, loud, i) }
+    let out = r.play(24000) { i, _ => tone(220.0, loud, i) }
+    let all = vst.loudness(out[0])
+    let pure = vst.strength(out[0], 220.0, RATE) * 0.5f32.sqrt()
+    ((all * all - pure * pure).max(0.0)).sqrt() / all
+}
+
+test "silence stays silent" {
+    let r = vst.Rehearsal.new<Sanguine, Params>(RATE, 2)
+    assert vst.peak(r.play(4800) { _, _ => 0.0 }[0]) < 0.001
+}
+
+test "the channels go from clean to filthy" {
+    assert dirt(0.0, 3.0, 0.1) < 0.02
+    let crunch = dirt(1.0, 6.0, 0.25)
+    assert crunch > 0.06 && crunch < 0.3
+    assert dirt(2.0, 7.0, 0.05) > 0.15
+}
+
+test "the supply sags under a loud chord, and recovers" {
+    let r = amp()
+    r.set(Params.Id.Master, 10.0)
+    r.set(Params.Id.Sag, 10.0)
+    let _ = r.play(4800) { _, _ => 0.0 }
+    let rest = r.meter(Meter.Supply)
+    let _ = r.play(24000) { i, _ => tone(110.0, 0.5, i) }
+    let low = r.meter(Meter.Supply)
+    let _ = r.play(24000) { _, _ => 0.0 }
+    let _ = r.play(480) { _, _ => 0.0 }
+    let back = r.meter(Meter.Supply)
+    assert rest > 0.97 && low < 0.8 && back > 0.97
+}
+
+test "sag lets the first moment of a chord through louder than the rest" {
+    let bloom = [0.0f32; 2]
+    for n in 0..2 {
+        let r = amp()
+        r.set(Params.Id.Master, 10.0)
+        r.set(Params.Id.Sag, 10.0 * n.to_f32())
+        let _ = r.play(9600) { _, _ => 0.0 }
+        let first = r.play(960) { i, _ => tone(200.0, 0.5, i) }
+        let _ = r.play(14400) { i, _ => tone(200.0, 0.5, i) }
+        let later = r.play(960) { i, _ => tone(200.0, 0.5, i) }
+        bloom[n] = dsp.decibels(vst.loudness(first[0][240..960]) / vst.loudness(later[0][240..960]))
+    }
+    assert bloom[1] > bloom[0] + 1.5
+}
+
+test "standby drains the supply, and it comes back" {
+    let r = amp()
+    let on = vst.loudness(r.play(24000) { i, _ => tone(220.0, 0.2, i) }[0])
+    r.set(Params.Id.Power, 0.0)
+    let _ = r.play(96000) { i, _ => tone(220.0, 0.2, i) }
+    let off = vst.loudness(r.play(4800) { i, _ => tone(220.0, 0.2, i) }[0])
+    r.set(Params.Id.Power, 1.0)
+    let _ = r.play(48000) { i, _ => tone(220.0, 0.2, i) }
+    let again = vst.loudness(r.play(24000) { i, _ => tone(220.0, 0.2, i) }[0])
+    assert off < on * 0.001 && (again / on - 1.0).abs() < 0.1
+}
+
+test "the tone stack does what its circuit does" {
+    // Expected: the same circuit solved with complex impedances, outside of this plugin.
+    let hz: [f32; 4] = [80.0, 400.0, 1000.0, 5000.0]
+    let known: [(Era, f32, [f32; 4]); 3] = [
+        (.American, 0.5, [0.233, 0.086, 0.181, 0.474])
+        (.British, 0.5, [0.759, 0.447, 0.411, 0.626])
+        (.British, 1.0, [0.782, 0.538, 0.540, 0.712])
+    ]
+    for k in known {
+        let (era, middle, levels) = k
+        let n = Network.new(era.parts(), 0.5, middle, 0.5, RATE)
+        for i in 0..4 { assert (n.at(hz[i], RATE) - levels[i]).abs() < 0.002 }
+    }
+}
+
+test "a microphone at the edge of the cone hears less of the highs" {
+    let highs = [0.0f32; 2]
+    for n in 0..2 {
+        let xs = Cab.Four.response(n.to_f32(), 0.2, RATE)
+        highs[n] = vst.strength(xs, 3500.0, RATE) / vst.strength(xs, 300.0, RATE)
+    }
+    assert highs[1] < highs[0] * 0.5
+}
+
+test "somebody's own cabinet takes the place of the built-in one" {
+    let r = amp()
+    r.load(0, vst.Sound.of(44100.0, Vec.filled(400, 0.0)))
+    let _ = r.play(24000) { _, _ => 0.0 }
+    assert vst.peak(r.play(9600) { i, _ => tone(220.0, 0.2, i) }[0]) < 0.001
+}
+
+test "the microphone goes where it's dragged" {
+    let w = panel.Rehearsal.new<Face, Sanguine, Params>()
+    let (places, radius) = Cab.Four.speakers()
+    let q = places[1]
+    w.press(q.x + radius * 0.86 * 0.3, q.y + 62.0 * 0.15)
+    w.drag_to(q.x + radius * 0.86, q.y + 62.0)
+    w.release()
+    assert w.value(Params.Id.Edge) > 0.97 && w.value(Params.Id.Away) > 0.97
+}
+
+test "the switches and knobs of the panel work" {
+    let w = panel.Rehearsal.new<Face, Sanguine, Params>()
+    // The word LEAD, the bat of the power switch, 2x12, and the gain knob.
+    w.click(145.0, ROW - 13.0)
+    assert w.value(Params.Id.Channel) == 2.0
+    w.click(808.0, ROW + 9.0)
+    assert w.value(Params.Id.Power) == 0.0
+    w.click(159.0, 659.0)
+    assert w.value(Params.Id.Cab) == 1.0
+    w.press(KNOB_PLACES[0], ROW)
+    w.drag_to(KNOB_PLACES[0], ROW - 40.0)
+    w.release()
+    assert w.value(Params.Id.Gain) > 5.5
+}
