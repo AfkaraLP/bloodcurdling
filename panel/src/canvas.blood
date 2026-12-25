@@ -351,6 +351,40 @@ pub fn Canvas.line(mut c: Canvas, from: Point, to: Point, thickness: f32, color:
     }
 }
 
+/// Fills the shape with these corners. Where it crosses itself, every other part stays empty.
+pub fn Canvas.polygon(mut c: Canvas, corners: [Point], color: Color) {
+    if corners.len() < 3 { return }
+    let k = c.scale
+    let ps = [Point { x: c.left + p.x * k, y: c.top + p.y * k } for p in corners]
+    let (low, high) = (ps[0], ps[0])
+    for p in ps {
+        if !p.x.is_finite() || !p.y.is_finite() { return }
+        low = Point { x: low.x.min(p.x), y: low.y.min(p.y) }
+        high = Point { x: high.x.max(p.x), y: high.y.max(p.y) }
+    }
+    let s = c.span(low.x, low.y, high.x, high.y)
+    if s.x1 <= s.x0 { return }
+    let (cover, cuts): (Vec<f32>, Vec<f32>) = (Vec.filled(s.x1 - s.x0, 0.0), [])
+    for y in s.y0..s.y1 {
+        for i in 0..cover.len() { cover[i] = 0.0 }
+        // Four lines through each row of pixels, and exactly how much of each pixel they are inside for.
+        for line in 0..4 {
+            let py = y.to_f32() + 0.125 + 0.25 * line.to_f32()
+            cuts.clear()
+            for i in 0..ps.len() {
+                let (a, b) = (ps[i], ps[(i + 1) % ps.len()])
+                if (a.y <= py) != (b.y <= py) { cuts.push((a.x + (py - a.y) * (b.x - a.x) / (b.y - a.y) - s.x0.to_f32()).clamp(0.0, cover.len().to_f32())) }
+            }
+            cuts.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            for i in 0..cuts.len() / 2 {
+                let (from, to) = (cuts[2 * i], cuts[2 * i + 1])
+                for x in from.to_u64()..std.num.min(to.ceil().to_u64(), cover.len()) { cover[x] += 0.25 * (to.min(x.to_f32() + 1.0) - from.max(x.to_f32())) }
+            }
+        }
+        for i in 0..cover.len() { if cover[i] > 0.0 { c.blend(y * c.width + s.x0 + i, color, cover[i].min(1.0)) } }
+    }
+}
+
 /// The curve `y = f(x)`, both from 0 to 1 across `r`, with `y` going up. Where it leaves `r` it isn't drawn.
 pub fn Canvas.curve(mut c: Canvas, r: Rect, thickness: f32, color: Color, f: (f32) -> f32) {
     let k = c.scale

@@ -123,7 +123,8 @@ priv fn Desk.test_one(d: Desk, name: str) -> Report needs { World } fails { Stop
     // Its folder, as a bare name could also mean a function, such as `gain`.
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
-    let r = d.blood(["test", d.home(name)], at)?
+    // Optimized, as sound takes a lot of arithmetic, and it's what people get to hear.
+    let r = d.blood(["test", "--release", "--timeout", "120", d.home(name)], at)?
     let text = once("${r.stdout}${r.stderr}".trim())
     if !r.is_fine() { return Report { ok: false, text: "$name:\n$text" } }
     // The framework's own test in the same program isn't theirs.

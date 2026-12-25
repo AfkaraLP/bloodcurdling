@@ -81,14 +81,18 @@ pub fn Film.frame<P: Panel>(mut f: Film<P>, normal: [f64], limits: vst.Kept, kep
 /// Presses the mouse at one place of the panel and lets go at another, or clicks if they're the same.
 pub fn Film.drag<P: Panel>(mut f: Film<P>, from: Point, to: Point) {
     for i in 0..=10 {
-        let way = (i.to_f32() / 8.0).min(1.0)
-        f.ui.mouse.at = Point { x: from.x + (to.x - from.x) * way, y: from.y + (to.y - from.y) * way }
-        if i == 0 { f.ui.press(false) }
+        f.hold(from, to, i, 8)
         if i == 9 { f.ui.release() }
         f.ui.beat()
         frame(mut f.face, mut f.ui)
         let _ = f.ui.end_frame()
     }
+}
+/// Has the mouse at step `i` of `steps` on the way from one place to another, pressed since step 0, for the next frame.
+pub fn Film.hold<P: Panel>(mut f: Film<P>, from: Point, to: Point, i: u64, steps: u64) requires steps > 0 {
+    let way = (i.to_f32() / steps.to_f32()).min(1.0)
+    f.ui.mouse.at = Point { x: from.x + (to.x - from.x) * way, y: from.y + (to.y - from.y) * way }
+    if i == 0 { f.ui.press(false) }
 }
 /// How many times a second it's drawn at most. See [[Ui.redraw_at_most]].
 pub fn Film.per_second<P: Panel>(f: Film<P>) -> u64 { 60 / f.ui.pace() }
