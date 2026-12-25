@@ -161,7 +161,7 @@ There can be 1,048,576 of them, ten seconds of stereo sound.
 `mise run api dsp` lists it all: filters (`low_pass`, `bell`, shelves...), `Delay`, `Osc`, `Lfo`, `Noise`, `pan`, `Envelope`, `Follower`, `Smooth`, `Limiter`, `Crossover`, `Fft`, and `Twice`/`Four` for oversampling. For a delay that glides over more than a fraction of a second, `Glide` and `delay.read_far` stay exact. `dsp.wide` has the same parts eight at a time.
 
 - **Waves of your own:** `dsp.wavetable(cycles, waves)` in `prepare`, and `dsp.wide.WaveOsc` plays it, fading between the waves, without high notes folding back.
-- **A room or a cabinet:** `dsp.response(xs, file.rate, setup.rate)` in `prepare`, and a `dsp.Convolver.new(setup.rate, 10.0)` for each channel plays up to ten seconds of it, or any other length, without latency, fading from one to the next. `dsp.resampled` gets any other file to the plugin's rate.
+- **A room or a cabinet:** `dsp.response(xs, file.rate, setup.rate)` in `prepare`, and a `dsp.Convolver.new(setup.rate, 10.0, ch)` for each channel plays up to ten seconds of it, or any other length, without latency, fading from one to the next. `dsp.resampled` gets any other file to the plugin's rate.
 - **Changing frequencies:** `Spectral` hands them out, `s.next(x) { bins => ... }`, or, when the change needs the rest of the plugin, `s.step(x)` and then `if s.is_ready() { ... s.bins ... }`.
 - **Showing them:** `dsp.Analyzer` turns sound into a row of levels to put in meters, `ui.levels` gets the row back in the window, and `panel.along` reads it as a curve. `dsp.hz_at` and `dsp.place_of_hz` are the graph's scale.
 
@@ -235,7 +235,7 @@ The drag also has `d.at`, the place on the panel, and `d.twice` for a double cli
 
 Whenever a meter changes or `ui.animate()` asks for it, the whole window is drawn again, up to 60 times a second. `ui.redraw_at_most(30)` halves that for a window that is a lot to draw.
 
-`ui.follow(id, d, d.x)` puts the parameter where the mouse is, along its own curve. One drag may move several parameters, at once or one after the other, as when painting over a row of steps. `ui.set` is for clicks. `ui.play(36, 0.8)` holds a key down for as long as it's called, for hearing a drum by pressing its name.
+`ui.follow(id, d, d.x)` puts the parameter where the mouse is, along its own curve. One drag may move several parameters, as when painting over a row of steps. `ui.set` is for clicks. `ui.play(36, 0.8)` holds a key down for as long as it's called, for hearing a drum by pressing its name.
 
 **Testing it:** `panel.Rehearsal` is the window without a screen. Places are the ones `draw` lays out with:
 
@@ -281,11 +281,12 @@ A host that has opened a plugin keeps its code until the host itself ends, so re
 
 - `c.tick(c.cords(x))` is refused when both change `c`. Say `let y = c.cords(x)` first.
 - The larger of two whole numbers is `std.num.max(a, b)`. Only floats have `a.max(b)`.
-- `priv` is for one file. A test in a file of its own sees only what is `pub`, and is told that the rest doesn't exist.
+- `priv` is for one file. Tests, in theirs, see only what is `pub`.
 - A type with a range isn't a plain number: `(p.low, 1.0)` is not an `(f32, f32)`, and an `if` can't give one or the other. Read it first: `let low: f32 = p.low`.
 - There is no `let line = mut c.lines[i]`. Change `c.lines[i].at` where it is, or pass `mut c.lines[i]` to a function.
 - A tuple comes apart, `let (l, r) = pair`, and an array doesn't: use `xs[0]`. Nor do the pairs in `for x in mut pairs`.
-- `xs.pop()` and `xs.remove(i)` can fail: `if (try xs.pop()) is .Ok(x) { .. }`.
+- A list of plain numbers needs a type: `for hz in [30.0f32, 60.0]`, `let pairs: [(u64, f32); 2] = ..`.
+- `xs.pop()` can fail: `if (try xs.pop()) is .Ok(x) { .. }`.
 - In an `if`, a closure goes inside the parentheses: `if xs.any({ x => x > 1.0 }) { .. }`.
 
 ## Limits

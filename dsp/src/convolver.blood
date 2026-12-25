@@ -97,10 +97,15 @@ pub struct Convolver {
     /// How many responses there have been.
     priv count: u64
 }
-/// It plays no more than `seconds` of a response.
-pub fn Convolver.new(rate: f32, seconds: f32) -> Convolver requires rate > 0.0 && seconds >= 0.0 {
+/// It plays no more than `seconds` of a response. The ones for odd channels do their work at other times than the ones for even
+/// channels, so that both don't have much to do in the same block.
+pub fn Convolver.new(rate: f32, seconds: f32, channel: u64) -> Convolver requires rate > 0.0 && seconds >= 0.0 {
     let (all, frames) = (stretches(rate), (rate * seconds).ceil().to_u64())
-    Convolver { near: Part.new(all, 0, frames, 8), far: Part.new(all, 1, frames, 1), last: Part.new(all, 2, frames, 1), at: 0, started: false, count: 0 }
+    let c = Convolver { near: Part.new(all, 0, frames, 8), far: Part.new(all, 1, frames, 1), last: Part.new(all, 2, frames, 1), at: 0, started: false, count: 0 }
+    // Half a round of the first two parts. It's also the best for the last one: half of its own was measured to be worse.
+    if channel % 2 == 1 { for _ in 0..(c.far.size + TICK) / 2 { let _ = c.next(0.0, [], []) } }
+    c.started = false
+    c
 }
 /// The response is another one from here on.
 pub fn Convolver.changed(mut c: Convolver) {
@@ -195,11 +200,21 @@ priv fn Part.new(all: [Stretch; 3], which: u64, frames: u64, rounds: u64) -> Par
     let (room, size) = (std.num.max(most, 1), if most == 0 && which == 2 { TICK } else { all[which].size })
     Part {
         size, all, which, most, fft: RealFft.new(2 * size), bins: Bins.new(2 * size), recent: Vec.filled(2 * size, 0.0), heard_any: [false, false]
-        seen: Vec.filled(room * 2 * (size + 1), 0.0), loud: Vec.filled(room, false), newest: 0
+        seen: ready(room * 2 * (size + 1)), loud: Vec.filled(room, false), newest: 0
         sum: Bins.new(2 * size), any: false, made: Vec.filled(2 * size, 0.0), heard: Vec.filled(size, 0.0), coming: Vec.filled(size, 0.0)
         tick: 0, steps: 0, pieces: [0, 0], from: 0, to: 0, faded: 0, rounds
     }
 }
+/// Silence that is there already. The system hands out memory only when it's first written to, and doing that while playing takes
+/// long enough to be late.
+priv fn ready(n: u64) -> Vec<f32> {
+    let xs: Vec<f32> = Vec.filled(n, 1.0)
+    hush(mut xs)
+    xs
+}
+/// On its own, or the compiler sees that nobody reads the ones.
+@inline(never)
+priv fn hush(mut xs: [f32]) { for x in mut xs { x = 0.0 } }
 priv fn Part.start_with(mut p: Part, count: u64) { p.to = count; p.from = count }
 priv fn Part.plays_only(p: Part, count: u64) -> bool { p.to == count && !p.fades() }
 @inline
@@ -315,14 +330,14 @@ test "another rate keeps a tone and drops what has no room" {
     for i in 100..high.len() - 100 { assert high[i].abs() < 0.002 }
 }
 /// Goes from one response to another while noise comes in, and compares that with multiplying every sample with every other.
-priv fn differs(rate: f32, frames: u64) -> f32 {
+priv fn differs(rate: f32, frames: u64, channel: u64) -> f32 {
     let noise = Noise.new(3)
     let (a, b) = ([noise.next() * 0.02 for _ in 0..frames], [noise.next() * 0.02 for _ in 0..9000])
     // It fades for three of its longest pieces at most.
     let (turn, calm, end) = (2 * frames, 3 * frames, 5 * frames)
     let xs = [if i < calm { noise.next() } else { 0.0f32 } for i in 0..end]
     let (first, second) = (response(a, rate, rate), response(b, rate, rate))
-    let c = Convolver.new(rate, frames.to_f32() / rate)
+    let c = Convolver.new(rate, frames.to_f32() / rate, channel)
     c.changed()
     let longest: u64 = if rate > 64_000.0 { 16_384 } else { 4096 }
     let worst: f32 = 0.0
@@ -340,6 +355,6 @@ priv fn differs(rate: f32, frames: u64) -> f32 {
 }
 // Transforms this long are too much for a fact.
 test "a convolver does what multiplying every sample with every other does, and fades" {
-    assert differs(48_000.0, 21_000) < 0.000_1
-    assert differs(192_000.0, 70_000) < 0.000_1
+    for ch in 0..2 { assert differs(48_000.0, 21_000, ch) < 0.000_1 }
+    assert differs(192_000.0, 70_000, 1) < 0.000_1
 }

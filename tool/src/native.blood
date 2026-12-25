@@ -23,19 +23,21 @@ priv fn Desk.fresh_tool(d: Desk, at: str, name: str) -> str needs { World } fail
 
 /// Runs one of the plugin's tools, such as `params` or `render`.
 pub fn Desk.tool(d: Desk, name: str, command: str, args: [str]) needs { World } fails { Stop } {
-    let at = d.copy_of(name, .Draft)?
-    let all: Vec<str> = [command.clone()]
-    for a in d.with_paths(args) { all.push(a.clone()) }
+    let at = d.place(name, .Draft)
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
+    d.refresh(at, name, .Draft)?
+    let all: Vec<str> = [command.clone()]
+    for a in d.with_paths(args) { all.push(a.clone()) }
     let r = d.go(d.plainly(d.fresh_tool(at, name)?, all), at, .Out)?
     if !r.is_fine() { fail Stop { text: r.stderr.trim() } }
 }
 /// Draws its window, and says what it costs.
 pub fn Desk.shown_and_timed(d: Desk, name: str, picture: str) -> str needs { World } fails { Stop } {
-    let at = d.copy_of(name, .Draft)?
+    let at = d.place(name, .Draft)
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
+    d.refresh(at, name, .Draft)?
     let program = d.fresh_tool(at, name)?
     let look = d.go(d.plainly(program, ["look", picture.clone()]), at, .Nothing)?
     let cost = d.go(d.plainly(program, ["cost"]), at, .Nothing)?
@@ -43,12 +45,13 @@ pub fn Desk.shown_and_timed(d: Desk, name: str, picture: str) -> str needs { Wor
 }
 /// Where a plugin's time goes, or its window's.
 pub fn Desk.profile_of(d: Desk, name: str, args: [str]) needs { World } fails { Stop } {
-    let at = d.copy_of(name, .Draft)?
+    let at = d.place(name, .Draft)
+    let mine = lock(at)?
+    defer std.sys.Fs.close_quiet(move mine)
+    d.refresh(at, name, .Draft)?
     let window = args.any({ a => a == "window" })
     let all: Vec<str> = [if window { "draw" } else { "speed" }]
     for a in d.with_paths([a.clone() for a in args if a != "window"]) { all.push(a.clone()) }
-    let mine = lock(at)?
-    defer std.sys.Fs.close_quiet(move mine)
     let program = d.fresh_tool(at, name)?
     let start = d.watched(.Samples, at, program, all)?
     let samples = "$at/.made/samples"
@@ -71,9 +74,10 @@ priv const PARTS: u64 = 7
 /// The one that takes the longest first.
 priv const ORDER: [u64; 7] = [4, 3, 0, 1, 2, 5, 6]
 pub fn Desk.why(d: Desk, name: str) -> Verdict needs { World, std.tasks.Tasks } fails { Stop } {
-    let at = d.copy_of(name, .Draft)?
+    let at = d.place(name, .Draft)
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
+    d.refresh(at, name, .Draft)?
     let program = try { d.fresh_tool(at, name)? } catch { Stop { text, .. } => return Verdict { wrong: true, text } }
     let done = std.tasks.for_n_bounded(PARTS, 4) { i => let k = ORDER[i]; try { d.go(d.plainly(program, ["why", "$k"]), at, .Nothing)? } catch { Stop { text, .. } => Ran { code: 2, stdout: "", stderr: text } } }
     let ran: Vec<Ran> = []

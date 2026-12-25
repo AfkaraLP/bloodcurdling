@@ -87,10 +87,10 @@ priv fn copy_tree(from: str, to: str, told: str) -> bool needs { std.sys.Fs } fa
     for f in files_below(to) { if !keep.contains(f) { remove("$to/$f")?; changed = true } }
     changed
 }
-/// The folder of a plugin's copy, brought up to date.
-pub fn Desk.copy_of(d: Desk, name: str, kind: Copied) -> str needs { std.sys.Fs } fails { Stop } {
-    let at = "${d.work}/.cache/${if kind == .Fuzz { "fuzz" } else { "draft" }}/$name"
-    make_folder(at)?
+/// The folder of a plugin's copy.
+pub fn Desk.place(d: Desk, name: str, kind: Copied) -> str { "${d.work}/.cache/${if kind == .Fuzz { "fuzz" } else { "draft" }}/$name" }
+/// Brings the copy in `at` up to date. [[lock]] it first, as somebody else may be compiling it.
+pub fn Desk.refresh(d: Desk, at: str, name: str, kind: Copied) needs { std.sys.Fs } fails { Stop } {
     let manifest = read("${d.root}/workspace.blood")?
     let copied: Vec<(str, str)> = []
     if find(r"members:\s*\[([^\]]*)\]", manifest) is .Some(m) {
@@ -107,7 +107,6 @@ pub fn Desk.copy_of(d: Desk, name: str, kind: Copied) -> str needs { std.sys.Fs 
     for (home, from) in copied { if copy_tree(from, "$at/$home", how_built(kind))? { changed = true } }
     if !exists("$at/workspace.blood") || read("$at/workspace.blood")? != manifest { write("$at/workspace.blood", manifest)?; changed = true }
     if changed { for slow in [false, true] { let _ = try std.sys.Fs.remove("${made(at, slow)}.of") } }
-    at
 }
 /// Forgets the copies of plugins that are gone, and what the compiler keeps of them: a hundred megabytes and more for each.
 pub fn Desk.tidy(d: Desk) needs { std.sys.Fs } {
@@ -130,6 +129,7 @@ pub fn Desk.tidy(d: Desk) needs { std.sys.Fs } {
 }
 /// Waits until nobody else works in a copy, also in another of these programs. Closing the file lets the next one in.
 pub fn lock(at: str) -> std.os.Fd needs { std.sys.Fs } fails { Stop } {
+    make_folder(at)?
     try {
         let file = std.sys.Fs.open("$at/.lock", .ReadWriteCreate)?
         errdefer std.sys.Fs.close_quiet(move file)

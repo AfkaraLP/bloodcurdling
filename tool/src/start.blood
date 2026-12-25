@@ -21,6 +21,7 @@ pub fn Desk.new_plugin(d: Desk, args: [str]) needs { World, std.sys.Random } fai
         }
     }
     say("plugins/$name/src/$name.blood is where to start. Then:\n  mise run check $name\n  mise run listen $name${if kind == "instrument" { "" } else { " song.wav" }}\n  mise run install $name")
+    d.warm(name)
 }
 
 /// Sets up a repository that has this one as a submodule. What is there already stays as it is.

@@ -69,9 +69,10 @@ priv fn Desk.compiled_and(d: Desk, name: str, args: Vec<str>, tested: bool) -> (
 }
 /// Runs the compiler on one plugin, with `options` for clang. What it refuses is the result.
 pub fn Desk.compiled(d: Desk, name: str, args: Vec<str>, options: str) -> str needs { World } fails { Stop } {
-    let at = d.copy_of(name, .Fuzz)?
+    let at = d.place(name, .Fuzz)
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
+    d.refresh(at, name, .Fuzz)?
     let r = d.blood_with(args, at, options)?
     if r.is_fine() { "" } else if r.stderr.is_empty() && r.stdout.is_empty() { "the compiler stopped with ${r.code}" } else { "${r.stderr}${r.stdout}" }
 }
@@ -114,6 +115,13 @@ priv fn Desk.check_one(d: Desk, name: str, alone: bool) -> Report needs { World,
     Report { ok: true, text: std.text.join(lines, "\n") }
 }
 
+/// Checks a new plugin in the background and says nothing. The first time, the compiler takes on the whole framework, and it
+/// may as well do that while somebody writes the plugin.
+pub fn Desk.warm(d: Desk, name: str) needs { std.sys.Process, std.sys.Fs } {
+    let me = "${d.root}/.cache/bin/bloodcurdling${exe()}"
+    let _ = try { d.quietly(if windows() { "cmd" } else { "sh" }, if windows() { ["/c", "start /b \"\" \"${native_path(me)}\" check $name >nul 2>&1"] } else { ["-c", "nohup '$me' check $name >/dev/null 2>&1 &"] }, "")? }
+}
+
 /// The compiler repeats what's wrong for every test that needs it.
 priv fn once(text: str) -> str {
     let (seen, out): (Set<str>, Vec<str>) = ([], [])
@@ -134,10 +142,11 @@ priv fn Desk.test_one(d: Desk, name: str) -> Report needs { World } fails { Stop
     let own: u64 = 0
     for (_, text) in d.sources(name)? { own += find_all(r#"(?m)^test ""#, text).len() }
     if own == 0 { return Report { ok: true, text: "$name: has no tests" } }
-    let at = d.copy_of(name, .Fuzz)?
-    // Its folder, as a bare name could also mean a function, such as `gain`.
+    let at = d.place(name, .Fuzz)
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
+    d.refresh(at, name, .Fuzz)?
+    // Its folder, as a bare name could also mean a function, such as `gain`.
     // Optimized, as sound takes a lot of arithmetic, and it's what people get to hear.
     let r = d.blood(["test", "--release", "--timeout", "120", d.home(name)], at)?
     let text = once("${r.stdout}${r.stderr}".trim())
@@ -148,11 +157,12 @@ priv fn Desk.test_one(d: Desk, name: str) -> Report needs { World } fails { Stop
 }
 /// The framework's own tests and facts, in a copy without any plugins, and this program's.
 pub fn Desk.test_framework(d: Desk) needs { World } fails { Stop } {
-    let at = d.copy_of("framework", .Fuzz)?
-    let args: Vec<str> = ["test"]
-    for p in PACKAGES { args.push(p.clone()) }
+    let at = d.place("framework", .Fuzz)
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
+    d.refresh(at, "framework", .Fuzz)?
+    let args: Vec<str> = ["test"]
+    for p in PACKAGES { args.push(p.clone()) }
     let r = d.blood(args, at)?
     let text = once("${r.stdout}${r.stderr}".trim())
     if !r.is_fine() { fail Stop { text: "the framework:\n$text" } }

@@ -3,7 +3,7 @@ namespace tool
 
 priv fn Desk.validator_at(d: Desk) -> str { "${d.root}/.cache/validator/bin/Release/validator${exe()}" }
 /// Windows opens libraries by their path, and wants its own slashes there.
-priv fn native_path(path: str) -> str { if windows() { path.replace("/", "\\") } else { path.clone() } }
+pub fn native_path(path: str) -> str { if windows() { path.replace("/", "\\") } else { path.clone() } }
 
 /// Both of them, side by side.
 pub fn Desk.validate(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } {
