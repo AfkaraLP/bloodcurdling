@@ -121,29 +121,43 @@ pub fn WaveOsc.next(mut o: WaveOsc, table: [f32], step: simd<f32, 8>, place: sim
     let on = p + step
     o.phase = pick(on >= 1.0, on - 1.0, on)
     let high = step * dsp.WAVE_FRAMES.to_f32()
-    let squares = (high * high).max(all(0.5)).to_array()
-    let across = place.max(all(0.0)).min(all(1.0)) * (waves - 1).to_f32()
-    let at = p * dsp.WAVE_FRAMES.to_f32()
-    let (ats, wheres) = (at.to_array(), across.to_array())
+    // The exponent of a square counts half octaves.
+    let version = std.simd.u32x8.min(bits((high * high).max(all(0.5))) >> 23, std.simd.u32x8.splat(dsp.WAVE_VERSIONS.to_u32() + 125)) - 126
+    let (i, part) = apart(p * dsp.WAVE_FRAMES.to_f32())
+    let (w, between) = apart(place.max(all(0.0)).min(all(1.0)) * (waves - 1).to_f32())
+    let wave = (dsp.WAVE_VERSIONS * dsp.WAVE_ROW).to_u32()
+    let first = std.simd.u32x8.min(w * wave + version * dsp.WAVE_ROW.to_u32() + i, std.simd.u32x8.splat((table.len() - 2).to_u32()))
+    // With a single wave there is no next one, and nothing to be between.
+    let next = if waves > 1 { wave.to_u64() } else { 0 }
+    let at = first.to_array()
     let (a, b, c, d): ([f32; 8], [f32; 8], [f32; 8], [f32; 8]) = ([0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8])
-    let (part, between): ([f32; 8], [f32; 8]) = ([0.0; 8], [0.0; 8])
     for k in 0..8 {
-        let (i, w) = (std.num.min(ats[k].to_u64(), dsp.WAVE_FRAMES - 1), std.num.min(wheres[k].to_u64(), waves - 1))
-        // The exponent of a square counts half octaves.
-        let row = std.num.min((squares[k].to_bits() >> 23).to_u64() - 126, dsp.WAVE_VERSIONS - 1) * dsp.WAVE_ROW + i
-        let (first, second) = (w * dsp.WAVE_VERSIONS * dsp.WAVE_ROW + row, std.num.min(w + 1, waves - 1) * dsp.WAVE_VERSIONS * dsp.WAVE_ROW + row)
-        a[k] = table[first]
-        b[k] = table[first + 1]
-        c[k] = table[second]
-        d[k] = table[second + 1]
-        part[k] = ats[k] - i.to_f32()
-        between[k] = wheres[k] - w.to_f32()
+        let here = at[k].to_u64()
+        let there = std.num.min(here + next, table.len() - 2)
+        a[k] = table[here]
+        b[k] = table[here + 1]
+        c[k] = table[there]
+        d[k] = table[there + 1]
     }
     let (a, b) = (std.simd.f32x8.from_array(a), std.simd.f32x8.from_array(b))
     let (c, d) = (std.simd.f32x8.from_array(c), std.simd.f32x8.from_array(d))
-    let (part, between) = (std.simd.f32x8.from_array(part), std.simd.f32x8.from_array(between))
     let (x, y) = (a + (b - a) * part, c + (d - c) * part)
     x + (y - x) * between
+}
+
+/// The same bits as a whole number.
+@inline
+priv fn bits(x: simd<f32, 8>) -> simd<u32, 8> {
+    let b = [0u8; 32]
+    std.simd.f32x8.store(x, mut b, 0)
+    std.simd.u32x8.load(b, 0)
+}
+/// The whole part of numbers from 0 to 4 million, and the rest of them. `simd`'s own `to_u32` takes them one at a time.
+/// A whole number can come apart as the one before it and a rest of 1.
+@inline
+priv fn apart(x: simd<f32, 8>) -> (simd<u32, 8>, simd<f32, 8>) {
+    let up = (x - 0.5) + dsp.ROUND
+    (bits(up) & 0x3F_FFFF, x - (up - dsp.ROUND))
 }
 
 /// See [[dsp.Osc]]. Instead of a frequency and the rate, it takes how many cycles to move per frame,
