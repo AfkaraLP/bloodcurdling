@@ -88,6 +88,14 @@ pub fn Film.drag<P: Panel>(mut f: Film<P>, from: Point, to: Point) {
         let _ = f.ui.end_frame()
     }
 }
+/// Turns the mouse wheel over a place, up if `steps` is above 0.
+pub fn Film.scroll<P: Panel>(mut f: Film<P>, at: Point, steps: f32) {
+    f.ui.mouse.at = at
+    f.ui.wheel(steps)
+    f.ui.beat()
+    frame(mut f.face, mut f.ui)
+    let _ = f.ui.end_frame()
+}
 /// Has the mouse at step `i` of `steps` on the way from one place to another, pressed since step 0, for the next frame.
 pub fn Film.hold<P: Panel>(mut f: Film<P>, from: Point, to: Point, i: u64, steps: u64) requires steps > 0 {
     let way = (i.to_f32() / steps.to_f32()).min(1.0)

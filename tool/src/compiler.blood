@@ -38,7 +38,7 @@ pub fn hints(text: str) -> str {
     if has(r"\bvst\.Prove\b|_PROVEN\b", text) {
         out.push("\n\nHint: `vst.Prove` is called `vst.Fuzz` now, and `Gain_PROVEN` in `entry.blood` is `Gain_FUZZED`.")
     }
-    if has(r"no method `\.\w+` on `(?!std\.)|no trait impl providing `", text) {
+    if has(r"no method `\.\w+` on `(?!std\.|\[)|no trait impl providing `", text) {
         out.push("\n\nHint: if it does exist, it's `priv`, and that is for one file only. A test in another file can use what is `pub`, or sit in the same file.")
     }
     if text.contains("no impl of the required trait for") {

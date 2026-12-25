@@ -74,7 +74,7 @@ pub struct Step { @vst.Params(default: "0 %", name: "") level: Percent }
 @vst.Params(name: "Step") steps: [Step; 16]
 ```
 
-A range is its own type, and Blood doesn't turn one into another by itself. Read it into a number first: `let x: f32 = p.contact`, then `voice.contact = x`. The other way, `Contact(x)` traps if `x` is out of range, and `Contact.check(x)` gives an `Option`.
+A range is its own type, and Blood doesn't turn one into another by itself. Read each into a number first: `let x: f32 = p.contact`. `(p.low, p.high)` is not an `(f32, f32)`, and an `if` can't give either `p.low` or `1.0`. The other way, `Contact(x)` traps if `x` is out of range, and `Contact.check(x)` gives an `Option`.
 
 An array field such as `[dsp.Filter; 2]` takes `[f, f]` or `[f; 2]`. `[f for _ in 0..2]` makes a `Vec`, which is what longer buffers should be.
 
@@ -217,7 +217,7 @@ To listen, there are `vst.peak(xs)`, `vst.loudness(xs)`, `vst.strength(xs, 440.0
 
 ## The window
 
-`panel` is a small immediate-mode UI: `draw` runs when something moved, and `ui.knob(rect, Params.Id.Drive)` is a working knob. Lay out by cutting rectangles. A click on the value under a knob or slider lets people type one. Widgets: `knob`, `slider`, `toggle`, `choice` (buttons, or a menu if they don't fit), `menu`, `control` (picks one), `controls` (all of them), `meter`, `curve`, `file`, `presets`, `text`, `card`, `group` (a card with a heading, whose knobs leave the group's name out). Most have a twin ending in `_at` that takes a number, for loops. `mise run look echo out.png` draws the window to a file, after a second of sound that it watched. `mouse=100,40` clicks first, and `mouse=100,40,100,20` drags. `seconds=5` lets a history or a spectrum fill up.
+`panel` is a small immediate-mode UI: `draw` runs when something moved, and `ui.knob(rect, Params.Id.Drive)` is a working knob. Lay out by cutting rectangles. A click on the value under a knob or slider lets people type one. Widgets: `knob`, `slider`, `toggle`, `choice` (buttons, or a menu if they don't fit), `menu`, `control` (picks one), `controls` (all of them), `meter`, `curve`, `file`, `presets`, `text`, `card`, `group` (a card with a heading, whose knobs leave the group's name out). Most have a twin ending in `_at` that takes a number, for loops. `mise run look echo out.png` draws the window to a file, after a second of sound that it watched. `mouse=100,40` clicks first, `mouse=100,40,100,20` drags, and `mouse=100,40,2` turns the wheel. `seconds=5` lets a history or a spectrum fill up.
 
 A knob in a group shows the short name if "Bands 2 Threshold" doesn't fit, and then so does the rest of its group. `ui.label(id, "Thresh")` sets another, and `""` none.
 
@@ -258,11 +258,11 @@ It also has `click`, `double_click`, `wheel`, `write` (types into the value that
 `new api check test build validate install export why params speed profile render listen look`, all with `mise run`. Parameters are set by name, and the world around the plugin the same way:
 
 ```sh
-mise run render echo in.wav out.wav "Feedback=80 %"
+mise run render echo drums out.wav "Feedback=80 %"
 mise run render my_synth out.wav notes=48,60,64 velocity=0.3 wheel=1 bend=-1 tempo=90 rate=96000
 ```
 
-`render` plays the `notes` one after another and then together, and `notes=none` holds no keys, for an instrument that plays by itself. `side=kick.wav` goes to the sidechain, `preset="Glass"` starts from a preset, `load=kick.wav` (or `load1=`, for the second slot) picks a file, and `keep=1,0,0.5` or `keep=melody.txt` sets what the plugin keeps. `look` takes all of these too, a sound file included: `mise run look echo in.wav out.png`. `speed` plays noise, and takes the rest, `rate=192000` too, and `mouse=20,30,90,30` for what the window costs while somebody drags.
+`render` says how loud it got and which tones stand out. Instead of a file there is `tone`, `sweep`, `noise`, `click`, `chord` and `drums`. It plays the `notes` one after another and then together, and `notes=none` holds no keys, for one that plays by itself. `side=kick.wav` goes to the sidechain, `preset="Glass"` starts from a preset, `load=kick.wav` (or `load1=`, for the second slot) picks a file, and `keep=1,0,0.5` or `keep=melody.txt` sets what the plugin keeps. `look` takes all of these too: `mise run look echo in.wav out.png`. `speed` plays noise, and takes the rest, `rate=192000` too, and `mouse=20,30,90,30` for what the window costs while somebody drags.
 
 `"Feedback=0 %@1.5"` moves a knob after 1.5 seconds, and `seconds=8` sets the length. Notes can come from a MIDI file and go to one, so an arpeggiator can play a synth:
 
@@ -271,7 +271,7 @@ mise run render my_arp silent.wav notes=C2,G2,C3 sent=arp.mid
 mise run listen my_synth midi=arp.mid
 ```
 
-A host that has opened a plugin keeps its code until the host itself ends, so restart the host after you install a new build.
+Hosts keep a plugin's code until they end, so restart them after installing a new build.
 
 ## Examples
 
@@ -280,9 +280,8 @@ A host that has opened a plugin keeps its code until the host itself ends, so re
 ## Where Blood is strict
 
 - `c.tick(c.cords(x))` is refused when both change `c`. Say `let y = c.cords(x)` first.
-- The larger of two whole numbers is `std.num.max(a, b)`. Only floats have `a.max(b)`.
+- Only floats have `a.max(b)`. For whole numbers it's `std.num.max(a, b)`.
 - `priv` is for one file. Tests, in theirs, see only what is `pub`.
-- A type with a range isn't a plain number: `(p.low, 1.0)` is not an `(f32, f32)`, and an `if` can't give one or the other. First `let low: f32 = p.low`.
 - There is no `let line = mut c.lines[i]`. Change `c.lines[i].at`, or pass `mut c.lines[i]` on.
 - Only a tuple comes apart, `let (l, r) = pair`: not an array, nor the pairs in `for x in mut pairs`.
 - `Self` is only for `impl`: `fn Voice.hit(mut v: Voice)`.

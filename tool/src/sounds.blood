@@ -1,0 +1,80 @@
+/// Sounds to try a plugin with, for whoever has no file at hand: `mise run render echo drums out.wav`.
+namespace tool
+
+priv const RATE: u64 = 48_000
+pub const SOUNDS: [str; 6] = ["tone", "sweep", "noise", "click", "chord", "drums"]
+
+/// The file with one of the [[SOUNDS]], which is made the first time.
+pub fn Desk.sound(d: Desk, name: str) -> str needs { std.sys.Fs } fails { Stop } {
+    let at = "${d.root}/.cache/sounds/$name.wav"
+    if !exists(at) { write_bytes(at, wav(made_up(name)))? }
+    at
+}
+
+/// Four seconds in stereo, one frame after the other.
+priv fn made_up(name: str) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(8 * RATE)
+    let (seed, turn, past) = (1u64, 0.0f64, 0.0f64)
+    for i in 0..4 * RATE {
+        let t = i.to_f64() / RATE.to_f64()
+        let (a, b) = (random(mut seed), random(mut seed))
+        let hiss = a - past
+        past = a
+        let (left, right): (f64, f64) = if name == "tone" { let x = 0.25 * sine(440.0 * t); (x, x) }
+            else if name == "noise" { (0.25 * a, 0.25 * b) }
+            else if name == "click" { if i == 0 { (1.0, 1.0) } else { (0.0, 0.0) } }
+            else if name == "sweep" {
+                // From 20 Hz to 20 kHz, as long for each octave.
+                turn += 20.0 * (t / 4.0 * 1000.0f64.ln()).exp() / RATE.to_f64()
+                let x = 0.25 * sine(turn)
+                (x, x)
+            }
+            else if name == "chord" { (chord(t, 0.999), chord(t, 1.001)) }
+            else { let x = drums(t, a, hiss); (x, x) }
+        out.push(left)
+        out.push(right)
+    }
+    out
+}
+priv fn sine(turns: f64) -> f64 { ((turns % 1.0) * std.f64.TAU).sin() }
+/// From -1 to 1.
+priv fn random(mut seed: u64) -> f64 {
+    seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+    seed.to_f64() / 1_073_741_824.0 - 1.0
+}
+/// A plucked chord every second, with a few overtones that fade sooner the higher they are.
+priv fn chord(t: f64, detuned: f64) -> f64 {
+    let y: f64 = 0.0
+    let since = t % 1.0
+    for hz in [[130.81f64, 261.63, 329.63, 392.0], [110.0, 261.63, 329.63, 440.0], [87.31, 220.0, 261.63, 349.23], [98.0, 246.94, 293.66, 392.0]][t.to_u64() % 4] {
+        for k in 1..7 { let n = k.to_f64(); y += sine(hz * detuned * n * t) / n * (-since * (1.5 + n)).exp() }
+    }
+    0.12 * y * (since * 500.0).min(1.0)
+}
+/// Two bars: a kick on every beat, a snare on every second one, and hats in between.
+priv fn drums(t: f64, noise: f64, hiss: f64) -> f64 {
+    let (beat, half) = (t % 0.5, t % 0.25)
+    let snare = (t + 0.5) % 1.0
+    let kick = 0.7 * sine(50.0 * beat + 5.0 * (1.0 - (-beat * 40.0).exp())) * (-beat * 9.0).exp()
+    kick + 0.3 * (noise + sine(190.0 * snare)) * (-snare * 18.0).exp() + 0.12 * hiss * (-half * 60.0).exp()
+}
+/// As 16 bits.
+priv fn wav(xs: [f64]) -> std.bytes.Bytes {
+    let size = (xs.len() * 2).to_u32()
+    let out = std.bytes.Bytes.with_capacity(xs.len() * 2 + 44)
+    out.push_str("RIFF")
+    out.push_u32_le(size + 36)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(2)
+    out.push_u32_le(RATE.to_u32())
+    out.push_u32_le(RATE.to_u32() * 4)
+    out.push_u16_le(4)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(size)
+    // Below 0 it's counted from the end.
+    for x in xs { out.push_u16_le((((x.clamp(-1.0, 1.0) * 32_767.0).round() + 65_536.0).to_u64() % 65_536).to_u16()) }
+    out
+}

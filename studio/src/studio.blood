@@ -72,8 +72,8 @@ priv struct Asked {
     keep: str
     /// `side=kick.wav`, for the sidechain.
     side: str
-    /// `mouse=20,30` is a click on the window, and `mouse=20,30,20,90` a drag.
-    mouse: Vec<(panel.Point, panel.Point)>
+    /// `mouse=20,30` is a click on the window, `mouse=20,30,20,90` a drag, and `mouse=20,30,2` two steps of the wheel.
+    mouse: Vec<(panel.Point, panel.Point, f32)>
     /// `preset=Warm`, by its place.
     preset: u64
 }
@@ -122,9 +122,10 @@ priv fn read_args<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>, in
         else if name == "keep" { out.keep = value.clone() }
         else if name == "mouse" {
             let at: Vec<f32> = []
-            for x in value.split(",") { at.push(number(name, x.trim(), 0.0, 10000.0)?.to_f32()) }
-            if at.len() != 2 && at.len() != 4 { fail stop("`mouse=20,30` clicks at a place, and `mouse=20,30,20,90` drags from one to another") }
-            out.mouse.push((panel.Point { x: at[0], y: at[1] }, panel.Point { x: at[at.len() - 2], y: at[at.len() - 1] }))
+            for x in value.split(",") { at.push(number(name, x.trim(), -10000.0, 10000.0)?.to_f32()) }
+            if at.len() < 2 || at.len() > 4 { fail stop("`mouse=20,30` clicks at a place, `mouse=20,30,20,90` drags from one to another, and `mouse=20,30,-2` turns the wheel two steps down") }
+            let to = if at.len() == 4 { 2u64 } else { 0 }
+            out.mouse.push((panel.Point { x: at[0], y: at[1] }, panel.Point { x: at[to], y: at[to + 1] }, if at.len() == 3 { at[2] } else { 0.0 }))
         }
         else if name == "side" {
             if !sidechain { fail stop("this plugin has no sidechain: its `Info` doesn't say `sidechain: true`") }
@@ -524,6 +525,7 @@ priv fn render<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>) needs
     }
     save(out, write_wav(made))?
     say("$out: ${vst.fixed(made.frames().to_f64() / sound.rate.to_f64(), 1)} s, peak ${vst.fixed((20.0 * std.f32.log10(peak.max(0.000001))).to_f64(), 1)} dB")
+    for l in described(made) { say(l) }
     if sent.len() > 0 {
         let first = [sent_text((sent[i].at * rate.to_f64() + 0.5).to_u64(), sent[i].event) for i in 0..std.num.min(sent.len(), 12)]
         say("It sent ${sent.len()} notes and other events. The first ones, by frame: ${std.text.join(first, ", ")}")
@@ -610,7 +612,7 @@ priv fn drawing<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(aske
         }
         d.play(size)
         // There and back again.
-        for (from, to) in asked.mouse { film.hold(from, to, if n < 60 { n } else { 120 - n }, 60) }
+        for (from, to, turns) in asked.mouse { if turns == 0.0 { film.hold(from, to, if n < 60 { n } else { 120 - n }, 60) } }
         let start = std.sys.Clock.now()
         film.frame(d.normal, info.keeps, d.stage.kept(), d.stage.meters(), d.marks, d.stage.transport())
         d.marks.clear()
@@ -693,7 +695,7 @@ priv fn look<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: V
         if b % every == 0 || b + 2 >= blocks { film.frame(d.normal, info.keeps, d.stage.kept(), d.stage.meters(), d.marks, d.stage.transport()); d.marks.clear() }
         // Early, so that what it changes is heard and seen.
         if b == 0 && asked.mouse.len() > 0 {
-            for (from, to) in asked.mouse { film.drag(from, to) }
+            for (from, to, turns) in asked.mouse { if turns == 0.0 { film.drag(from, to) } else { film.scroll(from, turns) } }
             let (normal, kept) = film.settings()
             for i in 0..normal.len() { if normal[i] != d.normal[i] { d.normal[i] = normal[i]; d.stage.push(0, .Param { index: i, normal: normal[i] }) } }
             for i in 0..kept.len() { d.stage.put_kept(i, kept[i]) }

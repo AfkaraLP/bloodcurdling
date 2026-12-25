@@ -3,5 +3,5 @@ Package {
     name: "studio"
     src: "src"
     caps: []
-    deps: [Dep { name: "vst", allow_ffi: true }, Dep { name: "panel", allow_ffi: true }]
+    deps: [Dep { name: "dsp" }, Dep { name: "vst", allow_ffi: true }, Dep { name: "panel", allow_ffi: true }]
 }

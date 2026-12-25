@@ -1,0 +1,60 @@
+/// What a sound is like, for whoever can't listen to it.
+namespace studio
+
+/// Up to twelve pieces of it, one after the other: how loud each is, and which tones stand out in the middle of it. What stays
+/// the same is only said once.
+pub fn described(s: Sound) -> Vec<str> {
+    let (size, count) = (8192u64, s.frames())
+    if count < size || s.channels == 0 { return [] }
+    let rows = std.num.clamp(count / (s.rate.to_u64() / 4), 1, 12)
+    let length = count / rows
+    let (fft, bins) = (dsp.RealFft.new(size), dsp.Bins.new(size))
+    let window: Vec<f32> = [0.5 - 0.5 * dsp.sine(0.25 + i.to_f32() / size.to_f32()) for i in 0..size]
+    let out: Vec<str> = []
+    let last = ""
+    for r in 0..rows {
+        let levels = [loudness(s, ch, r * length, length) for ch in 0..s.channels]
+        let sides = if s.channels == 2 && (levels[0] - levels[1]).abs() > 0.1 { "${tenths(levels[0])} left, ${tenths(levels[1])} right" } else { tenths(levels[0]) }
+        let from = std.num.min(r * length + length / 2, count - size / 2) - size / 2
+        let xs: Vec<f32> = [0.0f32 for _ in 0..size]
+        for i in 0..size { for ch in 0..s.channels { xs[i] += s.samples[(from + i) * s.channels + ch] * window[i] / s.channels.to_f32() } }
+        fft.forward(xs, mut bins)
+        // A sine of level 1 has a quarter of the window's length there.
+        let heard = [dsp.decibels(bins.size(k) * 4.0 / size.to_f32()) for k in 0..=size / 2]
+        let now = if levels.all({ x => x < -110.0 }) { "silence" } else { "$sides dB${tones(heard, s.rate.to_f32() / size.to_f32())}" }
+        if now == last { continue }
+        out.push("  from ${vst.fixed((r * length).to_f64() / s.rate.to_f64(), 2)} s: $now")
+        last = now
+    }
+    out
+}
+priv fn tenths(x: f32) -> str { vst.fixed(x.to_f64(), 1) }
+/// Of a sine it's 3 dB below its peak.
+priv fn loudness(s: Sound, channel: u64, from: u64, length: u64) -> f32 {
+    let sum: f64 = 0.0
+    for i in from..from + length { let x = s.samples[i * s.channels + channel].to_f64(); sum += x * x }
+    dsp.decibels((sum / length.to_f64()).sqrt().to_f32())
+}
+/// The five loudest peaks from low to high, without what is 50 dB below the first.
+priv fn tones(heard: [f32], step: f32) -> str {
+    let peaks: Vec<(u64, f32)> = []
+    for k in 2..heard.len() - 2 { if heard[k] > heard[k - 1] && heard[k] >= heard[k + 1] && heard[k] > heard[k - 2] && heard[k] > heard[k + 2] && heard[k] > -90.0 { peaks.push((k, heard[k])) } }
+    peaks.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+    if peaks.is_empty() { return "" }
+    let most = peaks[0].1
+    let best = [p for p in peaks[..std.num.min(peaks.len(), 5)] if p.1 > most - 50.0]
+    best.sort_by { a, b => a.0.cmp(b.0) }
+    let said: Vec<str> = []
+    for (k, level) in best {
+        // Between the bins, where the parabola through three of them is highest.
+        let (a, c) = (heard[k - 1], heard[k + 1])
+        let off = 0.5 * (a - c) / (a - 2.0 * level + c)
+        said.push("${vst.fixed(((k.to_f32() + off) * step).to_f64(), 1)} Hz ${tenths(level - 0.25 * (a - c) * off)}")
+    }
+    ". Loudest: ${std.text.join(said, ", ")}"
+}
+
+test "a sound is described by its tones" {
+    let s = Sound { rate: 48_000, channels: 1, samples: [0.5 * dsp.sine((i.to_f32() * 750.0 / 48_000.0) % 1.0) + 0.05 * dsp.sine((i.to_f32() * 3000.0 / 48_000.0) % 1.0) for i in 0..12_000] }
+    assert described(s) == ["  from 0.00 s: -9.0 dB. Loudest: 750.0 Hz -6.0, 3000.0 Hz -26.0"]
+}
