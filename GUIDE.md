@@ -54,7 +54,7 @@ impl panel.Panel for Face { fn new() -> Self { Face {} } }
 
 | Field | Control |
 |---|---|
-| `type X = f32 where self >= A && self <= B` | a range, with `@vst.Params(default: "...")` |
+| `type X = f32 where self >= A && self <= B` | a range, with `@vst.Params(default: "...")`: the compiler takes `x: X = X(0.5)` for whole numbers only |
 | `type X = u32 where self >= A && self <= B`, or `i32` | whole steps, `count: X = X(3)`, or `@vst.Params(default: "-3 st")` for a unit |
 | `bool` | a switch, `on: bool = true` |
 | an enum with `@derive(Copy, vst.Choice)` | a list, `mode: Mode = .Warm`. `@vst.Choice(name: "1/8 D")` on a value names it |
@@ -167,7 +167,7 @@ What made the difference, most important first:
 5. **In your own `simd` code,** avoid `.to_i32()`, `.floor()` and `if` per lane. `dsp.wide.pick(a < b, x, y)` chooses without a branch, and `a.fma(b, c)` does `a * b + c` in one step.
 6. **Make every buffer in `new`, and change it in place.** `check` refuses a plugin that allocates later. `let held = plugin.held[ch]` is free to read from, but changing `held` copies all of it: pass `mut plugin.held[ch]` to a function instead.
 
-`mise run speed NAME` measures, also in silence. `mise run profile NAME` shows which of your lines the time goes to. Measure first: in that FM synth 61 % was one line.
+`mise run speed NAME` measures, also in silence, and the window while it plays. `mise run profile NAME` shows which of your lines the time goes to. Measure first: in that FM synth 61 % was one line.
 
 ## What is proved
 
@@ -217,6 +217,10 @@ Build your own from `ui.canvas`. Between `ui.clip(rect)` and `ui.unclip()` nothi
 ```blood
 if ui.drag("threshold", graph) is .Some(d) { ui.change(Params.Id.Threshold, d, d.x * 60.0 - 60.0) }
 ```
+
+The drag also has `d.at`, the place on the panel, and `d.twice` for a double click, and `ui.mouse()` is where the mouse is when nothing is dragged. Whoever asks first gets a press, so for a background with controls on top of it use `ui.drag_behind(name, rect)`: it gets what nothing else took, wherever in `draw` you ask.
+
+For what no shape can draw, make the pixels yourself: `ui.canvas.image(rect, pixels, width, height)` stretches them over `rect`, and `ui.canvas.pixels_in(rect)` says how many it has. A shaded scene can be made at half of that and will look fine. `panel.eight_pixels(red, green, blue)` packs what `simd` code worked out. All of it runs on one core, on the thread that the host draws its own windows with, so keep the picture in the panel's struct and make it again only when something in it changed. `mise run speed` says how long a drawing takes while the plugin plays, and `mise run profile NAME window` where that goes.
 
 `ui.params<Params>()` has all the settings as the plugin sees them, and `ui.rate()` the sample rate, so a filter's curve can be drawn with the code that filters.
 

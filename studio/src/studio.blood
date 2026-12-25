@@ -26,7 +26,7 @@ pub fn run<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>() -> u8 
         else if args[0] == "speed" { speed<T, P, F>(rest)? }
         else if args[0] == "draw" {
             let asked = read_args<T, P>(rest, true)?
-            say("${drawing<P, F>(asked, world_of<T, P>(asked)?)} ms")
+            say("${drawing<T, P, F>(asked, world_of<T, P>(asked)?).0} ms")
         }
         else if args[0] == "render" { render<T, P>(rest)? }
         else if args[0] == "look" { look<T, P, F>(rest)? }
@@ -550,26 +550,35 @@ priv fn speed<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>(args:
     if (std.num.parse_f64(closed) ?? 0.0) < (std.num.parse_f64(open) ?? 0.0) * 0.9 { say("the same with the window closed: $closed %") }
     let (usual, _) = timed<T, P>(512, asked, world, instrument, notes, false, true)
     say("silence: $usual % of one core")
-    say("drawing the window: ${drawing<P, F>(asked, world)} ms, up to 60 times a second while something in it moves")
+    let (drawn, slowest) = drawing<T, P, F>(asked, world)
+    say("drawing the window while it plays: $drawn ms, the slowest $slowest ms, up to 60 times a second")
 }
-priv fn drawing<P: vst.Params, F: panel.Panel>(asked: Asked, world: World) -> str needs { std.sys.Clock } {
+/// The average and the slowest of 100 drawings in milliseconds, a sixtieth of a second of sound apart, so
+/// that the meters move as they do in a host.
+priv fn drawing<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>(asked: Asked, world: World) -> (str, str) needs { std.sys.Clock } {
     let size = panel.Panel.size<F>()
-    let ui = panel.Ui.new(vst.Params.specs<P>(), size, size.width.to_u64(), size.height.to_u64())
-    for i in 0..asked.normal.len() { ui.sync(i, asked.normal[i]) }
-    ui.sync_kept(vst.Kept { count: world.kept.len() }, world.kept)
+    let info = vst.Plugin.info<T>()
+    let instrument = info.role == .Instrument
     let slots = world.slots()
-    ui.sync_sounds(slots.len())
-    for i in 0..slots.len() { ui.sync_sound(i, slots[i].path, slots[i].state, slots[i].picture) }
-    let face = panel.Panel.new<F>()
-    let total: u64 = 0
-    for n in 0..110 {
-        let start = std.sys.Clock.now()
-        ui.beat()
-        panel.frame(mut face, mut ui)
-        let _ = ui.end_frame()
-        if n >= 10 { total += std.sys.Clock.now() - start }
+    let film = panel.Film.new<F>(vst.Params.specs<P>(), slots, [r.name.clone() for r in vst.ready_presets<T, P>()], asked.preset, 1)
+    let d = deck_in<T, P>(vst.Setup { rate: 48000.0, max_frames: 800, channels: 2 }, asked.normal, asked.tempo, world.clone())
+    if instrument || info.takes_notes {
+        let notes: Vec<u8> = if asked.quiet { [] } else if asked.notes.len() > 0 { asked.notes.clone() } else { [48u8, 55, 60, 63, 67, 70, 74, 79] }
+        for n in notes { d.stage.push(0, .Event { event: .NoteOn { note: n, velocity: asked.velocity, channel: 0, id: -1 } }) }
     }
-    vst.fixed(total.to_f64() / 100.0 / 1.0e6, 1)
+    let (total, worst) = (0u64, 0u64)
+    for n in 0..110 {
+        for ch in 0..2 {
+            let xs = d.stage.whole(ch, 800)
+            for i in 0..800 { xs[i] = if instrument { 0.0 } else { vst.noise(n * 800 + i + ch * 7) } }
+        }
+        d.play(800)
+        let start = std.sys.Clock.now()
+        film.frame(d.normal, info.keeps, d.stage.kept(), d.stage.meters(), d.stage.transport())
+        let took = std.sys.Clock.now() - start
+        if n >= 10 { total += took; worst = std.num.max(worst, took) }
+    }
+    (vst.fixed(total.to_f64() / 100.0 / 1.0e6, 1), vst.fixed(worst.to_f64() / 1.0e6, 1))
 }
 /// The average and the slowest block over ten seconds, after a second of sound if it's silence
 /// that is being measured.

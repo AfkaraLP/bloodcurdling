@@ -32,6 +32,9 @@ pub fn hints(text: str) -> str {
         let it = m.groups[1].clone()
         out.push("\n\nHint: a `let` took a buffer out of `$it` and something then changed it, as in `let past = $it.past; past[i] = x`. Change it where it is, `$it.past[i] = x`, or hand it to a function as `mut $it.past`.")
     }
+    if text.contains("cannot prove this literal satisfies the field's refinement") {
+        out.push("\n\nHint: the compiler can't check where a range of `f32` starts when it's written `x: Place = Place(0.0)`, as it can for whole numbers. Write it above the field, with its unit if it has one:\n    @vst.Params(default: \"0\")\n    x: Place")
+    }
     out
 }
 
@@ -106,4 +109,5 @@ test "a forgotten derive is named" {
     assert (missing("no impl of `vst.Params` for `gain.Params`") is .Some(t) && t.starts_with("`Params` needs"))
     assert missing("something else") is .None
     assert hints("`mut` parameter `s` is left moved-out").contains("`s.past[i] = x`") && hints("fine") == ""
+    assert hints("rejected type_mismatch: expected `a.Place`, found `f32`; the checker cannot prove this literal satisfies the field's refinement (a.Params)").contains("@vst.Params(default: \"0\")")
 }

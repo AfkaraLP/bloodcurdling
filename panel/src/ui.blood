@@ -37,9 +37,11 @@ pub fn light(accent: u32) -> Theme {
 pub enum Align { Left, Center, Right }
 
 /// A drag that is going on. `x` and `y` are where the mouse is in the rectangle, from 0 to 1, with
-/// `y` going up.
+/// `y` going up, and `at` is where it is on the panel, also outside of the rectangle.
 @derive(Copy)
-pub struct Drag { pub x: f32, pub y: f32, pub started: bool, pub ended: bool }
+pub struct Drag { pub x: f32, pub y: f32, pub started: bool, pub ended: bool, pub at: Point
+    /// Whether it starts with the second press of a double click. Only true together with `started`.
+    pub twice: bool }
 
 @derive(Copy)
 priv struct Mouse {
@@ -55,6 +57,10 @@ priv struct Mouse {
     press_at: Point = Point { x: -1.0, y: -1.0 }
     /// The frame of the last press, to tell a double click.
     press_frame: u64 = 0
+    /// Whether nothing took the press of the frame before, and whether it was the second of a double click:
+    /// see [[Ui.drag_behind]].
+    free: bool = false
+    free_twice: bool = false
 }
 
 priv struct Typing { index: u64, text: str }
@@ -176,6 +182,10 @@ pub fn Ui.end_frame(mut ui: Ui) -> Vec<Edit> {
     // A control that disappears in the middle of its drag can't say that it's over.
     if ui.held != 0 && !ui.held_drawn { ui.held = 0 }
     if ui.mouse.released { ui.held = 0 }
+    // A press that nothing took is there for what lies behind, on the next frame.
+    ui.mouse.free = ui.mouse.pressed && ui.held == 0 && !ui.is_covered()
+    ui.mouse.free_twice = ui.mouse.free && ui.mouse.twice
+    if ui.mouse.free { ui.moving = true }
     // A stroke that has gone on to other parameters is done with these.
     let open = std.mem.take(mut ui.open)
     for (index, moved) in open { if moved && ui.held != 0 { ui.open.push((index, false)) } else { ui.edits.push(.End { index }) } }
@@ -325,6 +335,9 @@ pub fn Ui.normal_at(ui: Ui, index: u64) -> f32 { ui.normal[index].to_f32() }
 priv fn Ui.is_covered(ui: Ui) -> bool { ui.menu is .Some(_) || ui.browser is .Some(_) }
 /// Whether the mouse is over `r`, with nothing being dragged.
 pub fn Ui.hovered(ui: Ui, r: Rect) -> bool { ui.held == 0 && !ui.is_covered() && r.contains(ui.mouse.at) }
+/// Where the mouse is on the panel, for what follows it around, or `None` if it's somewhere else or a list
+/// lies over the panel. In a drag, use [[Drag]]`.at`.
+pub fn Ui.mouse(ui: Ui) -> Option<Point> { if !ui.is_covered() && ui.area().contains(ui.mouse.at) { .Some(ui.mouse.at) } else { .None } }
 /// How many notches the wheel turned over `r` since the last frame: up is above 0, and 0 is not at
 /// all. For what isn't a knob, such as the width of a point on a graph:
 ///
@@ -352,6 +365,25 @@ pub fn Ui.drag_nth(mut ui: Ui, name: str, n: u64, r: Rect) -> Option<Drag> { ui.
 /// that moves over a graph.
 pub fn Ui.drag_within(mut ui: Ui, name: str, handle: Rect, area: Rect) -> Option<Drag> { ui.drag_over(name_key(name), handle, area) }
 pub fn Ui.drag_within_nth(mut ui: Ui, name: str, n: u64, handle: Rect, area: Rect) -> Option<Drag> { ui.drag_over(name_key(name).wrapping_add(n), handle, area) }
+/// A drag that only starts where nothing else took the press, wherever in `draw` that is drawn: for a
+/// background to play on or turn, with knobs, menus and handles over it.
+///
+/// ```blood
+/// if ui.drag_behind("room", ui.area()) is .Some(d) { panel.turn_to(d.at) }
+/// ui.canvas.image(ui.area(), panel.picture, 450, 310)
+/// ui.presets(corner)
+/// ```
+///
+/// It starts a frame after the press, once everything has had a chance to take it.
+pub fn Ui.drag_behind(mut ui: Ui, name: str, r: Rect) -> Option<Drag> {
+    let me = name_key(name)
+    if ui.held == me { return ui.drag_over(me, r, r) }
+    if !ui.mouse.free || ui.held != 0 || ui.is_covered() || !r.contains(ui.mouse.press_at) { return .None }
+    ui.mouse.free = false
+    ui.held = me
+    let .Some(d) = ui.drag_over(me, r, r) else { return .None }
+    .Some(Drag { started: true, twice: ui.mouse.free_twice, ..d })
+}
 /// Whether `r` was just clicked.
 pub fn Ui.clicked(mut ui: Ui, name: str, r: Rect) -> bool { if ui.drag(name, r) is .Some(d) { d.started } else { false } }
 pub fn Ui.clicked_nth(mut ui: Ui, name: str, n: u64, r: Rect) -> bool { if ui.drag_nth(name, n, r) is .Some(d) { d.started } else { false } }
@@ -375,7 +407,7 @@ priv fn Ui.drag_over(mut ui: Ui, me: u64, handle: Rect, r: Rect) -> Option<Drag>
     let p = ui.mouse.at
     .Some(Drag {
         x: ((p.x - r.x) / r.width.max(1.0)).clamp(0.0, 1.0), y: (1.0 - (p.y - r.y) / r.height.max(1.0)).clamp(0.0, 1.0)
-        started, ended: ui.mouse.released
+        started, ended: ui.mouse.released, at: p, twice: started && ui.mouse.twice
     })
 }
 
@@ -619,7 +651,8 @@ pub fn Ui.draw_menu(mut ui: Ui) {
         ui.text(row.inset(6.0), fit(label, row.width - 12.0), .Left, if i == now { theme.accent } else { theme.text }, label)
         if hot && ui.mouse.pressed { if ours { ui.pick_preset(i) } else { ui.set_at(m.index, i.to_f32()) } }
     }
-    if ui.mouse.pressed { ui.menu = .None }
+    // The press was for the list, also beside it.
+    if ui.mouse.pressed { ui.menu = .None; ui.mouse.pressed = false }
 }
 
 /// Whichever of the above suits the parameter.
