@@ -7,6 +7,8 @@ pub struct Board {
     priv meters: Vec<std.sync.Atomic<u64>>
     /// 1 for a meter somebody has looked at since the audio thread last asked.
     priv seen: Vec<std.sync.Atomic<u64>>
+    priv marks: Vec<std.sync.Atomic<u64>>
+    priv marked: std.sync.Atomic<u64>
     priv tail: std.sync.Atomic<u64>
     /// In frames, after the last block.
     priv late: std.sync.Atomic<u64>
@@ -58,6 +60,8 @@ pub fn Board.keeping(specs: [ParamSpec], k: Kept, first: [f32], sounds: u64, mov
         values: Vec.zeroed_atomic_u64(specs.len())
         meters: Vec.zeroed_atomic_u64(METERS)
         seen: Vec.zeroed_atomic_u64(METERS)
+        marks: Vec.zeroed_atomic_u64(MARKS * 8)
+        marked: std.sync.Atomic.new(0)
         tail: std.sync.Atomic.new(0)
         late: std.sync.Atomic.new(0)
         metered: std.sync.Atomic.new(0)
@@ -110,6 +114,32 @@ pub fn Board.meter(b: Board, index: u64) -> f32 {
 pub fn Board.take_seen(b: Board, index: u64) -> bool {
     let seen = b.seen.view_of()
     seen[index].load(.Relaxed) == 1 && seen[index].swap(0, .Relaxed) == 1
+}
+/// Adds marks for the window, over the oldest ones. Only the audio thread does.
+pub fn Board.put_marks(b: Board, marks: [[f32; 8]]) {
+    if marks.is_empty() { return }
+    let cells = b.marks.view_of()
+    let n = b.marked.load(.Relaxed)
+    for i in 0..marks.len() { for k in 0..8 { cells[(n + i) % MARKS * 8 + k].store(marks[i][k].to_bits().to_u64(), .Relaxed) } }
+    b.marked.store(n + marks.len(), .Release)
+}
+/// How many marks there have been.
+pub fn Board.marked(b: Board) -> u64 { b.marked.load(.Acquire) }
+/// The marks from number `from` on that are still there.
+pub fn Board.marks_since(b: Board, from: u64) -> Vec<[f32; 8]> {
+    let end = b.marked()
+    let first = std.num.max(from, end.saturating_sub(MARKS))
+    if first >= end { return [] }
+    let cells = b.marks.view_of()
+    let out: Vec<[f32; 8]> = []
+    for n in first..end {
+        let mark: [f32; 8] = [0.0; 8]
+        for k in 0..8 { mark[k] = std.f32.from_bits(cells[n % MARKS * 8 + k].load(.Relaxed).to_u32()) }
+        out.push(mark)
+    }
+    // Some may have been written over in the meantime.
+    let gone = b.marked().saturating_sub(MARKS)
+    [out[i] for i in 0..out.len() if first + i >= gone]
 }
 /// In frames. See [[Tail.frames]].
 pub fn Board.tail(b: Board) -> u32 { b.tail.load(.Relaxed).to_u32() }

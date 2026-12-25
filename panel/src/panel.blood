@@ -67,11 +67,12 @@ pub fn Film.new<P: Panel>(specs: [vst.ParamSpec], sounds: [Slot], presets: [str]
     ui.sync_presets([p.clone() for p in presets], preset)
     Film { face: Panel.new<P>(), ui }
 }
-/// Draws it with these normalized parameter values, kept numbers and meters.
-pub fn Film.frame<P: Panel>(mut f: Film<P>, normal: [f64], limits: vst.Kept, kept: [f32], meters: [f32], transport: vst.Transport) {
+/// Draws it with these normalized parameter values, kept numbers, meters and marks.
+pub fn Film.frame<P: Panel>(mut f: Film<P>, normal: [f64], limits: vst.Kept, kept: [f32], meters: [f32], marks: [[f32; 8]], transport: vst.Transport) {
     for i in 0..normal.len() { f.ui.sync(i, normal[i]) }
     for i in 0..meters.len() { f.ui.sync_meter(i, meters[i]) }
     f.ui.sync_kept(limits, [x for x in kept])
+    f.ui.sync_marks(marks)
     f.ui.sync_transport(transport)
     f.ui.beat()
     frame(mut f.face, mut f.ui)

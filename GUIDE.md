@@ -95,7 +95,7 @@ A misspelled name or a value out of range is refused by the compiler. `keeps: [.
 
 ### Notes, sidechain, meters, tempo
 
-- `role: .Instrument` in `Info`, or `takes_notes: true` for an effect. `vst.Voices` handles polyphony, the pedal, stealing, and mono with legato (`limit(1)`): implement `vst.Voice`, as `new my_synth instrument` shows.
+- `role: .Instrument` in `Info`, or `takes_notes: true` for an effect. `vst.Voices` handles polyphony, the pedal, stealing, and mono with legato (`limit(1)`): implement `vst.Voice`, as `new my_synth instrument` shows. An instrument's block starts out silent, so add to it with `io.add`, or return early.
 - `bends_notes: true` lets every held note bend on its own, for MPE keyboards and bends drawn on notes. `vst.Voice` gets them in `bend(lane, semitones)`, and `event` as `.NoteBend`.
 - `controllers: true` hears every MIDI controller with its channel, as `Event.Controller { number, amount, channel }`: knobs on a keyboard, or a bend for each channel (number 129). Without it there are the wheel, breath, expression, pedal, pressure and bend, from any channel.
 - `sidechain: true`, then `io.side(channel)`.
@@ -111,6 +111,7 @@ A misspelled name or a value out of range is refused by the compiler. `keeps: [.
 
   `always: true` keeps it going while the song is stopped, for an arpeggiator. For rows that each have their own rate, answer `grids(plugin, index)` instead: `.Step { number, grid }` says which row it was.
 - `io.peak(Meter.Level, x)` shows the largest value since the window last looked, `io.dip` the smallest, `io.meter` simply the last. `Meter` is a `vst.Choice` enum, and `ui.level(Meter.Level)` reads it.
+- `io.mark([pitch, pan, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])` tells the window that something happened, such as a grain that started. A meter only has its latest value, and `ui.marks()` hands out every mark once, in order.
 - `io.is_watched()` says whether the window is open. Skip the spectrum if it isn't.
 - `io.transport()` has the tempo and song position, and `io.transport().seconds(p.time.beats())` turns a `vst.Length` into a time.
 
@@ -153,7 +154,7 @@ fn kept_at_first(index: u64) -> f32 { dsp.sine(index.to_f32() / 256.0) }
 - The window does the same with `ui.kept(i)` and `ui.keep(i, x)`.
 - `Event.Kept { first, count }` arrives before the first sound, and at the start of a block when the window or a session changed some, all of them between those places. The sound waits for what you do there. If it's more than a little, call `io.prepare(0)` and do it in `prepare`, which sees the numbers too.
 
-There can be 262,144 of them, five seconds of mono sound.
+There can be 1,048,576 of them, ten seconds of stereo sound.
 
 ### Sound
 
@@ -229,7 +230,7 @@ if ui.drag("threshold", graph) is .Some(d) { ui.change(Params.Id.Threshold, d, d
 
 The drag also has `d.at`, the place on the panel, and `d.twice` for a double click, and `ui.mouse()` is where the mouse is when nothing is dragged. Whoever asks first gets a press, so for a background with controls on top of it use `ui.drag_behind(name, rect)`: it gets what nothing else took, wherever in `draw` you ask.
 
-`ui.canvas.line`, `curve`, `area` (all that is below a curve), `disc`, `arc` and the rest are in `mise run api panel`. For what no shape can draw, make the pixels yourself: `ui.canvas.image(rect, pixels, width, height)` stretches them over `rect`, and `ui.canvas.pixels_in(rect)` says how many it has. A shaded scene can be made at half of that and will look fine. `panel.eight_pixels(red, green, blue)` packs what `simd` code worked out. All of it runs on one core, on the thread that the host draws its own windows with, so keep the picture in the panel's struct and make it again only when something in it changed. `mise run speed` says how long a drawing takes while the plugin plays, and `mise run profile NAME window` where that goes.
+`ui.canvas.line`, `curve`, `area` (all that is below a curve), `glow` (light that adds up), `disc`, `arc` and the rest are in `mise run api panel`. For what no shape can draw, make the pixels yourself: `ui.canvas.image(rect, pixels, width, height)` stretches them over `rect`, and `ui.canvas.pixels_in(rect)` says how many it has. A shaded scene can be made at half of that and will look fine. `panel.eight_pixels(red, green, blue)` packs what `simd` code worked out. All of it runs on one core, on the thread that the host draws its own windows with, so keep the picture in the panel's struct and make it again only when something in it changed. `mise run speed` says how long a drawing takes while the plugin plays, and `mise run profile NAME window` where that goes.
 
 `ui.params<Params>()` has all the settings as the plugin sees them, and `ui.rate()` the sample rate, so a filter's curve can be drawn with the code that filters.
 

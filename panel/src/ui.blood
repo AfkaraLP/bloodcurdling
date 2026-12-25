@@ -106,6 +106,7 @@ pub struct Ui {
     priv specs: Vec<vst.ParamSpec>
     priv normal: Vec<f64>
     priv meters: Vec<f32>
+    priv marks: Vec<[f32; 8]>
     /// What the plugin keeps.
     priv limits: vst.Kept
     priv kept: Vec<f32>
@@ -131,7 +132,7 @@ pub fn Ui.new(specs: [vst.ParamSpec], size: Size, width: u64, height: u64) -> Ui
         held: 0, held_drawn: false, open: [], keys: [], menu: .None, transport: vst.Transport {}, reads_transport: false, rate: 48000.0, labels: [.None for _ in 0..specs.len()], tight: [false for _ in 0..specs.len()], travel: 0.0, frame: 0, moving: false
         specs: [s.clone() for s in specs]
         normal: [s.normal(s.default) for s in specs]
-        meters: Vec.filled(vst.METERS, 0.0)
+        meters: Vec.filled(vst.METERS, 0.0), marks: []
         limits: vst.keeps_nothing(), kept: []
         edits: [], slots: [], browser: .None, typing: .None, presets: [], preset: 0, picked: .None, last_folder: "", chosen: []
     }
@@ -175,6 +176,7 @@ pub fn Ui.resize(mut ui: Ui, width: u64, height: u64) { ui.canvas = Canvas.new(w
 pub fn Ui.sync(mut ui: Ui, index: u64, normal: f64) { ui.normal[index] = normal }
 pub fn Ui.sync_meter(mut ui: Ui, index: u64, value: f32) { ui.meters[index] = value }
 pub fn Ui.sync_rate(mut ui: Ui, rate: f32) { ui.rate = rate }
+pub fn Ui.sync_marks(mut ui: Ui, marks: [[f32; 8]]) { for m in marks { ui.marks.push(m) } }
 pub fn Ui.sync_transport(mut ui: Ui, t: vst.Transport) { ui.transport = t }
 /// What the plugin keeps, and between which limits.
 pub fn Ui.sync_kept(mut ui: Ui, limits: vst.Kept, values: Vec<f32>) {
@@ -202,6 +204,7 @@ pub fn Ui.end_frame(mut ui: Ui) -> Vec<Edit> {
     for (index, moved) in open { if moved && ui.held != 0 { ui.open.push((index, false)) } else { ui.edits.push(.End { index }) } }
     let keys = std.mem.take(mut ui.keys)
     for (note, down) in keys { if down { ui.keys.push((note, false)); ui.moving = true } else { ui.edits.push(.Release { note }) } }
+    ui.marks.clear()
     ui.mouse.pressed = false
     ui.mouse.released = false
     ui.mouse.twice = false
@@ -274,6 +277,13 @@ pub fn Ui.level_along(ui: Ui, first: u64, count: u64, x: f32) -> f32 requires co
     let (a, b) = (ui.level_at(first + i), ui.level_at(first + std.num.min(i + 1, count - 1)))
     a + (b - a) * (at - i.to_f32())
 }
+/// What the plugin marked since the last drawing, oldest first: see [[vst.Block.mark]]. Each comes once,
+/// so keep what goes on for longer in the panel's struct, and call [[Ui.animate]] while it moves.
+///
+/// ```blood
+/// for m in ui.marks() { face.sparks.push(Spark { born: ui.time(), pitch: m[0] }) }
+/// ```
+pub fn Ui.marks(ui: Ui) -> Vec<[f32; 8]> { ui.marks.clone() }
 pub fn Ui.level_at(ui: Ui, index: u64) -> f32 { ui.meters[index] }
 /// The sample rate the plugin plays at, for drawing what a filter does.
 pub fn Ui.rate(ui: Ui) -> f32 { ui.rate }

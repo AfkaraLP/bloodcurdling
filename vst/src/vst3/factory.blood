@@ -137,7 +137,13 @@ priv fn info_at(f: Face, index: i32) -> Option<(vst.Info, str)> needs { std.Unsa
     with_factory<Option<(vst.Info, str)>>(f) { x => if i < x.classes.len() { .Some((x.classes[i].info.clone(), "${x.classes[i].info.name}${x.classes[i].caveat}")) } else { .None } } ?? .None
 }
 priv fn category(info: vst.Info) -> str {
-    if info.category != "" { info.category.clone() } else if info.role is .Effect { "Fx" } else { "Instrument|Synth" }
+    let kind = if info.role is .Effect { "Fx" } else { "Instrument" }
+    if info.category.contains(kind) { info.category.clone() } else if info.category != "" { "$kind|${info.category}" } else if info.role is .Effect { kind } else { "Instrument|Synth" }
+}
+test "an instrument stays one in any category" {
+    let of = vst.Info { name: "", vendor: "", role: .Instrument }
+    assert category(vst.Info { category: "Drum", ..of.clone() }) == "Instrument|Drum" && category(of) == "Instrument|Synth"
+    assert category(vst.Info { name: "", vendor: "", category: "Fx|Dynamics" }) == "Fx|Dynamics"
 }
 /// The start all three class structs share: id, how many may exist, and the kind of class.
 priv fn poke_class(out: u64, info: vst.Info) needs { std.Unsafe } {

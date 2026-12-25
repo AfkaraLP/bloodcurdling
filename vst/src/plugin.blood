@@ -17,8 +17,7 @@ pub struct Info {
     pub url: str = ""
     pub email: str = ""
     pub role: Role = .Effect
-    /// Where hosts file it, such as `"Fx|Dynamics"` or `"Instrument|Synth"`. Empty picks `Fx` or
-    /// `Instrument|Synth`.
+    /// Where hosts file it among effects or instruments, such as `"Dynamics"` or `"Drum"`.
     pub category: str = ""
     /// Adds a second stereo input that other tracks can feed. Read it with [[Block.side]].
     pub sidechain: bool = false

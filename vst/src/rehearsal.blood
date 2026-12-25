@@ -13,7 +13,7 @@ namespace vst
 /// ```
 ///
 /// `blood test NAME` runs a plugin's tests.
-pub struct Rehearsal<T, P> { priv engine: Engine<T, P>, priv stage: Stage, priv specs: Vec<ParamSpec>, priv transport: Transport, priv rate: f64, priv channels: u64, priv sent: Vec<Sent>, priv size: u64, priv setup: Setup, priv normal: Vec<f64>, priv files: Vec<Option<Sound>>, priv loops: Option<(f64, f64)>, priv since: u64 }
+pub struct Rehearsal<T, P> { priv engine: Engine<T, P>, priv stage: Stage, priv specs: Vec<ParamSpec>, priv transport: Transport, priv rate: f64, priv channels: u64, priv sent: Vec<Sent>, priv marks: Vec<[f32; 8]>, priv size: u64, priv setup: Setup, priv normal: Vec<f64>, priv files: Vec<Option<Sound>>, priv loops: Option<(f64, f64)>, priv since: u64 }
 
 priv const STEP: u64 = 256
 
@@ -27,7 +27,7 @@ pub fn Rehearsal.in_blocks<T: Plugin<P> + Prove, P: Params>(rate: f32, channels:
     let engine = Engine.start<T, P>(setup, normal)
     let stage = Stage.new(setup, engine.latency().to_u64(), false).keeping(Plugin.info<T>().keeps, first_kept<T, P>()).sounding(first_sounds<T, P>(setup, normal))
     let files: Vec<Option<Sound>> = [.None for _ in 0..stage.sounds()]
-    Rehearsal { engine, stage, specs, transport: Transport { playing: true }, rate: rate.to_f64(), channels, sent: [], size, setup, normal, files, loops: .None, since: 0 }
+    Rehearsal { engine, stage, specs, transport: Transport { playing: true }, rate: rate.to_f64(), channels, sent: [], marks: [], size, setup, normal, files, loops: .None, since: 0 }
 }
 /// What the host is told: how many frames late the sound is, and how long it goes on.
 pub fn Rehearsal.latency<T: Plugin<P> + Prove, P: Params>(r: Rehearsal<T, P>) -> u32 { r.engine.latency() }
@@ -78,6 +78,7 @@ pub fn Rehearsal.play_with_side<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsa
     for i in 0..METERS { r.stage.forget_meter(i) }
     let out: Vec<Vec<f32>> = [Vec.with_capacity(frames) for _ in 0..r.channels]
     r.sent.clear()
+    r.marks.clear()
     let at: u64 = 0
     while at < frames {
         let n = std.num.min(frames - at, r.size)
@@ -106,6 +107,7 @@ pub fn Rehearsal.play_with_side<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsa
             let ys = r.stage.whole(ch, n)
             for i in 0..n { out[ch].push(ys[i]) }
         }
+        for m in r.stage.marks() { r.marks.push(m) }
         for s in r.stage.sent() { r.sent.push(Sent { frame: at + s.frame, event: s.event }) }
         if r.transport.playing {
             r.transport.beat += n.to_f64() * per_frame
@@ -119,6 +121,8 @@ pub fn Rehearsal.play_with_side<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsa
 }
 /// The notes the last [[Rehearsal.play]] sent.
 pub fn Rehearsal.sent<T: Plugin<P> + Prove, P: Params>(r: Rehearsal<T, P>) -> Vec<Sent> { [s for s in r.sent] }
+/// What the last [[Rehearsal.play]] marked for the window: see [[Block.mark]].
+pub fn Rehearsal.marks<T: Plugin<P> + Prove, P: Params>(r: Rehearsal<T, P>) -> Vec<[f32; 8]> { r.marks.clone() }
 /// A meter. For [[Block.peak]] and [[Block.dip]], over the whole of the last [[Rehearsal.play]].
 pub fn Rehearsal.meter<T: Plugin<P> + Prove, P: Params, M: Choice>(r: Rehearsal<T, P>, meter: M) -> f32 { r.meter_at(Choice.index(meter)) }
 pub fn Rehearsal.meter_at<T: Plugin<P> + Prove, P: Params>(r: Rehearsal<T, P>, index: u64) -> f32 { if index < r.stage.meters().len() { r.stage.meters()[index] } else { 0.0 } }

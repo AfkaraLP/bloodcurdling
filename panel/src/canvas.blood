@@ -5,7 +5,7 @@
 /// pixels a point is, and nothing drawn on it has to.
 namespace panel
 
-/// A color and how much of it: `hex(0xFF8800).fade(0.5)`.
+/// A color and how much of it: `hex(0xFF8800).fade(0.5)`. Red, green and blue go from 0 to 255.
 @derive(Copy)
 pub struct Color { red: f32, green: f32, blue: f32, pub alpha: f32 }
 
@@ -270,6 +270,36 @@ pub fn Canvas.disc(mut c: Canvas, at: Point, radius: f32, color: Color) {
     let (cx, cy, r) = (c.left + at.x * k, c.top + at.y * k, radius * k)
     let s = c.span(cx - r, cy - r, cx + r, cy + r)
     c.ink(s, color) { x, y => r - ((x - cx) * (x - cx) + (y - cy) * (y - cy)).sqrt() }
+}
+
+/// Light that is brightest in the middle and gone at `radius`. It adds to what is there instead of covering
+/// it, so where many lie over each other it gets brighter, and in the end white.
+pub fn Canvas.glow(mut c: Canvas, at: Point, radius: f32, color: Color) {
+    let k = c.scale
+    let (cx, cy, r) = (c.left + at.x * k, c.top + at.y * k, radius * k)
+    if !(r > 0.0) { return }
+    let s = c.span(cx - r, cy - r, cx + r, cy + r)
+    let strong = color.alpha.max(0.0)
+    let (red, green, blue, part) = (color.red * strong, color.green * strong, color.blue * strong, 1.0 / (r * r))
+    let steps = std.simd.f32x8.from_array([0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5])
+    for y in s.y0..s.y1 {
+        let dy = y.to_f32() + 0.5 - cy
+        let x = s.x0
+        while x < s.x1 {
+            let n = std.num.min(s.x1 - x, 8)
+            let row = c.pixels.items.slice_mut(y * c.width + x, y * c.width + x + n)
+            let old: [u32; 8] = [0; 8]
+            for i in 0..n { old[i] = row[i] }
+            let was = std.simd.u32x8.from_array(old)
+            let dx = steps + (x.to_f32() - cx)
+            let near = (std.simd.f32x8.splat(1.0) - (dx * dx + dy * dy) * part).max(std.simd.f32x8.splat(0.0))
+            let light = near * near * near
+            let byte = std.simd.u32x8.splat(255)
+            let new = eight_pixels(std.simd.u32x8.to_f32((was >> 16) & byte) + light * red, std.simd.u32x8.to_f32((was >> 8) & byte) + light * green, std.simd.u32x8.to_f32(was & byte) + light * blue).to_array()
+            for i in 0..n { row[i] = new[i] }
+            x += n
+        }
+    }
 }
 
 /// Part of a ring, with round ends. Angles are in turns, clockwise from the top: 0.25 is three

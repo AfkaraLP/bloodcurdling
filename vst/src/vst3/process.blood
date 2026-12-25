@@ -252,6 +252,7 @@ priv fn drain(mut s: vst.Stage, a: Audio, d: ProcessData, offset: u64, n: u64, s
         b.set_tail(tail)
         b.set_late(late)
         let _ = b.note_meters()
+        b.put_marks(s.marks())
     }
     a.board.with { b => b.fetch_kept(mut s) }
     a.board.with { b => b.depot.want(s.take_wanted()) }

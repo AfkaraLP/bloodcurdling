@@ -10,6 +10,8 @@ pub struct Window<P> {
     priv dirty: bool
     /// Which of the kept numbers' versions is shown.
     priv version: u64
+    /// The number of the next mark.
+    priv marked: u64
     /// Which of the sounds' versions is shown.
     priv heard: u64
 }
@@ -46,7 +48,7 @@ priv fn open<P: Panel + std.Storable>(parent: vst.Parent, link: vst.Link, width:
     let .Some(s) = move surface.Surface.open(parent, width, height) else { return 0 }
     let specs = [link.spec_at(i) for i in 0..link.count()]
     let ui = Ui.new(specs, Panel.size<P>(), s.width(), s.height())
-    let w = Window<P> { surface: move s, link, face: Panel.new<P>(), ui, version: std.u64.MAX, heard: std.u64.MAX, dirty: true }
+    let w = Window<P> { surface: move s, link, face: Panel.new<P>(), ui, version: std.u64.MAX, marked: link.marks_since(std.u64.MAX).1, heard: std.u64.MAX, dirty: true }
     w.ui.sync_presets(link.presets(), link.preset())
     w.tick()
     std.hot.box_new<Box<Window<P>>>(Box.new(move w))
@@ -98,6 +100,9 @@ priv fn Window.sync<P: Panel>(mut w: Window<P>) {
         if x != w.ui.normal[i] { w.ui.normal[i] = x; w.dirty = true }
     }
     if w.link.read_meters(mut w.ui.meters) { w.dirty = true }
+    let (marks, next) = w.link.marks_since(w.marked)
+    w.marked = next
+    if !marks.is_empty() { w.ui.sync_marks(marks); w.dirty = true }
     let version = w.link.kept_version()
     if version != w.version {
         w.version = version

@@ -236,6 +236,23 @@ priv fn kept_is_kept() -> bool {
 /// What a plugin keeps stays within its limits, reaches it before the next sound, and says what is new.
 priv const KEPT_IS_KEPT: Fact = Fact(kept_is_kept())
 
+test "marks arrive in order, and only the oldest are lost" {
+    let b = vst.Board.new([])
+    let s = vst.Stage.new(vst.Setup { rate: 48000.0, max_frames: 64, channels: 1 }, 0, false)
+    for n in 0..300 { b.put_marks([[n.to_f32(); 8]]) }
+    let some = b.marks_since(298)
+    assert some.len() == 2 && some[0][0] == 298.0 && some[1][7] == 299.0
+    let all = b.marks_since(0)
+    assert all.len() == vst.MARKS && all[0][3] == 44.0 && b.marks_since(300).is_empty()
+    // Nobody is looking.
+    s.watch(false)
+    s.io.mark([1.0; 8])
+    assert s.marks().is_empty()
+    s.watch(true)
+    s.io.mark([1.0; 8])
+    assert s.marks().len() == 1
+}
+
 // Atomics are only there natively, so this can't be a fact.
 test "what a plugin keeps goes through a session, from one audio thread to another" {
     let setup = vst.Setup { rate: 48000.0, max_frames: 64, channels: 1 }

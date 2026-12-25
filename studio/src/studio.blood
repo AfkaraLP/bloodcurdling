@@ -397,7 +397,7 @@ priv fn warn_hung<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() needs { std.sys
 // Playing.
 
 /// The plugin with everything around it, as a host would run it.
-priv struct Deck<T, P> { engine: vst.Engine<T, P>, stage: vst.Stage, setup: vst.Setup, beat: f64, tempo: f64, stopped: bool, world: World, normal: Vec<f64> }
+priv struct Deck<T, P> { engine: vst.Engine<T, P>, stage: vst.Stage, setup: vst.Setup, beat: f64, tempo: f64, stopped: bool, world: World, normal: Vec<f64>, marks: Vec<[f32; 8]> }
 priv fn deck<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(setup: vst.Setup, normal: Vec<f64>, tempo: f64) -> Deck<T, P> {
     deck_in<T, P>(setup, normal, tempo, plain_world<T, P>())
 }
@@ -405,12 +405,13 @@ priv fn deck_in<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(setup: vst.Setup, n
     let engine = vst.Engine.start<T, P>(setup, normal)
     let sounds = [vst.prepared<T, P>(setup, slot, normal, world.kept, world.clone_file(slot)) for slot in 0..world.files.len()]
     let stage = vst.Stage.new(setup, engine.latency().to_u64(), false).keeping(vst.Plugin.info<T>().keeps, world.kept).sounding(move sounds)
-    Deck { engine, stage, setup, beat: 0.0, tempo, stopped: false, world: move world, normal: normal.clone() }
+    Deck { engine, stage, setup, beat: 0.0, tempo, stopped: false, world: move world, normal: normal.clone(), marks: [] }
 }
 priv fn Deck.play<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut d: Deck<T, P>, frames: u64) {
     let per_beat = 60.0 * d.setup.rate.to_f64() / d.tempo
     d.stage.set_transport(vst.Transport { playing: !d.stopped, tempo: d.tempo, beat: d.beat, bar: (d.beat / 4.0).floor() * 4.0, frame: (d.beat * per_beat).to_i64() })
     d.engine.run(mut d.stage, frames)
+    if d.marks.len() < vst.MARKS { for m in d.stage.marks() { d.marks.push(m) } }
     if !d.stopped { d.beat += frames.to_f64() / per_beat }
     // What a host does in the background is done here before the next block.
     let wanted = d.stage.take_wanted()
@@ -584,7 +585,8 @@ priv fn drawing<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>(ask
         }
         d.play(size)
         let start = std.sys.Clock.now()
-        film.frame(d.normal, info.keeps, d.stage.kept(), d.stage.meters(), d.stage.transport())
+        film.frame(d.normal, info.keeps, d.stage.kept(), d.stage.meters(), d.marks, d.stage.transport())
+        d.marks.clear()
         let took = std.sys.Clock.now() - start
         if n >= 10 { total += took; worst = std.num.max(worst, took) }
     }
@@ -656,7 +658,7 @@ priv fn look<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>(args: 
         d.play(512)
         // Some fifty times a second, as in a host. And twice at the end: the first drawing is where a
         // panel says what theme it has.
-        if b % every == 0 || b + 2 >= blocks { film.frame(d.normal, info.keeps, d.stage.kept(), d.stage.meters(), d.stage.transport()) }
+        if b % every == 0 || b + 2 >= blocks { film.frame(d.normal, info.keeps, d.stage.kept(), d.stage.meters(), d.marks, d.stage.transport()); d.marks.clear() }
         // Early, so that what it changes is heard and seen.
         if b == 0 && asked.mouse.len() > 0 {
             for (from, to) in asked.mouse { film.drag(from, to) }

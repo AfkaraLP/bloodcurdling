@@ -23,8 +23,8 @@ pub struct Kept {
     pub low: f32 = -1.0
     pub high: f32 = 1.0
 }
-/// About five seconds of mono sound.
-pub const MOST_KEPT: u64 = 262_144
+/// About ten seconds of stereo sound.
+pub const MOST_KEPT: u64 = 1_048_576
 
 pub fn keeps_nothing() -> Kept { Kept { count: 0 } }
 /// `x` within the limits, whatever it is.

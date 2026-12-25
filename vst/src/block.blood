@@ -85,6 +85,8 @@ pub struct Transport {
 
 /// How many meters a plugin can have.
 pub const METERS: u64 = 512
+/// How many [[Block.mark]]s the window can be behind.
+pub const MARKS: u64 = 256
 /// How many notes a plugin can send in one call from the host.
 priv const SENDS: u64 = 512
 
@@ -121,6 +123,8 @@ pub struct Block {
     priv metered: u64
     /// Which meters hold a peak that the editor hasn't seen yet.
     priv unseen: Vec<bool>
+    /// What was marked in this call, one after the other.
+    priv marks: Vec<[f32; 8]>
     /// In time order, whatever order they were sent in.
     priv sent: Vec<Sent>
     priv due: Vec<Due>
@@ -164,6 +168,7 @@ pub fn Block.new(setup: Setup) -> Block {
         meters: Vec.filled(METERS, 0.0)
         metered: 0
         unseen: Vec.filled(METERS, false)
+        marks: Vec.with_capacity(MARKS)
         // With room for ending every note there is.
         sent: Vec.with_capacity(2 * SENDS + 2048)
         due: Vec.with_capacity(DUES)
@@ -265,6 +270,15 @@ pub fn Block.dip_at(mut b: Block, index: u64, value: f32) requires index < METER
     b.metered = std.num.max(b.metered, index + 1)
     b.unseen[index] = true
 }
+
+/// Tells the window that something happened: a grain that started, a drum that was hit. The eight numbers
+/// mean what you want them to. A meter only has its latest value, and marks arrive one by one, in order,
+/// in `ui.marks()`. More than [[MARKS]] between two drawings are too many, and the oldest are lost.
+///
+/// ```blood
+/// io.mark([pitch, pan, length, 0.0, 0.0, 0.0, 0.0, 0.0])
+/// ```
+pub fn Block.mark(mut b: Block, what: [f32; 8]) { if b.watched && b.marks.len() < MARKS { b.marks.push(what) } }
 
 /// Whether the plugin's window is open. What only a window shows, such as a spectrum, needs no
 /// working out while it's closed. Change nothing that can be heard: nobody would know why.

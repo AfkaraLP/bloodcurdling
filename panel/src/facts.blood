@@ -386,3 +386,13 @@ test "an area is what lies below its curve" {
         assert c.pixels[y * 40 + x] == if inside { 0xFFFFFF } else { 0 }
     } }
 }
+
+test "light adds up to white, and stays within its radius" {
+    let c = panel.Canvas.new(40, 40, panel.Size { width: 40, height: 40 })
+    let red = panel.hex(0x800000)
+    c.glow(panel.Point { x: 20.5, y: 20.5 }, 8.0, red)
+    assert c.pixels[20 * 40 + 20] == 0x800000 && c.pixels[20 * 40 + 29] == 0 && c.pixels[20 * 40 + 16] == c.pixels[20 * 40 + 24]
+    c.glow(panel.Point { x: 20.5, y: 20.5 }, 8.0, red)
+    c.glow(panel.Point { x: 20.5, y: 20.5 }, 8.0, panel.hex(0x00FF00))
+    assert c.pixels[20 * 40 + 20] == 0xFFFF00
+}

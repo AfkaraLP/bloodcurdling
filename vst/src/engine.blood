@@ -108,6 +108,8 @@ pub fn Stage.late(s: Stage) -> u32 { s.late }
 pub fn Stage.forget_meter(mut s: Stage, index: u64) { s.io.unseen[index] = false }
 /// The meters, up to the last one that was ever used.
 pub fn Stage.meters(s: Stage) -> [f32] from { s } { s.io.meters.view_of()[..s.io.metered] }
+/// What the plugin marked in the last run.
+pub fn Stage.marks(s: Stage) -> [[f32; 8]] from { s } { s.io.marks.view_of() }
 /// Says whether the plugin's window is open.
 pub fn Stage.watch(mut s: Stage, open: bool) { s.io.watched = open }
 pub fn Stage.sent(s: Stage) -> [Sent] from { s } { s.io.sent.view_of() }
@@ -196,6 +198,7 @@ pub struct Engine<T, P> {
     priv plain: Vec<f32>
     /// The values each slot's sound was last made with, one slot after the other.
     priv made: Vec<f32>
+    priv is_instrument: bool
 }
 
 /// Starts `T` with these normalized parameter values.
@@ -203,8 +206,9 @@ pub fn Engine.start<T: Plugin<P> + Prove, P: Params>(setup: Setup, normal: [f64]
     let specs = Params.specs<P>()
     let plain = [specs[i].plain(normal[i]) for i in 0..specs.len()]
     let plugin = Plugin.new<T>(setup, Params.load<P>(plain))
-    let made = [plain[i % plain.len()] for i in 0..plain.len() * std.num.min(Plugin.info<T>().sounds, MOST_SOUNDS)]
-    Engine { plugin, specs, plain, made }
+    let info = Plugin.info<T>()
+    let made = [plain[i % plain.len()] for i in 0..plain.len() * std.num.min(info.sounds, MOST_SOUNDS)]
+    Engine { plugin, specs, plain, made, is_instrument: info.role is .Instrument }
 }
 /// Asks for the sounds that depend on what has just moved.
 priv fn Engine.remake<T: Plugin<P> + Prove, P: Params>(mut e: Engine<T, P>, mut stage: Stage) {
@@ -223,7 +227,10 @@ pub fn Engine.tail<T: Plugin<P> + Prove, P: Params>(e: Engine<T, P>) -> Tail { P
 /// Processes `frames` frames of `stage`, stopping wherever something changes.
 pub fn Engine.run<T: Plugin<P> + Prove, P: Params>(mut e: Engine<T, P>, mut stage: Stage, frames: u64) {
     stage.io.sent.clear()
+    stage.io.marks.clear()
     stage.io.settled = 0
+    // Nothing comes in, so what it doesn't write is silence.
+    if e.is_instrument { for ch in 0..stage.io.channels { for i in 0..frames { stage.io.wave[ch * stage.io.capacity + i] = 0.0 } } }
     // A tempo that glides makes the song a little early or late. More than that is a jump.
     let song = stage.io.transport
     for k in 0..stage.walking {

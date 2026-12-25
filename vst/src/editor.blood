@@ -136,6 +136,10 @@ pub fn Link.spec_at(l: Link, index: u64) -> ParamSpec { std.hot.with_box<Desk, P
 pub fn Link.normal_at(l: Link, index: u64) -> f64 { std.hot.with_box<Desk, f64>(l.desk) { d => d.board.with { b => b.get(index) } } }
 pub fn Link.begin_at(l: Link, index: u64) { std.hot.with_box_mut<Desk, ()>(l.desk) { d => d.edits.push(.Begin { id: d.specs[index].id }) } }
 pub fn Link.end_at(l: Link, index: u64) { std.hot.with_box_mut<Desk, ()>(l.desk) { d => d.edits.push(.End { id: d.specs[index].id }) } }
+/// The marks from number `from` on, and the number of the next one. See [[Block.mark]].
+pub fn Link.marks_since(l: Link, from: u64) -> (Vec<[f32; 8]>, u64) {
+    std.hot.with_box<Desk, (Vec<[f32; 8]>, u64)>(l.desk) { d => d.board.with { b => let next = b.marked(); (b.marks_since(from), next) } }
+}
 /// Copies all of them, and returns whether any is new.
 pub fn Link.read_meters(l: Link, mut into: Vec<f32>) -> bool {
     let new = false
