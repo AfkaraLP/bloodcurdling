@@ -1,0 +1,409 @@
+/// Catgut: an electric guitar with somebody who plays it, and everything it's plugged into.
+///
+/// keys -> two hands (hands.blood) -> six strings and the pickups under them (strings.blood, guitars.blood)
+/// -> pedals and an amp (amp.blood) -> speakers and a microphone (cabinet.blood) -> echo and a room (room.blood).
+/// The window is in face.blood, and what of it never moves in scene.blood.
+namespace catgut
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+/// As the numbers around the knobs.
+pub type Turn = f32 where self >= 0.0 && self <= 10.0
+pub type Level = f32 where self >= -36.0 && self <= 12.0
+pub type Spread = f32 where self >= 0.0 && self <= 0.25
+pub type Gather = f32 where self >= 0.0 && self <= 0.05
+pub type Bends = f32 where self >= 1.0 && self <= 12.0
+pub type Repeats = f32 where self >= 0.0 && self <= 0.95
+pub type Swing = f32 where self >= 0.0 && self <= 0.75
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    guitar: Guitar = .Banshee
+    pickup: Pickup = .MiddleBridge
+    @vst.Params(default: "10")
+    tone: Turn
+    tuning: Tuning = .Standard
+    @vst.Params(default: "15 %", name: "String Wear")
+    wear: Percent
+    /// How low the strings lie. The lower, the more they rattle.
+    @vst.Params(default: "35 %", name: "Fret Buzz")
+    action: Percent
+
+    voicing: Voicing = .AsPlayed
+    touch: Touch = .Open
+    @vst.Params(name: "Strum")
+    order: Order = .Alternate
+    @vst.Params(default: "45 ms", name: "Strum Time")
+    spread: Spread
+    /// How long to wait for the rest of a chord. Notes that come at the very same time need none.
+    @vst.Params(default: "8 ms", name: "Chord Window")
+    gather: Gather
+    /// From the flesh of a thumb to the edge of a pick.
+    @vst.Params(default: "75 %")
+    pick: Percent
+    @vst.Params(default: "35 %", name: "Pick Position")
+    place: Percent
+    @vst.Params(default: "50 %", name: "Palm")
+    mute: Percent
+    @vst.Params(default: "50 %", name: "Finger Noise")
+    noise: Percent
+    @vst.Params(default: "30 %")
+    human: Percent
+    @vst.Params(default: "20 %")
+    vibrato: Percent
+    @vst.Params(default: "2 st", name: "Bend Range")
+    bends: Bends
+    @vst.Params(name: "Let Ring")
+    ring: bool = false
+
+    pattern: bool = false
+    @vst.Params(name: "Pattern Rate")
+    rate: vst.Length = .Eighth
+    @vst.Params(default: "0 %")
+    swing: Swing
+
+    @vst.Params(default: "0 %")
+    squeeze: Percent
+    pedal: Pedal = .Off
+    @vst.Params(default: "4")
+    drive: Turn
+    @vst.Params(default: "5", name: "Drive Tone")
+    color: Turn
+    @vst.Params(default: "0 dB", name: "Drive Level")
+    boost: Level
+
+    amp: Amp = .Glass
+    @vst.Params(default: "5")
+    gain: Turn
+    @vst.Params(default: "5")
+    bass: Turn
+    @vst.Params(default: "5")
+    middle: Turn
+    @vst.Params(default: "6")
+    treble: Turn
+    @vst.Params(default: "4")
+    presence: Turn
+    @vst.Params(default: "5")
+    master: Turn
+    @vst.Params(name: "Cabinet")
+    cab: Cab = .Two
+    @vst.Params(default: "35 %", name: "Mic Position")
+    edge: Percent
+    @vst.Params(default: "20 %", name: "Mic Distance")
+    away: Percent
+    /// How close the guitar is to the speakers. Close enough, and they play it.
+    @vst.Params(default: "0 %")
+    feedback: Percent
+
+    @vst.Params(default: "0 %")
+    chorus: Percent
+    @vst.Params(default: "0 %")
+    echo: Percent
+    @vst.Params(name: "Echo Time")
+    time: vst.Length = .EighthDotted
+    @vst.Params(default: "35 %", name: "Echo Repeats")
+    repeats: Repeats
+    @vst.Params(default: "18 %")
+    room: Percent
+    @vst.Params(default: "35 %", name: "Room Size")
+    big: Percent
+    @vst.Params(default: "0 dB")
+    level: Level
+}
+
+/// `Step` is the one that sounds now, counted from 1. The frets are counted from 1 too, with 1 for the open string and 0 for one that's silent.
+@derive(Copy, vst.Choice)
+pub enum Meter { Level, Step, Effort, Place, Fret1, Fret2, Fret3, Fret4, Fret5, Fret6, Moves1, Moves2, Moves3, Moves4, Moves5, Moves6 }
+pub const FRETS: u64 = 4
+pub const MOVES: u64 = 10
+
+// --- The pattern
+
+pub const STEPS: u64 = 16
+/// For each step, first the stroke (0 for none, 1 down, 2 up, 3 dead), then how hard each string is struck, from the lowest.
+pub const ROWS: u64 = 7
+pub fn cell(step: u64, row: u64) -> u64 { step * ROWS + row }
+/// A pattern as tablature: the strokes, with `D`, `U` and `X`, and below them the strings from the highest, `9` for as hard as it goes.
+pub fn tab(rows: [str; 7]) -> Vec<f32> {
+    let all: Vec<f32> = Vec.with_capacity(STEPS * ROWS)
+    for s in 0..STEPS {
+        let c = rows[0].byte(s)
+        all.push(if c == 'D' { 1.0 } else if c == 'U' { 2.0 } else if c == 'X' { 3.0 } else { 0.0 })
+        for r in 0..STRINGS {
+            let c = rows[6 - r].byte(s)
+            all.push(if c >= '1' && c <= '9' { (c - '0').to_f32() / 3.0 } else { 0.0 })
+        }
+    }
+    all
+}
+priv fn campfire() -> [str; 7] {
+    [
+        "D.D.UUDUD.D.UUDU"
+        "8.7.767686.7767."
+        "8.7.767686.7767."
+        "8.7.767686.7767."
+        "8.8.656586.8565."
+        "9.8.5.8.9.8.5.8."
+        "9.7...7.9.7...7."
+    ]
+}
+
+@derive(vst.Fuzz)
+@vst.Fuzz(huge: true)
+pub struct Catgut {
+    /// The framework keeps this up to date.
+    params: Params
+    build: Build
+    keys: [i32; 6]
+    /// What the guitar in the hands is: another one is only handed over in silence.
+    strung: (Guitar, Tuning, f32), wired: (Amp, Pedal)
+    hush: dsp.Smooth
+    hands: Hands
+    strings: Strings
+    clock: dsp.Every
+    rig: Rig
+    cabs: [dsp.Convolver; 2]
+    /// The cabinet and microphone that was asked for last, and whether it's still being made.
+    asked: (Cab, f32, f32), is_waiting: bool
+    chorus: Chorus, echo: Echo, room: Room
+    wet: [dsp.Smooth; 4]
+    level: dsp.Smooth
+    /// What the speakers shake the guitar with, on its way through the air.
+    air: dsp.Delay
+    /// Only the lows are strong enough to move a string.
+    push: dsp.Filter
+    /// For how many frames nothing has been heard. After a while there's no use in going on.
+    quiet: u64
+}
+priv fn microphone(p: Params) -> (Cab, f32, f32) {
+    let edge: f32 = p.edge
+    let away: f32 = p.away
+    (p.cab, edge, away)
+}
+priv fn wanted(p: Params) -> (Guitar, Tuning, f32) { let wear: f32 = p.wear; (p.guitar, p.tuning, wear) }
+
+priv fn Catgut.string_up(mut plugin: Catgut) {
+    let p = plugin.params
+    plugin.strung = wanted(p)
+    plugin.build = p.guitar.build()
+    plugin.keys = p.tuning.keys()
+    plugin.strings.string_up(plugin.build, plugin.keys, p.wear)
+    plugin.strings.listen(plugin.build, vst.Choice.index(p.pickup), true)
+    plugin.hands.let_go()
+}
+
+impl vst.Plugin<Params> for Catgut {
+    fn info() -> vst.Info {
+        vst.Info { name: "Catgut", vendor: "Examples", role: .Instrument, category: "Synth", bends_notes: true, keeps: vst.Kept { count: STEPS * ROWS, low: 0.0, high: 3.0 }, sounds: 1 }
+    }
+    fn kept_at_first(index: u64) -> f32 { tab(campfire())[index] }
+
+    fn presets() -> Vec<vst.Preset> {
+        [
+            vst.Preset { name: "Around the Fire", set: ["Pattern=on", "Voicing=Chord Shapes", "Room=22 %", "Level=-1 dB"] }
+            vst.Preset {
+                name: "Cut Throat Funk"
+                set: ["Pickup=Neck + Mid", "Pattern=on", "Pattern Rate=1/16", "Voicing=Chord Shapes", "Strum Time=14 ms", "Squeeze=45 %", "Gain=4", "Bass=4", "Treble=6.5", "Pick=85 %", "Room=12 %", "Level=5 dB"]
+                keeps: tab([
+                    "D.XUX.DUX.D.XUXU"
+                    "9.576.985.9.5758"
+                    "9.576.985.9.5758"
+                    "9.576.985.8.5757"
+                    "7.5.5.7.5.7.5.5."
+                    "................"
+                    "................"
+                ])
+            }
+            vst.Preset {
+                name: "Fingers to the Bone"
+                set: ["Guitar=Undertaker", "Pickup=Neck", "Pattern=on", "Voicing=Chord Shapes", "Pick=8 %", "Pick Position=60 %", "Strum Time=8 ms", "Let Ring=on", "Gain=4", "Treble=6", "Echo=10 %", "Room=28 %", "Level=2 dB"]
+                keeps: tab([
+                    "................"
+                    "7.....6...7....."
+                    "...6......6..6.."
+                    ".5...5.5.5...5.5"
+                    "....6...6...6..."
+                    "8.......7......."
+                    "8.......8......."
+                ])
+            }
+            vst.Preset { name: "Twelve Heads", set: ["Guitar=Hydra", "Pickup=Bridge", "Voicing=Chord Shapes", "Amp=Chime", "Gain=3.5", "Treble=6", "Squeeze=50 %", "Chorus=18 %", "Cabinet=2x12", "Room=25 %", "Strum Time=60 ms", "Level=3 dB"] }
+            vst.Preset { name: "Smoke and Velvet", set: ["Guitar=Wraith", "Pickup=Neck", "Tone=4", "Pick=40 %", "Pick Position=75 %", "Strum Time=28 ms", "Gain=3.5", "Bass=5.5", "Treble=4", "Presence=2", "Vibrato=25 %", "Room=24 %", "Level=6 dB"] }
+            vst.Preset { name: "Drowned Surfer", set: ["Pickup=Bridge", "Pick=95 %", "Pick Position=20 %", "Gain=4.5", "Treble=7", "Echo=18 %", "Echo Time=1/16 D", "Echo Repeats=20 %", "Room=55 %", "Room Size=70 %", "Vibrato=30 %"] }
+            vst.Preset { name: "Three Chords", set: ["Guitar=Butcher", "Pickup=Bridge", "Strum=Down", "Strum Time=16 ms", "Amp=Stack", "Gain=6", "Bass=4.5", "Middle=6.5", "Treble=5.5", "Cabinet=4x12", "Room=12 %"] }
+            vst.Preset { name: "Weeping Widow", set: ["Guitar=Butcher", "Pickup=Neck", "Amp=Stack", "Gain=7.5", "Middle=7", "Treble=5", "Pedal=Overdrive", "Drive=3", "Drive Tone=5", "Drive Level=3 dB", "Cabinet=4x12", "Vibrato=50 %", "Echo=22 %", "Room=26 %", "Feedback=30 %", "Bend Range=2 st", "Level=-2 dB"] }
+            vst.Preset { name: "Slaughterhouse", set: ["Guitar=Reaper", "Pickup=Bridge", "Tuning=Drop C", "Touch=Palm Mute", "Palm=38 %", "Strum=Down", "Strum Time=8 ms", "Pick=95 %", "Pick Position=25 %", "Pedal=Overdrive", "Drive=1", "Drive Tone=8", "Drive Level=6 dB", "Amp=Slaughter", "Gain=6.5", "Bass=1.5", "Middle=5", "Treble=6.5", "Presence=6", "Cabinet=4x12", "Mic Position=20 %", "Room=6 %", "Level=-2 dB"] }
+            vst.Preset {
+                name: "Gallop to Hell"
+                set: ["Guitar=Reaper", "Pickup=Bridge", "Touch=Palm Mute", "Palm=48 %", "Pedal=Overdrive", "Drive=1", "Drive Tone=7.5", "Drive Level=6 dB", "Pattern=on", "Pattern Rate=1/16", "Strum Time=6 ms", "Pick=95 %", "Pick Position=25 %", "Amp=Slaughter", "Gain=6", "Bass=3", "Middle=5", "Treble=6", "Presence=6", "Cabinet=4x12", "Mic Position=20 %", "Room=8 %", "Level=-3 dB"]
+                keeps: tab([
+                    "D.DUD.DUD.DUDUDU"
+                    "................"
+                    "................"
+                    "................"
+                    "9...7...9...7..."
+                    "9.679.679.679797"
+                    "9.679.679.679797"
+                ])
+            }
+            vst.Preset {
+                name: "Blizzard"
+                set: ["Guitar=Reaper", "Pickup=Bridge", "Pattern=on", "Pattern Rate=1/16", "Strum Time=10 ms", "Pick=100 %", "Amp=Slaughter", "Gain=5.5", "Bass=3", "Treble=6.5", "Cabinet=4x12", "Room=45 %", "Room Size=90 %"]
+                keeps: tab([
+                    "DUDUDUDUDUDUDUDU"
+                    "9797979797979797"
+                    "9797979797979797"
+                    "9797979797979797"
+                    "8686868686868686"
+                    "8686868686868686"
+                    "8686868686868686"
+                ])
+            }
+            vst.Preset { name: "Moth-Eaten Fuzz", set: ["Guitar=Undertaker", "Pickup=Neck + Mid", "Tuning=D Standard", "String Wear=60 %", "Pedal=Fuzz", "Drive=7", "Drive Tone=4", "Amp=Stack", "Gain=4.5", "Bass=6", "Treble=4.5", "Cabinet=4x12", "Room=20 %", "Level=-3 dB"] }
+            vst.Preset { name: "Bells for the Dead", set: ["Guitar=Wraith", "Pickup=Mid + Bridge", "Touch=Harmonic", "Let Ring=on", "Strum Time=120 ms", "Gain=3", "Squeeze=40 %", "Chorus=30 %", "Echo=38 %", "Echo Time=1/4 D", "Echo Repeats=55 %", "Room=60 %", "Room Size=95 %", "Level=8 dB"] }
+            vst.Preset { name: "Howling at the Amp", set: ["Guitar=Wraith", "Pickup=Bridge", "Amp=Stack", "Gain=9", "Pedal=Overdrive", "Drive=6", "Cabinet=4x12", "Feedback=85 %", "Vibrato=40 %", "Room=25 %", "Level=-1 dB"] }
+            vst.Preset { name: "Straight Into the Desk", set: ["Pickup=Neck", "Amp=Off", "Cabinet=Off", "Squeeze=30 %", "Room=8 %", "Level=7 dB"] }
+        ]
+    }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let rate = setup.rate
+        let plugin = Catgut {
+            params, build: params.guitar.build(), keys: params.tuning.keys(), strung: wanted(params), wired: (params.amp, params.pedal), hush: dsp.Smooth.new(setup.rate, 0.004, 1.0)
+            hands: Hands.new(setup.rate), strings: Strings.new(setup.rate), clock: dsp.Every.new()
+            rig: Rig.new(params, rate), cabs: [dsp.Convolver.new(rate, LONGEST, 0), dsp.Convolver.new(rate, LONGEST, 1)], asked: microphone(params), is_waiting: false
+            chorus: Chorus.new(rate), echo: Echo.new(rate, 0.375), room: Room.new(rate, params.big)
+            wet: [dsp.Smooth.new(rate, 0.02, params.chorus), dsp.Smooth.new(rate, 0.02, params.echo), dsp.Smooth.new(rate, 0.02, params.room), dsp.Smooth.new(rate, 0.02, params.feedback)]
+            level: dsp.Smooth.new(rate, 0.015, dsp.gain(params.level)), air: dsp.Delay.new(rate, 0.02), push: dsp.Filter.new(dsp.low_pass(420.0, 0.6, rate)), quiet: 0
+        }
+        plugin.string_up()
+        plugin
+    }
+
+    fn prepare(setup: vst.Setup, slot: u64, params: Params, kept: [f32], move file: Option<vst.Sound>) -> vst.Sound {
+        let samples: Vec<f32> = []
+        if file is .Some(s) {
+            if !s.is_empty() {
+                let most = (s.rate * LONGEST).to_u64()
+                for ch in 0..s.channels {
+                    let xs = s.channel(ch)
+                    let heard = evened(dsp.resampled(xs[0..std.num.min(xs.len(), most)], s.rate, setup.rate), setup.rate)
+                    for x in dsp.response(heard, setup.rate, setup.rate) { samples.push(x) }
+                }
+                return vst.Sound { rate: setup.rate, channels: s.channels, samples }
+            }
+        }
+        for side in params.cab.response(params.edge, params.away, setup.rate) { for x in dsp.response(side, setup.rate, setup.rate) { samples.push(x) } }
+        vst.Sound { rate: setup.rate, channels: 2, samples }
+    }
+
+    fn grid(plugin: Self) -> Option<vst.Grid> {
+        if plugin.params.pattern { .Some(vst.Grid { beats: plugin.params.rate.beats(), swing: plugin.params.swing, always: true }) } else { .None }
+    }
+
+    // The next `process` starts on the very frame this happened on.
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        let p = plugin.params
+        match event {
+            .NoteOn { note, velocity, channel, .. } => {
+                if note >= NOTES { plugin.hands.press(note, velocity, channel, p) }
+                else if note >= AGAIN { plugin.hands.again(note == AGAIN + 2, note == AGAIN + 1, velocity, p) }
+                else if note >= SWITCHES { plugin.hands.switch = .Some(touch_of(note - SWITCHES)) }
+            }
+            .NoteOff { note, channel, .. } => {
+                if note >= NOTES { plugin.hands.release(note, channel, p) }
+                else if note >= SWITCHES && note < AGAIN { if plugin.hands.switch is .Some(t) { if t == touch_of(note - SWITCHES) { plugin.hands.switch = .None } } }
+            }
+            .NoteBend { note, semitones, channel, .. } => plugin.hands.bend_key(note, channel, semitones)
+            .Bend { amount } => { plugin.hands.bend = amount }
+            .Wheel { amount } => { plugin.hands.wheel = amount }
+            .Sustain { down } => { plugin.hands.pedal = down }
+            .Sound { .. } => {
+                plugin.is_waiting = false
+                for ch in 0..2 { plugin.cabs[ch].changed() }
+            }
+            .Step { number, .. } => {
+                let step = vst.nth(number, STEPS)
+                io.meter(Meter.Step, (step + 1).to_f32())
+                let cells = [0.0f32; 6]
+                for i in 0..STRINGS { cells[i] = io.kept(cell(step, 1 + i)) / 3.0 }
+                plugin.hands.step(io.kept(cell(step, 0)).round().to_u64(), cells)
+            }
+            _ => {}
+        }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let (level, place, stereo) = (dsp.gain(p.level), microphone(p), io.channels() > 1)
+        let beat = io.transport().seconds(p.time.beats())
+        plugin.strings.lower(p.action)
+        plugin.strings.listen(plugin.build, vst.Choice.index(p.pickup), false)
+        plugin.room.resize(p.big)
+        if !p.pattern { io.meter(Meter.Step, 0.0) }
+        let (loudest, effort): (f32, f32) = (0.0, 0.0)
+        for i in 0..io.frames() {
+            // Another guitar or amp: the old one fades out first.
+            let is_other = plugin.strung != wanted(p) || plugin.wired != (p.amp, p.pedal)
+            if is_other || plugin.hush.value() < 1.0 {
+                if plugin.hush.next(if is_other { 0.0 } else { 1.0 }) <= 0.001 && is_other {
+                    if plugin.strung != wanted(p) { plugin.string_up(); plugin.hands.resume() }
+                    if plugin.wired != (p.amp, p.pedal) { plugin.wired = (p.amp, p.pedal); plugin.rig.plug_in(p.amp, p.pedal) }
+                }
+            }
+            if plugin.clock.due(TICK) {
+                plugin.hands.tick(mut plugin.strings, plugin.keys, p)
+                plugin.strings.tick()
+                plugin.rig.tick(plugin.build, p)
+                // Moving the microphone fades from one response to the next, so the next one waits for that.
+                if !plugin.is_waiting && plugin.asked != place && plugin.cabs[0].is_settled() && plugin.cabs[1].is_settled() {
+                    plugin.asked = place
+                    plugin.is_waiting = true
+                    io.prepare(0)
+                }
+            }
+            plugin.hands.next(mut plugin.strings, plugin.keys, plugin.build, p, mut io)
+            if plugin.strings.sleeps {
+                plugin.quiet += 1
+                // Six seconds, for the room and the echo.
+                if plugin.quiet > (io.rate() * 6.0).to_u64() && plugin.hush.value() >= 1.0 { plugin.quiet -= 1; continue }
+            } else { plugin.quiet = 0 }
+
+            // Whoever takes the hands off holds the strings still.
+            let howl = plugin.wet[3].next(if plugin.hands.holds() { p.feedback } else { 0.0 })
+            let air: f32 = if howl > 0.0 { plugin.push.next(plugin.air.ago(plugin.air_way(io.rate()))) * howl * howl * plugin.build.howls * 0.10 } else { 0.0 }
+            let y: f32 = if plugin.strings.sleeps { 0.0 } else { plugin.strings.next(air) * 0.30 }
+            let y = plugin.rig.next(y, p.squeeze) * plugin.hush.value()
+            plugin.air.push(y)
+            effort = effort.max(plugin.rig.effort())
+            let l = plugin.cabs[0].next(y, io.sound(0).channel(0), io.sound_before(0).channel(0))
+            let r = if stereo { plugin.cabs[1].next(y, io.sound(0).channel(1), io.sound_before(0).channel(1)) } else { l }
+            let out = plugin.chorus.next((l, r), plugin.wet[0].next(p.chorus))
+            out = plugin.echo.next(out, beat, p.repeats, plugin.wet[1].next(p.echo))
+            out = plugin.room.next(out, plugin.wet[2].next(p.room))
+            let loud = plugin.level.next(level) * 0.5
+            let (l, r) = (out.0 * loud, out.1 * loud)
+            loudest = loudest.max(l.abs()).max(r.abs())
+            io.add(0, i, if stereo { l } else { (l + r) * 0.5 })
+            if stereo { io.add(1, i, r) }
+        }
+        io.peak(Meter.Level, loudest)
+        io.peak(Meter.Effort, effort)
+        if io.is_watched() {
+            io.meter(Meter.Place, plugin.hands.place.to_f32())
+            for i in 0..STRINGS {
+                let moves = if plugin.strings.sleeps { 0.0 } else { plugin.strings.motion(i) }
+                io.meter_at(FRETS + i, if moves > 0.001 || plugin.hands.fingers[i].is_down { (plugin.hands.fingers[i].fret + 1).to_f32() } else { 0.0 })
+                io.peak_at(MOVES + i, moves)
+            }
+        }
+    }
+
+    fn latency(plugin: Self) -> u32 { plugin.rig.latency() }
+    fn tail(plugin: Self) -> vst.Tail { .Seconds { length: 20.0 } }
+}
+/// A metre and a half of air.
+@inline
+priv fn Catgut.air_way(plugin: Catgut, rate: f32) -> u64 { (0.0044 * rate).to_u64() }
+pub fn touch_of(n: u8) -> Touch {
+    match n { 0 => .Open, 1 => .PalmMute, 2 => .Dead, 3 => .Harmonic, 4 => .Pinch, 5 => .Hammer, _ => .Slide }
+}

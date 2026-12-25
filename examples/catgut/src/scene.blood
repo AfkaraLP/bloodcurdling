@@ -1,0 +1,691 @@
+/// What of the window doesn't move: six guitars, the pedals, the amps and the stage they stand on, made pixel by pixel
+/// once and then kept.
+namespace catgut
+
+pub const WIDTH: f32 = 1160.0
+pub const HEIGHT: f32 = 780.0
+
+// --- Where everything is
+
+/// The guitar lies with its headstock to the left, the lowest string at the bottom, as in tablature.
+pub fn stage() -> panel.Rect { panel.rect(0.0, 44.0, WIDTH, 276.0) }
+pub const NUT: f32 = 74.0
+pub const SADDLE: f32 = 884.0
+pub const MIDDLE: f32 = 180.0
+/// Points a millimetre of a guitar with a neck of `scale` millimetres takes.
+pub fn per_mm(scale: f32) -> f32 { (SADDLE - NUT) / scale }
+pub fn fret_x(fret: f32) -> f32 { SADDLE - (SADDLE - NUT) * dsp.exp2(-fret / 12.0) }
+/// Where string `n` is at `x`. They spread towards the bridge.
+pub fn string_y(n: u64, x: f32) -> f32 { MIDDLE + (2.5 - n.to_f32()) * (12.6 + 4.6 * (x - NUT) / (SADDLE - NUT)) }
+
+pub fn hands_card() -> panel.Rect { panel.rect(14.0, 328.0, 548.0, 200.0) }
+pub fn tab_card() -> panel.Rect { panel.rect(570.0, 328.0, 576.0, 200.0) }
+/// The four pedals, from left to right.
+pub fn pedal(n: u64) -> panel.Rect {
+    let places: [(f32, f32); 4] = [(14.0, 80.0), (102.0, 146.0), (256.0, 80.0), (344.0, 130.0)]
+    panel.rect(places[n].0, 542.0, places[n].1, 226.0)
+}
+pub fn head() -> panel.Rect { panel.rect(486.0, 536.0, 446.0, 232.0) }
+/// Behind the grille of the head, and the plate with its knobs.
+pub fn grille() -> panel.Rect { panel.rect(498.0, 572.0, 422.0, 88.0) }
+pub fn plate() -> panel.Rect { panel.rect(498.0, 666.0, 422.0, 90.0) }
+pub fn amp_knob(n: u64) -> panel.Point { panel.Point { x: 538.0 + 68.6 * n.to_f32(), y: 704.0 } }
+pub fn box_() -> panel.Rect { panel.rect(942.0, 536.0, 204.0, 232.0) }
+pub fn cloth() -> panel.Rect { panel.rect(952.0, 566.0, 184.0, 112.0) }
+/// Where the tone knob and the switch are on the guitar.
+pub fn tone_knob() -> panel.Point { panel.Point { x: 1046.0, y: 262.0 } }
+pub fn switch() -> panel.Point { panel.Point { x: 962.0, y: 272.0 } }
+
+// --- Pictures from numbers
+
+@derive(Copy)
+priv struct Paint { r: f32, g: f32, b: f32 }
+priv fn paint(rgb: u32) -> Paint { Paint { r: ((rgb >> 16) & 255).to_f32(), g: ((rgb >> 8) & 255).to_f32(), b: (rgb & 255).to_f32() } }
+@inline priv fn Paint.lit(p: Paint, k: f32) -> Paint { Paint { r: p.r * k, g: p.g * k, b: p.b * k } }
+@inline priv fn Paint.to(p: Paint, q: Paint, t: f32) -> Paint { let t = t.max(0.0).min(1.0); Paint { r: p.r + (q.r - p.r) * t, g: p.g + (q.g - p.g) * t, b: p.b + (q.b - p.b) * t } }
+@inline priv fn Paint.plus(p: Paint, k: f32) -> Paint { Paint { r: p.r + k, g: p.g + k, b: p.b + k } }
+@inline priv fn Paint.pack(p: Paint) -> u32 { (byte(p.r) << 16) | (byte(p.g) << 8) | byte(p.b) }
+@inline priv fn byte(x: f32) -> u32 { x.max(0.0).min(255.0).to_u32() }
+
+/// Always the same number between 0 and 1 for the same place.
+@inline
+priv fn dust(x: u32, y: u32) -> f32 {
+    let n = x.wrapping_mul(0x9E37_79B1).wrapping_add(y.wrapping_mul(0x85EB_CA77))
+    let n = (n ^ (n >> 15)).wrapping_mul(0xC2B2_AE3D)
+    ((n ^ (n >> 13)) & 4095).to_f32() / 4095.0
+}
+/// The same with soft hills between. For places above 0.
+@inline
+priv fn hills(x: f32, y: f32) -> f32 {
+    let (x, y) = (x.max(0.0), y.max(0.0))
+    let (i, j) = (x.to_u32(), y.to_u32())
+    let (u, v) = (x - i.to_f32(), y - j.to_f32())
+    let (u, v) = (u * u * (3.0 - 2.0 * u), v * v * (3.0 - 2.0 * v))
+    let top = dsp.mix(dust(i, j), dust(i + 1, j), u)
+    dsp.mix(top, dsp.mix(dust(i, j + 1), dust(i + 1, j + 1), u), v)
+}
+/// Fills `r` with what `f` makes of each place.
+priv fn texture(mut c: panel.Canvas, r: panel.Rect, f: (f32, f32) -> u32) {
+    let (w, h) = c.pixels_in(r)
+    if w == 0 || h == 0 { return }
+    let (across, down) = (r.width / w.to_f32(), r.height / h.to_f32())
+    let pixels: Vec<u32> = Vec.with_capacity(w * h)
+    for j in 0..h { let y = r.y + (j.to_f32() + 0.5) * down; for i in 0..w { pixels.push(f(r.x + (i.to_f32() + 0.5) * across, y)) } }
+    c.image(r, pixels, w, h)
+}
+pub fn at(x: f32, y: f32) -> panel.Point { panel.Point { x, y } }
+pub fn write(mut c: panel.Canvas, x: f32, y: f32, size: f32, color: panel.Color, text: str) {
+    c.text(at(x - panel.text_width(text, size) * 0.5, y), size, color, text)
+}
+/// Light or shade that is `strong` at one end of `r` and gone at the other.
+priv fn shade(mut c: panel.Canvas, r: panel.Rect, color: panel.Color, strong: f32, from_top: bool) {
+    let rows = r.rows(std.num.max(r.height.to_u64(), 1))
+    for i in 0..rows.len() {
+        let t = (i.to_f32() + 0.5) / rows.len().to_f32()
+        let t = if from_top { 1.0 - t } else { t }
+        c.fill(rows[i], 0.0, color.fade(strong * t * t))
+    }
+}
+priv fn screw(mut c: panel.Canvas, x: f32, y: f32, r: f32, turn: f32) {
+    c.disc(at(x + 0.4, y + 0.8), r + 0.4, panel.hex(0).fade(0.45))
+    c.disc(at(x, y), r, panel.hex(0x7C_7A78))
+    c.disc(at(x - 0.3, y - 0.4), r * 0.78, panel.hex(0xC8_C6C2))
+    let p = panel.point_on(turn)
+    c.line(at(x - p.x * r * 0.7, y - p.y * r * 0.7), at(x + p.x * r * 0.7, y + p.y * r * 0.7), 0.9, panel.hex(0x33_3130))
+}
+/// A line of marks from 0 to 10 around a knob.
+priv fn marks(mut c: panel.Canvas, p: panel.Point, r: f32, ink: panel.Color, numbers: bool) {
+    for k in 0..11 {
+        let d = panel.point_on(REACH * (k.to_f32() / 5.0 - 1.0))
+        c.line(at(p.x + d.x * r, p.y + d.y * r), at(p.x + d.x * (r + 3.0), p.y + d.y * (r + 3.0)), 1.0, ink)
+        if numbers && k % 5 == 0 { write(mut c, p.x + d.x * (r + 8.5), p.y + d.y * (r + 8.0) + 2.6, 7.5, ink, "$k") }
+    }
+}
+/// How far around a knob goes to either side.
+pub const REACH: f32 = 0.40
+
+// --- The guitars
+
+/// How one is painted: the wood in the middle and at the rim, the fingerboard, the guard, and the metal.
+@derive(Copy)
+priv struct Finish { inner: u32, outer: u32, rim: u32, burst: f32, flame: f32, gloss: f32, board: u32, guard: u32, cover: u32, metal: u32 }
+priv fn Guitar.finish(g: Guitar) -> Finish {
+    match g {
+        .Banshee => Finish { inner: 0xC4_1620, outer: 0x2A_0206, rim: 0x12_0203, burst: 120.0, flame: 0.0, gloss: 1.0, board: 0xD9_A860, guard: 0xEC_E4D2, cover: 0xF4_EEDF, metal: 0xC9_CCD2 }
+        .Undertaker => Finish { inner: 0xD8_9A45, outer: 0xB4_6E22, rim: 0x7C_4412, burst: 150.0, flame: 0.0, gloss: 0.8, board: 0xD6_A256, guard: 0x15_1314, cover: 0xC6_C8CC, metal: 0xC6_C9CE }
+        .Butcher => Finish { inner: 0xE8_9A2C, outer: 0x6A_0E08, rim: 0xE4_D2A6, burst: 105.0, flame: 1.0, gloss: 1.0, board: 0x3A_2016, guard: 0x00_0000, cover: 0xD8_D9DC, metal: 0xD9_B25C }
+        .Wraith => Finish { inner: 0x8E_0F16, outer: 0x3E_0408, rim: 0xE8_DCBC, burst: 130.0, flame: 0.35, gloss: 1.0, board: 0x34_1D14, guard: 0x10_0C0C, cover: 0xD8_D9DC, metal: 0xD0_D2D6 }
+        .Reaper => Finish { inner: 0x17_1618, outer: 0x0C_0B0D, rim: 0xB0_0A14, burst: 60.0, flame: 0.0, gloss: 0.35, board: 0x16_1213, guard: 0x00_0000, cover: 0x2A_282D, metal: 0x4A_494E }
+        .Hydra => Finish { inner: 0xD8_6A1C, outer: 0x72_0C0A, rim: 0xF0_E6CC, burst: 90.0, flame: 0.25, gloss: 1.0, board: 0x4A_2014, guard: 0xF0_EDE6, cover: 0xD2_D4D8, metal: 0xCC_CFD4 }
+    }
+}
+/// The outline of the body, from where the neck meets it, clockwise. Some of it lies outside of the window.
+priv fn Guitar.outline(g: Guitar) -> Vec<(f32, f32)> {
+    match g {
+        .Banshee => [(652.0f32, 138.0f32), (648.0, 116.0), (630.0, 98.0), (606.0, 88.0), (592.0, 76.0), (598.0, 61.0), (634.0, 53.0), (700.0, 62.0), (780.0, 72.0), (870.0, 62.0), (970.0, 40.0), (1080.0, 34.0), (1200.0, 60.0), (1260.0, 180.0), (1200.0, 310.0), (1080.0, 332.0), (970.0, 324.0), (870.0, 298.0), (780.0, 288.0), (700.0, 296.0), (620.0, 312.0), (560.0, 315.0), (538.0, 304.0), (546.0, 290.0), (590.0, 278.0), (630.0, 260.0), (650.0, 240.0), (654.0, 222.0)]
+        .Undertaker => [(650.0f32, 138.0f32), (646.0, 112.0), (628.0, 96.0), (610.0, 84.0), (610.0, 66.0), (636.0, 54.0), (700.0, 56.0), (780.0, 68.0), (870.0, 62.0), (970.0, 42.0), (1080.0, 36.0), (1200.0, 60.0), (1260.0, 180.0), (1200.0, 310.0), (1080.0, 330.0), (970.0, 322.0), (870.0, 300.0), (780.0, 294.0), (700.0, 306.0), (636.0, 308.0), (604.0, 290.0), (594.0, 256.0), (602.0, 222.0)]
+        .Butcher => [(636.0f32, 138.0f32), (634.0, 116.0), (620.0, 102.0), (596.0, 98.0), (582.0, 86.0), (590.0, 68.0), (630.0, 55.0), (700.0, 58.0), (780.0, 72.0), (870.0, 60.0), (970.0, 36.0), (1080.0, 28.0), (1200.0, 56.0), (1260.0, 180.0), (1200.0, 314.0), (1080.0, 336.0), (970.0, 326.0), (870.0, 302.0), (780.0, 292.0), (700.0, 308.0), (620.0, 314.0), (578.0, 290.0), (566.0, 252.0), (582.0, 222.0)]
+        .Wraith => [(612.0f32, 138.0f32), (608.0, 118.0), (590.0, 106.0), (562.0, 102.0), (546.0, 86.0), (556.0, 64.0), (600.0, 52.0), (690.0, 56.0), (780.0, 70.0), (870.0, 58.0), (970.0, 32.0), (1080.0, 24.0), (1200.0, 50.0), (1260.0, 180.0), (1200.0, 316.0), (1080.0, 340.0), (970.0, 330.0), (870.0, 302.0), (780.0, 292.0), (690.0, 306.0), (600.0, 310.0), (556.0, 298.0), (546.0, 276.0), (562.0, 260.0), (590.0, 256.0), (608.0, 244.0), (612.0, 222.0)]
+        .Reaper => [(662.0f32, 138.0f32), (654.0, 112.0), (624.0, 86.0), (560.0, 58.0), (640.0, 60.0), (740.0, 84.0), (850.0, 74.0), (1000.0, 36.0), (1220.0, 40.0), (1260.0, 180.0), (1220.0, 326.0), (1000.0, 322.0), (850.0, 286.0), (740.0, 278.0), (620.0, 300.0), (500.0, 308.0), (600.0, 276.0), (650.0, 246.0), (662.0, 222.0)]
+        .Hydra => [(630.0f32, 138.0f32), (628.0, 118.0), (612.0, 110.0), (580.0, 112.0), (556.0, 104.0), (560.0, 78.0), (606.0, 56.0), (700.0, 56.0), (790.0, 72.0), (880.0, 58.0), (980.0, 34.0), (1080.0, 26.0), (1200.0, 52.0), (1260.0, 180.0), (1200.0, 314.0), (1080.0, 338.0), (980.0, 328.0), (880.0, 304.0), (790.0, 290.0), (700.0, 306.0), (590.0, 310.0), (530.0, 290.0), (522.0, 262.0), (552.0, 254.0), (600.0, 254.0), (626.0, 244.0), (630.0, 222.0)]
+    }
+}
+/// A smooth line through all of the points, or a straight one, around and back to the first.
+priv fn around(points: [(f32, f32)], round: bool) -> Vec<panel.Point> {
+    let (out, n): (Vec<panel.Point>, u64) = ([], points.len())
+    for i in 0..n {
+        let (a, b, c, d) = (points[(i + n - 1) % n], points[i], points[(i + 1) % n], points[(i + 2) % n])
+        if !round { out.push(at(b.0, b.1)); continue }
+        for k in 0..6 {
+            let t = k.to_f32() / 6.0
+            let (u, v, w) = (t, t * t, t * t * t)
+            let (p, q, r, s) = (-0.5 * w + v - 0.5 * u, 1.5 * w - 2.5 * v + 1.0, -1.5 * w + 2.0 * v + 0.5 * u, 0.5 * w - 0.5 * v)
+            out.push(at(a.0 * p + b.0 * q + c.0 * r + d.0 * s, a.1 * p + b.1 * q + c.1 * r + d.1 * s))
+        }
+    }
+    out
+}
+/// How far places are inside of a shape, on a grid of four points, or outside if negative.
+priv struct Field { left: f32, top: f32, across: u64, down: u64, depth: Vec<f32> }
+priv const GRID: f32 = 4.0
+priv fn Field.new(r: panel.Rect, shape: [panel.Point]) -> Field {
+    let (across, down) = ((r.width / GRID).to_u64() + 2, (r.height / GRID).to_u64() + 2)
+    let depth: Vec<f32> = Vec.with_capacity(across * down)
+    for j in 0..down {
+        for i in 0..across {
+            let (x, y) = (r.x + i.to_f32() * GRID, r.y + j.to_f32() * GRID)
+            let (near, inside, p) = (1.0e9f32, false, shape[shape.len() - 1])
+            for q in shape {
+                let (dx, dy) = (q.x - p.x, q.y - p.y)
+                let t = (((x - p.x) * dx + (y - p.y) * dy) / (dx * dx + dy * dy).max(0.0001)).max(0.0).min(1.0)
+                let (ex, ey) = (x - p.x - dx * t, y - p.y - dy * t)
+                near = near.min(ex * ex + ey * ey)
+                if (q.y > y) != (p.y > y) && x < q.x + (y - q.y) / (p.y - q.y) * (p.x - q.x) { inside = !inside }
+                p = q
+            }
+            depth.push(if inside { near.sqrt() } else { -near.sqrt() })
+        }
+    }
+    Field { left: r.x, top: r.y, across, down, depth }
+}
+@inline
+priv fn Field.at(f: Field, x: f32, y: f32) -> f32 {
+    let (u, v) = (((x - f.left) / GRID).max(0.0).min((f.across - 2).to_f32()), ((y - f.top) / GRID).max(0.0).min((f.down - 2).to_f32()))
+    let (i, j) = (u.to_u64(), v.to_u64())
+    let k = j * f.across + i
+    let (u, v) = (u - i.to_f32(), v - j.to_f32())
+    dsp.mix(dsp.mix(f.depth[k], f.depth[k + 1], u), dsp.mix(f.depth[k + f.across], f.depth[k + f.across + 1], u), v)
+}
+
+/// Smoke and a spotlight.
+priv fn backdrop(x: f32, y: f32) -> Paint {
+    let (dx, dy) = ((x - 560.0) / 640.0, (y - 150.0) / 230.0)
+    let light = (1.0 - (dx * dx + dy * dy) * 0.62).max(0.0)
+    let smoke = hills(x * 0.011 + 3.0, y * 0.016) * 0.6 + hills(x * 0.027, y * 0.034 + 9.0) * 0.4
+    Paint { r: 13.0 + 62.0 * light * (0.35 + 0.8 * smoke), g: 9.0 + 17.0 * light * (0.2 + 0.8 * smoke), b: 11.0 + 20.0 * light * (0.3 + 0.7 * smoke) }.plus(dust(x.to_u32(), y.to_u32()) * 2.5)
+}
+/// How wide the neck is to either side of its middle.
+priv fn neck_half(x: f32) -> f32 { 39.5 + 13.0 * (x - NUT) / (SADDLE - NUT) }
+
+/// The guitar on its stage, without strings.
+priv fn paint_guitar(mut c: panel.Canvas, g: Guitar) {
+    let (r, f, b) = (stage(), g.finish(), g.build())
+    let field = Field.new(r, around(g.outline(), g != .Reaper))
+    let (inner, outer, rim, board) = (paint(f.inner), paint(f.outer), paint(f.rim), paint(f.board))
+    let end = fret_x(b.frets.to_f32()) + 9.0
+    let is_dark = f.board < 0x60_0000
+    texture(mut c, r) { x, y =>
+        let color = backdrop(x, y)
+        // Both throw a shadow on what's behind them.
+        let under = field.at(x - 9.0, y - 13.0)
+        color = color.lit(1.0 - 0.72 * ((under + 12.0) / 24.0).max(0.0).min(1.0))
+        let depth = field.at(x, y)
+        if depth > -1.0 {
+            let t = (depth / f.burst).max(0.0).min(1.0)
+            let grain = hills(x * 0.035 + 7.0, y * 0.9) * 0.6 + hills(x * 0.09, y * 2.1) * 0.4
+            // Curly maple shimmers in stripes across the grain.
+            let curl = if f.flame <= 0.0 { 0.0 } else { dsp.sine((x * 0.043 + y * 0.004 + hills(x * 0.03, y * 0.021) * 2.6).fract()) }
+            let wood = outer.to(inner, t * (2.0 - t) * 1.08 - 0.04).lit(0.90 + 0.22 * (grain - 0.4) + f.flame * 0.19 * curl * t.sqrt())
+            // Rounded over at the edge: bright towards the lamp, dark away from it.
+            let slope = field.at(x + 2.0, y + 3.0) - field.at(x - 2.0, y - 3.0)
+            let edge = (1.0 - depth / 15.0).max(0.0)
+            wood = wood.plus(edge * edge * slope * 11.0 * f.gloss)
+            if depth < 5.5 { wood = rim.lit(0.75 + 0.05 * depth + 0.04 * slope).to(wood, depth - 4.5) }
+            // The lamp's reflection in the lacquer.
+            let sheen = 1.0 - ((x * 0.55 + y - 690.0 + 14.0 * dsp.sine((x * 0.0021).fract())) / 74.0).abs()
+            if sheen > 0.0 { wood = wood.plus(sheen * sheen * (3.0 - 2.0 * sheen) * 34.0 * f.gloss) }
+            wood = wood.lit(1.08 - 0.30 * (y - r.y) / r.height)
+            color = color.to(wood, depth + 0.5)
+        }
+        if x < end + 14.0 {
+            let half = neck_half(x)
+            let off = half - (y - MIDDLE).abs()
+            // Its shadow on the body.
+            let low = half - (y - 7.0 - MIDDLE).abs()
+            if x < end + 5.0 && x > NUT - 70.0 { color = color.lit(1.0 - 0.55 * ((low + 6.0) / 12.0).max(0.0).min(1.0)) }
+            if x < NUT - 6.0 {
+                // The headstock widens behind the nut.
+                let reach = ((NUT - 6.0 - x) / 34.0).min(1.0)
+                let off = half + 16.0 * reach * reach * (3.0 - 2.0 * reach) + (NUT - 6.0 - x) * 0.10 - (y - MIDDLE).abs()
+                if off > -1.0 {
+                    let grain = hills(x * 0.03 + 11.0, y * 0.8) * 0.6 + hills(x * 0.12, y * 2.3 + 8.0) * 0.4
+                    let wood = (if is_dark { paint(0x1A_1214) } else { board }).lit((0.80 + 0.34 * (grain - 0.4)) * (1.0 - 0.30 * (y - MIDDLE) / half) * (0.72 + 0.28 * ((NUT - x) / 40.0).min(1.0)))
+                    if off < 3.0 { wood = (if is_dark { paint(f.rim) } else { wood.lit(1.25) }).to(wood, off - 2.0) }
+                    color = color.to(wood, off + 0.5)
+                }
+            } else if off > -1.0 && x < end {
+                let grain = hills(x * 0.02 + 30.0, y * 0.8) * 0.5 + hills(x * 0.12, y * 2.7 + 5.0) * 0.5
+                let pore = if is_dark && dust((x * 0.3).to_u32(), (y * 2.0).to_u32()) > 0.93 { 0.80f32 } else { 1.0 }
+                // Arched, so the middle catches more light.
+                let arch = 1.05 - 0.26 * ((y - MIDDLE + 9.0) / half) * ((y - MIDDLE + 9.0) / half)
+                let wood = board.lit((0.86 + 0.30 * (grain - 0.4)) * arch * pore)
+                if off < 2.4 { wood = (if is_dark { paint(f.rim).lit(0.72) } else { wood.lit(0.82) }).to(wood, off - 1.6) }
+                color = color.to(wood, off + 0.5)
+            }
+        }
+        color.pack()
+    }
+    c.clip(r)
+    furnish(mut c, g, f, b)
+    c.unclip()
+}
+priv fn furnish(mut c: panel.Canvas, g: Guitar, f: Finish, b: Build) {
+    guard(mut c, g, f)
+    if g == .Wraith { holes(mut c) }
+    if g == .Hydra { slash(mut c) }
+    inlays(mut c, g, b)
+    // Frets, each with a bright crown and a shadow to its right.
+    for i in 1..b.frets + 1 {
+        let x = fret_x(i.to_f32())
+        let half = neck_half(x) - 1.0
+        c.line(at(x + 1.5, MIDDLE - half), at(x + 1.5, MIDDLE + half), 2.0, panel.hex(0).fade(0.45))
+        c.line(at(x, MIDDLE - half), at(x, MIDDLE + half), 2.6, panel.hex(0x84_807A))
+        c.line(at(x - 0.5, MIDDLE - half), at(x - 0.5, MIDDLE + half), 1.0, panel.hex(0xF2_EFE8))
+    }
+    // The nut.
+    let half = neck_half(NUT)
+    c.fill(panel.rect(NUT - 7.0, MIDDLE - half - 1.0, 8.0, half * 2.0 + 2.0), 1.5, panel.hex(0xE9_DFC6))
+    c.fill(panel.rect(NUT - 7.0, MIDDLE - half - 1.0, 2.5, half * 2.0 + 2.0), 1.0, panel.hex(0xFF_FBEF))
+    for p in 0..3 { if b.pickups[p].level > 0.0 { pickup(mut c, g, f, b, p) } }
+    bridge(mut c, g, f)
+    // The plate of the switch, and the marks around the tone knob.
+    let (s, t) = (switch(), tone_knob())
+    let dark = f.guard == 0 || f.guard < 0x80_0000
+    c.fill(panel.rect(s.x - 34.0, s.y - 7.0, 68.0, 14.0), 7.0, panel.hex(f.metal).mix(panel.hex(0), 0.45))
+    c.fill(panel.rect(s.x - 33.0, s.y - 6.5, 66.0, 12.0), 6.0, panel.hex(f.metal))
+    c.fill(panel.rect(s.x - 25.0, s.y - 1.8, 50.0, 3.6), 1.8, panel.hex(0x12_1011))
+    c.disc(at(t.x + 1.5, t.y + 3.0), 19.0, panel.hex(0).fade(0.4))
+    if dark { marks(mut c, t, 20.0, panel.hex(0xF0_E4D0).fade(0.75), false) } else { marks(mut c, t, 20.0, panel.hex(0xF6_EEE0).fade(0.85), false) }
+}
+/// The plastic that keeps the pick off the wood.
+priv fn guard(mut c: panel.Canvas, g: Guitar, f: Finish) {
+    let shape: Vec<(f32, f32)> = match g {
+        .Banshee => [(662.0f32, 140.0f32), (654.0, 112.0), (668.0, 84.0), (720.0, 88.0), (800.0, 98.0), (850.0, 96.0), (866.0, 118.0), (866.0, 226.0), (900.0, 232.0), (1000.0, 226.0), (1090.0, 230.0), (1100.0, 262.0), (1070.0, 292.0), (980.0, 300.0), (860.0, 286.0), (760.0, 280.0), (690.0, 290.0), (640.0, 296.0), (650.0, 268.0), (664.0, 240.0), (666.0, 220.0)]
+        .Undertaker => [(664.0f32, 226.0f32), (664.0, 136.0), (672.0, 110.0), (720.0, 96.0), (780.0, 104.0), (808.0, 122.0), (806.0, 236.0), (790.0, 262.0), (720.0, 284.0), (664.0, 288.0), (636.0, 270.0), (644.0, 236.0)]
+        .Wraith => [(700.0f32, 232.0f32), (842.0, 246.0), (836.0, 262.0), (720.0, 278.0), (690.0, 262.0), (690.0, 240.0)]
+        .Hydra => [(664.0f32, 232.0f32), (860.0, 236.0), (960.0, 238.0), (1090.0, 232.0), (1096.0, 264.0), (1060.0, 292.0), (940.0, 294.0), (820.0, 278.0), (720.0, 288.0), (664.0, 276.0)]
+        _ => return
+    }
+    let line = around(shape, true)
+    c.polygon([at(p.x + 1.6, p.y + 2.8) for p in line], panel.hex(0).fade(0.45))
+    // Three layers: white, black, white, or the other way around.
+    c.polygon(line, panel.hex(f.guard).mix(panel.hex(if f.guard > 0x80_0000 { 0x20_1A1A } else { 0xD8_D0C4 }), 0.75))
+    let (sum_x, sum_y): (f32, f32) = (0.0, 0.0)
+    for p in line { sum_x += p.x; sum_y += p.y }
+    let (mx, my) = (sum_x / line.len().to_f32(), sum_y / line.len().to_f32())
+    let small = [at(p.x + (mx - p.x) * 0.012 + (if p.x < mx { 0.8 } else { -0.8 }), p.y + (my - p.y) * 0.02 + (if p.y < my { 0.6 } else { -0.6 })) for p in line]
+    c.polygon(small, panel.hex(f.guard))
+    c.path(small[0..small.len() / 2], 0.8, panel.hex(0xFF_FFFF).fade(if f.guard > 0x80_0000 { 0.8 } else { 0.25 }))
+    let k: u64 = 0
+    while k < shape.len() { let p = shape[k]; screw(mut c, p.0 + (mx - p.0) * 0.05 + (if p.0 < mx { 4.0 } else { -4.0 }), p.1 + (my - p.1) * 0.07 + (if p.1 < my { 4.0 } else { -4.0 }), 2.3, 0.07 * k.to_f32()); k += 4 }
+}
+/// Two holes like an f, for the air in the body.
+priv fn holes(mut c: panel.Canvas) {
+    for side in 0..2 {
+        let s: f32 = if side == 0 { -1.0 } else { 1.0 }
+        let line = [at(812.0 + 118.0 * t + 9.0 * dsp.sine(t), MIDDLE + s * (88.0 + 11.0 * dsp.sine((t * 0.9 + 0.05).fract()))) for t in [i.to_f32() / 20.0 for i in 0..21]]
+        let (a, b) = (line[0], line[20])
+        for step in 0..2 {
+            let (off, ink) = if step == 0 { (1.2f32, panel.hex(0xE8_DCBC).fade(0.75)) } else { (0.0f32, panel.hex(0x08_0304)) }
+            c.path(line, 6.4 + off * 2.0, ink)
+            c.disc(at(a.x + 1.0, a.y + s * 5.0), 6.6 + off, ink)
+            c.disc(at(b.x - 1.0, b.y - s * 5.0), 6.6 + off, ink)
+            c.line(at(870.0, MIDDLE + s * 88.0 - 9.0), at(870.0, MIDDLE + s * 88.0 + 9.0), 2.0 + off, ink)
+        }
+    }
+}
+/// A single slash, like the eye of a cat.
+priv fn slash(mut c: panel.Canvas) {
+    let top = [at(900.0 + 170.0 * t, 92.0 - 26.0 * dsp.sine(t * 0.5) - 10.0 * t) for t in [i.to_f32() / 16.0 for i in 0..17]]
+    let low = [at(1070.0 - 170.0 * t, 82.0 + 10.0 * t + 3.0 * dsp.sine(t * 0.5)) for t in [i.to_f32() / 16.0 for i in 0..17]]
+    let shape = top.clone()
+    for p in low { shape.push(p) }
+    c.path(shape, 3.0, panel.hex(0xF0_E6CC))
+    c.polygon(shape, panel.hex(0x0A_0405))
+}
+priv fn inlays(mut c: panel.Canvas, g: Guitar, b: Build) {
+    let light = panel.hex(if g.finish().board < 0x60_0000 { 0xE4_DECF } else { 0x1C_1412 })
+    for n in [3i32, 5, 7, 9, 12, 15, 17, 19, 21, 24] {
+        if n > b.frets { continue }
+        let (left, right) = (fret_x((n - 1).to_f32()), fret_x(n.to_f32()))
+        let (x, wide) = ((left + right) * 0.5, right - left)
+        let half = neck_half(x)
+        if g == .Butcher || g == .Hydra {
+            // Trapezoids of mother of pearl.
+            let (a, h) = (wide * 0.34, half * 0.62)
+            let shape = [at(x - a, MIDDLE - h), at(x + a, MIDDLE - h * 0.72), at(x + a, MIDDLE + h * 0.72), at(x - a, MIDDLE + h)]
+            c.polygon(shape, panel.hex(0xD6_D4CC))
+            c.polygon([shape[0], shape[1], at(x - a * 0.2, MIDDLE + h * 0.2)], panel.hex(0xF6_F2EE).fade(0.7))
+            c.polygon([shape[2], shape[3], at(x + a * 0.3, MIDDLE - h * 0.1)], panel.hex(0xB6_C4C6).fade(0.6))
+        } else if g == .Reaper {
+            // Drops of blood, falling towards the bridge.
+            let (r, k) = (if n % 12 == 0 { 8.0f32 } else { 6.0 }, panel.hex(0xC4_0C18))
+            c.disc(at(x + 3.0, MIDDLE), r, k)
+            c.polygon([at(x - r * 2.2, MIDDLE), at(x + 0.5, MIDDLE - r * 0.92), at(x + 0.5, MIDDLE + r * 0.92)], k)
+            c.disc(at(x + 4.4, MIDDLE - 2.0), r * 0.28, panel.hex(0xFF_9A90))
+        } else if g == .Undertaker {
+            // Coffins.
+            for s in (if n % 12 == 0 { [-1.0f32, 1.0] } else { [0.0f32, 9.0] }) {
+                if s > 5.0 { continue }
+                let y = MIDDLE + s * 21.0
+                c.polygon([at(x - 10.0, y - 3.2), at(x - 4.0, y - 6.2), at(x + 10.0, y - 3.6), at(x + 10.0, y + 3.6), at(x - 4.0, y + 6.2), at(x - 10.0, y + 3.2)], light)
+            }
+        } else if n % 12 == 0 {
+            for s in [-1.0f32, 1.0] { c.disc(at(x, MIDDLE + s * 20.0), 5.0, light) }
+        } else { c.disc(at(x, MIDDLE), 5.0, light) }
+    }
+}
+/// Pickups sit exactly where the sound takes them from.
+priv fn pickup(mut c: panel.Canvas, g: Guitar, f: Finish, b: Build, p: u64) {
+    let (coil, k) = (b.pickups[p], per_mm(b.scale))
+    let x = SADDLE - (coil.from_bridge - coil.slant * 0.5) * k
+    let lean = coil.slant * k * 0.5
+    let (metal, cover) = (panel.hex(f.metal), panel.hex(f.cover))
+    if coil.apart > 0.0 {
+        let r = panel.rect(x - 24.0, MIDDLE - 57.0, 48.0, 114.0)
+        let ring = panel.hex(match g { .Butcher => 0xEA_DCB4, .Reaper => 0x3A_363C, _ => 0x14_1213 })
+        c.fill(panel.rect(r.x - 4.0, r.y - 6.0, 59.0, 130.0), 5.0, panel.hex(0).fade(0.45))
+        c.fill(r.inset(-6.0), 4.0, ring.mix(panel.hex(0), 0.35))
+        c.fill(r.inset(-5.0), 4.0, ring)
+        c.fill(r, 3.0, cover.mix(panel.hex(0), 0.4))
+        c.fill(r.inset(0.8), 3.0, cover)
+        if g == .Reaper {
+            // Active ones have no poles to show, only a name.
+            for side in 0..2 { c.fill(panel.rect(r.x + 5.0 + 21.0 * side.to_f32(), r.y + 6.0, 17.0, 102.0), 2.0, panel.hex(0x19_171A)) }
+            c.fill(panel.rect(r.x + 1.0, r.y + 1.0, 2.0, 112.0), 1.0, panel.hex(0x5A_575C))
+        } else {
+            shade(mut c, panel.rect(r.x + 1.0, r.y + 1.0, r.width - 2.0, 40.0), panel.hex(0xFF_FFFF), 0.55, true)
+            shade(mut c, panel.rect(r.x + 1.0, r.y + 66.0, r.width - 2.0, 47.0), panel.hex(0x20_1C24), 0.5, false)
+            c.fill(panel.rect(r.x + 2.0, r.y + 2.0, 2.0, 110.0), 1.0, panel.hex(0xFF_FFFF).fade(0.8))
+            for i in 0..STRINGS { screw(mut c, x + (if p == 0 { -12.0 } else { 12.0 }), string_y(i, x), 3.1, 0.05 + 0.13 * i.to_f32()) }
+        }
+    } else {
+        let is_steel = g == .Undertaker && p == 0 || g == .Hydra
+        let corners = [(-10.5f32, -56.0f32), (10.5, -56.0), (10.5, 56.0), (-10.5, 56.0)]
+        let shape = [at(x + q.0 + (if q.1 < 0.0 { lean } else { -lean }), MIDDLE + q.1) for q in corners]
+        let face = if is_steel { metal } else { cover }
+        let line = [shape[0], shape[1], shape[2], shape[3], shape[0]]
+        c.path([at(q.x + 1.8, q.y + 3.0) for q in line], 9.0, panel.hex(0).fade(0.4))
+        c.path(line, 8.0, face.mix(panel.hex(0), 0.32))
+        c.polygon(shape, face)
+        c.path(line, 5.6, face)
+        c.line(at(shape[0].x - 2.0, shape[0].y), at(shape[3].x - 2.0, shape[3].y), 1.2, panel.hex(0xFF_FFFF).fade(0.75))
+        if g == .Hydra { for i in 0..12 { let y = MIDDLE - 48.0 + 8.7 * i.to_f32(); c.line(at(x - 9.0, y), at(x + 9.0, y), 2.4, panel.hex(0x1A_1616)) } }
+        else if !is_steel {
+            for i in 0..STRINGS {
+                let y = string_y(i, x)
+                let px = x - lean * (y - MIDDLE) / 56.0
+                c.disc(at(px + 0.5, y + 0.8), 4.4, panel.hex(0).fade(0.35))
+                c.disc(at(px, y), 4.0, panel.hex(0x86_8686))
+                c.disc(at(px - 0.5, y - 0.6), 3.1, panel.hex(0xD0_D0D0))
+            }
+        }
+    }
+}
+priv fn bridge(mut c: panel.Canvas, g: Guitar, f: Finish) {
+    let metal = panel.hex(f.metal)
+    let dark = metal.mix(panel.hex(0), 0.5)
+    if g == .Butcher || g == .Wraith || g == .Hydra {
+        // A bar of saddles on two posts, and a tailpiece behind it, or a trapeze.
+        for x in [SADDLE, SADDLE + 52.0] {
+            let wide: f32 = if x == SADDLE { 13.0 } else { 17.0 }
+            c.fill(panel.rect(x - wide * 0.5 + 3.0, MIDDLE - 60.0, wide, 130.0), 7.0, panel.hex(0).fade(0.45))
+            for s in [-1.0f32, 1.0] { c.disc(at(x, MIDDLE + s * 60.0), 9.0, dark); c.disc(at(x - 0.6, MIDDLE + s * 60.0 - 0.8), 7.8, metal); c.line(at(x - 5.0, MIDDLE + s * 60.0), at(x + 5.0, MIDDLE + s * 60.0), 1.8, dark) }
+            c.fill(panel.rect(x - wide * 0.5, MIDDLE - 63.0, wide, 126.0), 6.0, dark)
+            c.fill(panel.rect(x - wide * 0.5, MIDDLE - 63.0, wide - 2.0, 125.0), 6.0, metal)
+            c.fill(panel.rect(x - wide * 0.5 + 1.5, MIDDLE - 58.0, 2.4, 116.0), 1.0, panel.hex(0xFF_FFFF).fade(0.75))
+        }
+        for i in 0..STRINGS { let y = string_y(i, SADDLE); c.fill(panel.rect(SADDLE - 5.0, y - 5.0, 10.0, 10.0), 2.0, dark); c.fill(panel.rect(SADDLE - 4.6, y - 4.6, 7.6, 8.0), 2.0, metal.mix(panel.hex(0xFF_FFFF), 0.25)) }
+        return
+    }
+    // A plate with six saddles that slide on screws.
+    let r = if g == .Undertaker { panel.rect(792.0, MIDDLE - 66.0, 156.0, 132.0) } else { panel.rect(SADDLE - 9.0, MIDDLE - 60.0, 62.0, 120.0) }
+    c.fill(panel.rect(r.x + 2.5, r.y + 4.5, r.width, r.height), 4.0, panel.hex(0).fade(0.45))
+    c.fill(r, 4.0, dark)
+    c.fill(panel.rect(r.x, r.y, r.width - 1.5, r.height - 2.0), 4.0, metal)
+    shade(mut c, panel.rect(r.x + 1.0, r.y + 1.0, r.width - 3.0, r.height * 0.5), panel.hex(0xFF_FFFF), if g == .Reaper { 0.12 } else { 0.42 }, true)
+    shade(mut c, panel.rect(r.x + 1.0, r.y + r.height * 0.55, r.width - 3.0, r.height * 0.43), panel.hex(0x18_1420), 0.42, false)
+    if g == .Undertaker { for p in [(800.0f32, -58.0f32), (800.0, 58.0), (940.0, -58.0), (940.0, 58.0)] { screw(mut c, p.0, MIDDLE + p.1, 3.0, 0.1 + p.0 * 0.001) } }
+    for i in 0..STRINGS {
+        let y = string_y(i, SADDLE)
+        c.line(at(SADDLE + 6.0, y), at(SADDLE + 42.0, y), 2.4, dark)
+        c.line(at(SADDLE + 6.0, y - 0.6), at(SADDLE + 42.0, y - 0.6), 0.9, metal.mix(panel.hex(0xFF_FFFF), 0.5))
+        c.fill(panel.rect(SADDLE - 5.0, y - 7.0, 24.0, 15.0), 2.0, panel.hex(0).fade(0.4))
+        c.fill(panel.rect(SADDLE - 6.0, y - 7.6, 23.0, 14.6), 2.0, dark)
+        c.fill(panel.rect(SADDLE - 6.0, y - 7.6, 22.0, 13.4), 2.0, metal.mix(panel.hex(0xFF_FFFF), if g == .Reaper { 0.10 } else { 0.30 }))
+        c.disc(at(SADDLE + 11.0, y - 3.8), 1.4, dark)
+        c.disc(at(SADDLE + 11.0, y + 2.8), 1.4, dark)
+    }
+}
+
+// --- Pedals and amps
+
+priv fn hammered(mut c: panel.Canvas, r: panel.Rect, color: u32) {
+    let base = paint(color)
+    c.fill(panel.rect(r.x + 3.0, r.y + 6.0, r.width, r.height), 11.0, panel.hex(0).fade(0.55))
+    c.fill(r, 10.0, panel.hex(color).mix(panel.hex(0), 0.55))
+    let inside = r.inset(2.0)
+    texture(mut c, panel.rect(inside.x + 7.0, inside.y, inside.width - 14.0, inside.height)) { x, y => enamel(base, r, x, y).pack() }
+    texture(mut c, panel.rect(inside.x, inside.y + 7.0, inside.width, inside.height - 14.0)) { x, y => enamel(base, r, x, y).pack() }
+    c.stroke(r.inset(1.0), 9.0, 1.4, panel.hex(0xFF_FFFF).fade(0.22))
+    for i in 0..4 { screw(mut c, if i % 2 == 0 { r.x + 9.0 } else { r.x + r.width - 9.0 }, if i < 2 { r.y + 9.0 } else { r.y + r.height - 9.0 }, 3.0, 0.06 + 0.13 * i.to_f32()) }
+}
+@inline
+priv fn enamel(base: Paint, r: panel.Rect, x: f32, y: f32) -> Paint {
+    let (u, v) = ((x - r.x) / r.width, (y - r.y) / r.height)
+    let dents = hills(x * 0.5, y * 0.5) - hills(x * 0.5 + 0.5, y * 0.5 + 0.7)
+    base.lit(1.16 - 0.42 * v - 0.25 * (u - 0.35).abs() + 0.10 * dents)
+}
+priv fn footswitch(mut c: panel.Canvas, x: f32, y: f32) {
+    c.disc(at(x + 1.5, y + 4.0), 16.0, panel.hex(0).fade(0.5))
+    let nut = [at(x + p.x * 16.0, y + p.y * 16.0) for p in [panel.point_on(i.to_f32() / 6.0 + 0.03) for i in 0..6]]
+    c.polygon(nut, panel.hex(0x8A_888A))
+    c.disc(at(x, y), 12.4, panel.hex(0x55_5355))
+    c.disc(at(x, y), 11.4, panel.hex(0xB9_B8BA))
+    c.disc(at(x - 1.0, y - 1.6), 9.2, panel.hex(0xE6_E5E7))
+    c.disc(at(x, y), 7.0, panel.hex(0xC4_C3C6))
+}
+pub const PEDALS: [u32; 4] = [0x2C_4A6E, 0x3C_6A3A, 0x54_357A, 0xA0_6A1E]
+/// Where the knobs of the pedals are: which pedal, and where on it.
+pub fn pedal_knob(n: u64) -> panel.Point {
+    let places: [(u64, f32, f32); 8] = [(0, 0.5, 52.0), (1, 0.22, 76.0), (1, 0.5, 76.0), (1, 0.78, 76.0), (2, 0.5, 52.0), (3, 0.28, 48.0), (3, 0.72, 48.0), (3, 0.5, 92.0)]
+    let (p, x, y) = places[n]
+    let r = pedal(p)
+    at(r.x + r.width * x, r.y + y)
+}
+pub fn switch_of(n: u64) -> panel.Point { let r = pedal(n); at(r.x + r.width * 0.5, r.y + r.height - 32.0) }
+
+/// Wooden boards for the pedals to stand on.
+priv fn floor(mut c: panel.Canvas) {
+    texture(mut c, panel.rect(0.0, 320.0, WIDTH, HEIGHT - 320.0)) { x, y =>
+        let row = (y / 46.0).to_u32()
+        let along = x + dust(row, 9) * 400.0
+        let seam = (y / 46.0).fract() * 46.0
+        let butt = (along / 390.0).fract() * 390.0
+        let grain = hills(along * 0.018, y * 0.55 + row.to_f32() * 40.0) * 0.6 + hills(along * 0.07, y * 1.8) * 0.4
+        let light = (0.62 + 0.55 * (grain - 0.4) + 0.12 * dust(row, (along / 390.0).to_u32())) * (if seam < 1.3 || butt < 1.2 { 0.35 } else { 1.0 }) * (1.0 - 0.45 * ((x - 580.0) / 640.0).abs())
+        Paint { r: 46.0 * light, g: 30.0 * light, b: 27.0 * light }.pack()
+    }
+    shade(mut c, panel.rect(0.0, 320.0, WIDTH, 10.0), panel.hex(0), 0.8, true)
+}
+priv fn paint_pedals(mut c: panel.Canvas) {
+    let names: [str; 4] = ["SQUEEZE", "DRIVE", "DRIFT", "HEARSE"]
+    let under: [str; 4] = ["compressor", "", "chorus", "tape echo"]
+    // Cables from one to the next, and on to the amp.
+    for i in 0..4 {
+        let r = pedal(i)
+        let (from, to) = (r.x + r.width - 2.0, if i < 3 { pedal(i + 1).x + 2.0 } else { head().x + 8.0 })
+        for (wide, color) in [(6.0f32, 0x08_0707u32), (1.6, 0x4A_4444)] { c.path([at(from + (to - from) * t, 640.0 + 5.0 * dsp.sine(t * 0.5)) for t in [k.to_f32() / 8.0 for k in 0..9]], wide, panel.hex(color)) }
+    }
+    for i in 0..4 {
+        let r = pedal(i)
+        hammered(mut c, r, PEDALS[i])
+        write(mut c, r.x + r.width * 0.5, r.y + 154.0, if i == 0 || i == 2 { 13.0 } else { 19.0 }, panel.hex(0xF8_EEDC), names[i])
+        write(mut c, r.x + r.width * 0.5, r.y + 166.0, 8.5, panel.hex(0xF8_EEDC).fade(0.7), under[i])
+        let s = switch_of(i)
+        footswitch(mut c, s.x, s.y)
+    }
+    for i in 0..8 { let p = pedal_knob(i); marks(mut c, p, 17.5, panel.hex(0xF8_EEDC).fade(0.6), false) }
+}
+
+/// How an amp is dressed: vinyl, grille, plate, the ink on it, and its knobs.
+@derive(Copy)
+pub struct Dress { vinyl: u32, piping: u32, plate: u32, pub ink: u32, pub knob: u32, glow: u32 }
+pub fn Amp.dress(a: Amp) -> Dress {
+    match a {
+        .Off => Dress { vinyl: 0x24_2224, piping: 0x4A_4648, plate: 0x3A_383A, ink: 0xA8_A09A, knob: 0x1A_181A, glow: 0x00_0000 }
+        .Glass => Dress { vinyl: 0x1C_1E22, piping: 0xC8_CCD2, plate: 0xB9_C0C8, ink: 0x14_2A4A, knob: 0x16_1618, glow: 0xFF_8A3A }
+        .Chime => Dress { vinyl: 0x4A_3A20, piping: 0xE8_D8A8, plate: 0x6A_1A20, ink: 0xF6_E6C0, knob: 0x1A_1412, glow: 0xFF_9A40 }
+        .Stack => Dress { vinyl: 0x16_1415, piping: 0xD8_B050, plate: 0xD6_AE58, ink: 0x1E_1208, knob: 0x18_1414, glow: 0xFF_6A20 }
+        .Slaughter => Dress { vinyl: 0x12_0E0F, piping: 0x9A_0A14, plate: 0x1E_1A1C, ink: 0xF0_E4DC, knob: 0x2A_2628, glow: 0xFF_2A14 }
+    }
+}
+pub const AMP_NAMES: [str; 6] = ["GAIN", "BASS", "MIDDLE", "TREBLE", "PRESENCE", "MASTER"]
+priv fn vinyl(mut c: panel.Canvas, r: panel.Rect, color: u32) {
+    let base = paint(color)
+    c.fill(panel.rect(r.x + 3.0, r.y + 7.0, r.width, r.height - 2.0), 10.0, panel.hex(0).fade(0.6))
+    texture(mut c, r) { x, y =>
+        let (u, v) = (x * 0.7, y * 0.7)
+        let bump = hills(u, v) - hills(u + 0.4, v + 0.5) + 0.5 * (hills(u * 2.1, v * 2.1) - hills(u * 2.1 + 0.7, v * 2.1 + 0.9))
+        let rim = ((x - r.x).min(r.x + r.width - x).min(y - r.y).min(r.y + r.height - y) / 7.0).min(1.0)
+        base.lit(0.55 + 0.6 * rim + 0.9 * bump - 0.2 * (y - r.y) / r.height).plus(5.0 * bump * 6.0).pack()
+    }
+}
+priv fn paint_amp(mut c: panel.Canvas, a: Amp, glowing: bool) {
+    let (r, g, p, d) = (head(), grille(), plate(), a.dress())
+    vinyl(mut c, r, d.vinyl)
+    c.stroke(panel.rect(g.x - 4.0, g.y - 4.0, g.width + 8.0, p.y + p.height - g.y + 8.0), 4.0, 2.4, panel.hex(d.piping))
+    // Tubes in the dark behind it.
+    texture(mut c, g) { _, y => let t = (y - g.y) / g.height; Paint { r: 12.0 + 14.0 * t, g: 9.0 + 8.0 * t, b: 9.0 + 7.0 * t }.pack() }
+    c.clip(g)
+    if a != .Off {
+        for i in 0..6 {
+            let big = i > 1 && i < 6
+            let x = g.x + (if big { 236.0 + 42.0 * (i - 2).to_f32() } else { 162.0 + 32.0 * i.to_f32() })
+            tube(mut c, x, g.y + g.height - 4.0, if big { 26.0 } else { 16.0 }, if big { 74.0 } else { 48.0 }, if glowing { 1.0 } else { 0.0 }, d.glow)
+        }
+    }
+    weave(mut c, a, g)
+    c.unclip()
+    // The plate.
+    let metal = paint(d.plate)
+    texture(mut c, p) { x, y =>
+        let brush = hills(x * 0.03 + 5.0, y * 2.2) * 0.6 + hills(x * 0.13, y * 4.1) * 0.4
+        let t = (y - p.y) / p.height
+        metal.lit(0.90 + 0.20 * (brush - 0.5) + 0.12 * dsp.sine((x * 0.0024 + 0.1 * t + 0.4).fract()) - 0.14 * t).pack()
+    }
+    c.fill(panel.rect(p.x, p.y, p.width, 1.2), 0.0, panel.hex(0xFF_FFFF).fade(0.5))
+    for i in 0..4 { screw(mut c, if i % 2 == 0 { p.x + 7.0 } else { p.x + p.width - 7.0 }, if i < 2 { p.y + 7.0 } else { p.y + p.height - 7.0 }, 2.8, 0.04 + 0.12 * i.to_f32()) }
+    for i in 0..6 { marks(mut c, amp_knob(i), 20.0, panel.hex(d.ink).fade(0.85), true) }
+}
+/// Cloth, basket weave, diamonds or steel, with the name on it.
+priv fn weave(mut c: panel.Canvas, a: Amp, g: panel.Rect) {
+    match a {
+        .Slaughter => {
+            // Bars like a cage.
+            for i in 0..22 { let x = g.x + 10.0 + 19.2 * i.to_f32(); c.line(at(x, g.y - 4.0), at(x, g.y + g.height + 4.0), 4.0, panel.hex(0x18_1516)); c.line(at(x - 1.0, g.y), at(x - 1.0, g.y + g.height), 1.0, panel.hex(0x6A_6266)) }
+        }
+        _ => {
+            let (step, ink): (f32, u32) = match a { .Glass => (6.0, 0x7E_848C), .Chime => (15.0, 0x9A_6A3A), .Stack => (8.0, 0x6A_625C), _ => (7.0, 0x3A_3638) }
+            let count = ((g.width + g.height) / step).to_u64() + 2
+            for way in 0..2 {
+                for i in 0..count {
+                    let x = g.x + i.to_f32() * step
+                    let (from, to) = if way == 0 { (at(x, g.y), at(x - g.height, g.y + g.height)) } else { (at(x - g.height, g.y), at(x, g.y + g.height)) }
+                    c.line(from, to, 1.7, panel.hex(0x0A_0808))
+                    c.line(at(from.x - 0.4, from.y - 0.5), at(to.x - 0.4, to.y - 0.5), 0.6, panel.hex(ink).fade(0.8))
+                }
+            }
+        }
+    }
+    shade(mut c, panel.rect(g.x, g.y, g.width, 18.0), panel.hex(0), 0.8, true)
+    let name: str = match a { .Off => "NO AMP", .Glass => "Glass", .Chime => "Chime", .Stack => "STACK", .Slaughter => "SLAUGHTER" }
+    let (x, y, size): (f32, f32, f32) = (g.x + 16.0, g.y + 38.0, if a == .Slaughter { 23.0 } else { 28.0 })
+    let ink = panel.hex(a.dress().piping)
+    c.text(at(x + 1.2, y + 2.4), size, panel.hex(0), name)
+    c.text(at(x + 0.6, y + 1.0), size, ink.mix(panel.hex(0), 0.5), name)
+    c.text(at(x, y), size, ink.mix(panel.hex(0xFF_FFFF), 0.3), name)
+}
+priv fn tube(mut c: panel.Canvas, x: f32, y: f32, w: f32, h: f32, heat: f32, glow: u32) {
+    let (light, glass) = (panel.hex(glow), panel.rect(x - w * 0.5, y - h, w, h - 7.0))
+    if heat > 0.0 {
+        c.glow(at(x, y - h * 0.5), h * 1.2, light.fade(0.40 * heat))
+        c.glow(at(x, y - h * 0.5), h * 0.55, light.fade(0.45 * heat))
+    }
+    c.fill(panel.rect(x - w * 0.5, y - 11.0, w, 11.0), 2.0, panel.hex(0x22_1816))
+    c.fill(glass, w * 0.48, panel.hex(0x9A_A0A8).fade(0.14))
+    let can = panel.rect(x - w * 0.29, y - h * 0.76, w * 0.58, h * 0.50)
+    c.fill(can, 2.0, panel.hex(0x34_3236).mix(light, 0.22 * heat))
+    c.fill(panel.rect(can.x, can.y, can.width * 0.3, can.height), 1.0, panel.hex(0x64_6066).mix(light, 0.3 * heat))
+    if heat > 0.0 {
+        for y in [can.y - 1.0, can.y + can.height + 1.5] { c.glow(at(x, y), w * 0.6, light.mix(panel.hex(0xFF_F0B0), 0.4).fade(heat)); c.glow(at(x, y), w * 0.24, panel.hex(0xFF_F0C0).fade(heat)) }
+    }
+    c.stroke(glass, w * 0.48, 1.0, panel.hex(0xD8_E0EA).fade(0.32))
+    c.line(at(glass.x + w * 0.18, glass.y + w * 0.5), at(glass.x + w * 0.18, glass.y + glass.height - 10.0), 1.4, panel.hex(0xFF_FFFF).fade(0.35))
+}
+/// Where the speakers are in the picture of a cabinet, and how large.
+pub fn Cab.cones(c: Cab) -> (Vec<panel.Point>, f32) {
+    let r = cloth()
+    let m = r.center()
+    match c {
+        .One => ([m], 50.0)
+        .Two => ([at(m.x - 45.0, m.y), at(m.x + 45.0, m.y)], 42.0)
+        .Four => ([at(m.x - 45.0, m.y - 28.0), at(m.x + 45.0, m.y - 28.0), at(m.x - 45.0, m.y + 28.0), at(m.x + 45.0, m.y + 28.0)], 26.0)
+        .Off => ([], 1.0)
+    }
+}
+priv fn paint_box(mut c: panel.Canvas, a: Amp, cab: Cab) {
+    let (r, d, (places, radius)) = (box_(), a.dress(), cab.cones())
+    vinyl(mut c, r, d.vinyl)
+    let g = cloth()
+    c.stroke(g.inset(-3.0), 3.0, 2.0, panel.hex(d.piping))
+    let thread = paint(match a { .Glass => 0x9C_A2A8, .Chime => 0x9A_7040, .Slaughter => 0x4A_4044, .Off => 0x5A_5456, _ => 0x8A_7A64 })
+    texture(mut c, g) { x, y =>
+        let (u, v) = (x * 0.62, y * 0.62)
+        let over = (u.to_u32() + v.to_u32()) % 2 == 0
+        let across = if over { v.fract() } else { u.fract() }
+        let bulge = 1.0 - (2.0 * across - 1.0) * (2.0 * across - 1.0)
+        let deep: f32 = 1.0
+        for p in places {
+            let q = ((x - p.x) * (x - p.x) + (y - p.y) * (y - p.y)).sqrt() / radius
+            if q < 1.05 { deep = if q > 0.97 { 0.55 } else if q > 0.84 { 0.16 + 2.2 * (0.13 - (q - 0.905).abs() * 2.0).max(0.0) } else if q > 0.30 { 0.13 + 0.26 * (q - 0.3) - 0.16 * (y - p.y) / radius } else { 0.42 - 0.5 * q - 0.5 * (y - p.y) / radius } }
+        }
+        thread.lit((0.45 + 0.65 * bulge) * (0.25 + 0.75 * deep.max(0.0)) * (0.92 + 0.2 * dust(u.to_u32(), v.to_u32()))).pack()
+    }
+    shade(mut c, panel.rect(g.x, g.y, g.width, 9.0), panel.hex(0), 0.6, true)
+}
+priv fn card(mut c: panel.Canvas, r: panel.Rect) {
+    c.fill(panel.rect(r.x + 2.0, r.y + 5.0, r.width, r.height), 9.0, panel.hex(0).fade(0.5))
+    c.fill(r, 8.0, panel.hex(0x16_1113))
+    shade(mut c, panel.rect(r.x + 2.0, r.y + 2.0, r.width - 4.0, 60.0), panel.hex(0x60_1820), 0.20, true)
+    c.stroke(r, 8.0, 1.0, panel.hex(0x5A_3A3A).fade(0.7))
+}
+
+/// Everything that stays where it is, once with the tubes cold and once hot.
+pub struct Scene { pub cold: panel.Canvas, hot: panel.Canvas, guitar: Guitar, amp: Amp, cab: Cab }
+pub fn Scene.new(width: u64, height: u64, p: Params) -> Scene {
+    let c = panel.Canvas.new(width, height, panel.Size { width: WIDTH.to_u32(), height: HEIGHT.to_u32() })
+    c.clear(panel.hex(0x0C_090A))
+    floor(mut c)
+    shade(mut c, panel.rect(0.0, 0.0, WIDTH, 44.0), panel.hex(0x40_1218), 0.35, false)
+    card(mut c, hands_card())
+    card(mut c, tab_card())
+    paint_pedals(mut c)
+    paint_guitar(mut c, p.guitar)
+    paint_box(mut c, p.amp, p.cab)
+    paint_amp(mut c, p.amp, false)
+    let hot = c.clone_pixels()
+    paint_amp(mut hot, p.amp, true)
+    Scene { cold: c, hot, guitar: p.guitar, amp: p.amp, cab: p.cab }
+}
+/// Paints again only what is another now.
+pub fn Scene.refresh(mut s: Scene, p: Params) {
+    if s.guitar != p.guitar { s.guitar = p.guitar; paint_guitar(mut s.cold, p.guitar) }
+    if s.cab != p.cab || s.amp != p.amp { s.cab = p.cab; paint_box(mut s.cold, p.amp, p.cab) }
+    if s.amp != p.amp { s.amp = p.amp; paint_amp(mut s.cold, p.amp, false); paint_amp(mut s.hot, p.amp, true) }
+}
+/// Lets the tubes behind the grille glow, as hot as `heat` from 0 to 1, on a canvas of the same size.
+pub fn Scene.warm_up(s: Scene, mut c: panel.Canvas, heat: f32) {
+    let count = c.pixels.len()
+    if heat <= 0.0 { return }
+    let (scale, g) = (c.scale(), grille())
+    let (left, top) = ((c.width.to_f32() - WIDTH * scale) * 0.5, (c.height.to_f32() - HEIGHT * scale) * 0.5)
+    let (x0, x1) = ((left + g.x * scale).max(0.0).to_u64(), (left + (g.x + g.width) * scale).max(0.0).to_u64())
+    for y in (top + g.y * scale).max(0.0).to_u64()..(top + (g.y + g.height) * scale).max(0.0).to_u64() {
+        let (from, to) = (y * c.width + x0, y * c.width + x1)
+        if to <= count { warm(s.cold.pixels[from..to], s.hot.pixels[from..to], (heat.min(1.0) * 256.0).to_u32(), mut c.pixels.items.slice_mut(from, to)) }
+    }
+}
+pub fn copy(from: [u32], mut to: Vec<u32>) requires from.len() <= to.len() {
+    let row = to.items.slice_mut(0, from.len())
+    for i in 0..row.len() { row[i] = from[i] }
+}
+priv fn warm(cold: [u32], hot: [u32], part: u32, mut out: [u32]) {
+    let keep = 256 - part
+    for i in 0..out.len() {
+        let (a, b) = (cold[i], hot[i])
+        let sides = ((a & 0xFF_00FF).wrapping_mul(keep)).wrapping_add((b & 0xFF_00FF).wrapping_mul(part)) >> 8
+        let green = ((a & 0xFF00) >> 8).wrapping_mul(keep).wrapping_add(((b & 0xFF00) >> 8).wrapping_mul(part))
+        out[i] = (sides & 0xFF_00FF) | (green & 0xFF00)
+    }
+}

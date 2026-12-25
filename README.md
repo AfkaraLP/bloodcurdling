@@ -157,24 +157,26 @@ impl panel.Panel for Face { fn new() -> Self { Face {} } }
 
 That's [`examples/gain`](examples/gain/src/gain.blood). It even has a test.
 
-## ⚰️ THE CRYPT: 12 PLUGINS! *12!!*
+## ⚰️ THE CRYPT: 13 PLUGINS! *13!!*
 
 *Family portraits, taken by `mise run look` (they do show up in photographs):*
 
 | | |
 |:-:|:-:|
-| ![Sanguine 50's window](docs/sanguine.png) | ![Mausoleum's window](docs/mausoleum.png) |
-| `sanguine` | `mausoleum` |
-| ![Autopsy's window](docs/autopsy.png) | ![Bonebox's window](docs/bonebox.png) |
-| `autopsy` | `bonebox` |
-| ![Tetrad's window](docs/tetrad.png) | ![Rime's window](docs/rime.png) |
-| `tetrad` | `rime` |
-| ![Gain's window](docs/gain.png) | ![Beep's window](docs/beep.png) |
-| `gain` | `beep` |
-| ![Tremolo's window](docs/tremolo.png) | ![Echo's window](docs/echo.png) |
-| `tremolo` | `echo` |
-| ![Arp's window](docs/arp.png) | ![XY Filter's window](docs/xy_filter.png) |
-| `arp` | `xy_filter` |
+| ![Catgut's window](docs/catgut.png) | ![Sanguine 50's window](docs/sanguine.png) |
+| `catgut` | `sanguine` |
+| ![Mausoleum's window](docs/mausoleum.png) | ![Autopsy's window](docs/autopsy.png) |
+| `mausoleum` | `autopsy` |
+| ![Bonebox's window](docs/bonebox.png) | ![Tetrad's window](docs/tetrad.png) |
+| `bonebox` | `tetrad` |
+| ![Rime's window](docs/rime.png) | ![Gain's window](docs/gain.png) |
+| `rime` | `gain` |
+| ![Beep's window](docs/beep.png) | ![Tremolo's window](docs/tremolo.png) |
+| `beep` | `tremolo` |
+| ![Echo's window](docs/echo.png) | ![Arp's window](docs/arp.png) |
+| `echo` | `arp` |
+| ![XY Filter's window](docs/xy_filter.png) |   |
+| `xy_filter` |   |
 
 ### 🍼 Baby bats
 
@@ -195,6 +197,7 @@ Whole plugins, each raised from the grave by an AI in one night (well, half an h
 
 | | |
 |---|---|
+| 🎸 [`catgut`](examples/catgut/src/catgut.blood) | six electric guitars made of nothing but physics, with hands, pedals, amps and squeaky fingers |
 | 🩸 [`sanguine`](examples/sanguine/src/sanguine.blood) | a tube amp that sags, glows and lets you drag the microphone, every pixel painted by hand |
 | 🔪 [`autopsy`](examples/autopsy/src/autopsy.blood) | a sampler: cut a WAV open and lay its pieces out on the keys |
 | 🥁 [`bonebox`](examples/bonebox/src/bonebox.blood) | eight drums made from nothing, and a grid to paint them on |

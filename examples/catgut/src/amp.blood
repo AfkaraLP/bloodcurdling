@@ -1,0 +1,333 @@
+/// What the guitar is plugged into: its own electronics, a compressor, a pedal, and four amps up to the speaker's
+/// terminals.
+///
+/// It's all one channel, and everything that bends the wave runs at four times the rate.
+namespace catgut
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Pedal { Off, Overdrive, Fuzz }
+@derive(Copy, Eq, vst.Choice)
+pub enum Amp {
+    /// Straight into the desk.
+    Off
+    /// American and clean until late.
+    Glass
+    /// A small one from London that is never quite clean.
+    Chime
+    /// British, with a cold tube in the middle.
+    Stack
+    /// One more tube than is good for anybody.
+    Slaughter
+}
+
+pub const OVER: f32 = 4.0
+
+/// How far a one-pole low-pass moves in one step.
+priv fn one_pole(hz: f32, rate: f32) -> f32 { 1.0 - (-std.f32.TAU * (hz / rate).min(0.45)).exp() }
+
+/// One tube: how much it makes of its input, how far off the middle it idles, below which frequency nothing gets in, and
+/// above which nothing gets out.
+@derive(Copy)
+priv struct Tube { gain: f32, bias: f32, low: f32, high: f32 }
+
+/// Everything that bends the wave: two for the pedal, four small tubes, and the two halves of the output stage.
+///
+/// They come one after the other, but all eight are worked out together: each takes what the one before made a
+/// 192,000th of a second ago. Nobody hears that, and it's as fast as having one tube.
+@derive(Copy)
+priv struct Tubes {
+    gain: simd<f32, 8>, bias: simd<f32, 8>, low: simd<f32, 8>, high: simd<f32, 8>, rest: simd<f32, 8>
+    leak: f32, fill: simd<f32, 8>, soft: simd<f32, 8>
+    cap: simd<f32, 8>, plate: simd<f32, 8>, charge: simd<f32, 8>, x: simd<f32, 8>, sum: simd<f32, 8>
+}
+priv fn Tubes.new(all: [Tube; 8], fast: f32) -> Tubes {
+    let (gain, bias, low, high) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8], [0.0f32; 8])
+    let (fill, soft) = ([0.0f32; 8], [0.0f32; 8])
+    for i in 0..8 {
+        gain[i] = all[i].gain
+        bias[i] = all[i].bias
+        low[i] = if all[i].low > 0.0 { one_pole(all[i].low, fast) } else { 0.0 }
+        high[i] = one_pole(all[i].high, fast)
+        // A transistor has no grid.
+        if i > 1 { fill[i] = 1.0 / (0.0035 * fast); soft[i] = 0.4 }
+    }
+    let (bias, zero) = (std.simd.f32x8.from_array(bias), dsp.wide.all(0.0))
+    let sum = (bias * bias + 1.0).sqrt()
+    Tubes {
+        gain: std.simd.f32x8.from_array(gain), bias, low: std.simd.f32x8.from_array(low), high: std.simd.f32x8.from_array(high), rest: bias / sum
+        leak: 1.0 / (0.028 * fast), fill: std.simd.f32x8.from_array(fill), soft: std.simd.f32x8.from_array(soft)
+        cap: zero, plate: zero, charge: zero, x: bias, sum
+    }
+}
+@inline
+priv fn Tubes.next(mut t: Tubes, x: simd<f32, 8>) {
+    let zero = dsp.wide.all(0.0)
+    t.cap += (x - t.cap) * t.low
+    let v = (x - t.cap).fma(t.gain, t.bias - t.charge)
+    // A grid that is pushed too far begins to conduct, and charges the capacitor in front of it. The tube is off
+    // balance until that has leaked away, which is how an amp chokes on a hard chord.
+    let over = (v - 1.4).max(zero)
+    t.charge += over.min(dsp.wide.all(6.0)) * t.fill - t.charge * t.leak
+    let v = v - over * t.soft
+    // The curve is x / sqrt(1 + x²), as its average on the way from the last sample to this one: that's what keeps high
+    // notes from folding back. Over a short way the middle is as good.
+    let (sum, way) = ((v * v + 1.0).sqrt(), v - t.x)
+    let is_short = dsp.wide.abs(way) < dsp.wide.all(0.05)
+    let y = dsp.wide.pick(is_short, v + t.x, sum - t.sum) / dsp.wide.pick(is_short, sum + t.sum, way)
+    t.x = v
+    t.sum = sum
+    t.plate += (y - t.rest - t.plate) * t.high
+}
+
+/// Bass, middle and treble the way amps have them: three pots and three capacitors that all lean on each other, as one
+/// filter of the third order. The formulas are David Yeh's.
+@derive(Copy)
+priv struct Parts { r1: f64, r2: f64, r3: f64, r4: f64, c1: f64, c2: f64, c3: f64 }
+@derive(Copy)
+pub struct Stack { b: [f64; 4], a: [f64; 4], s: [f64; 3] }
+pub fn Stack.new() -> Stack { Stack { b: [1.0, 0.0, 0.0, 0.0], a: [1.0, 0.0, 0.0, 0.0], s: [0.0; 3] } }
+priv fn Amp.parts(a: Amp) -> Parts {
+    match a {
+        .Glass => Parts { r1: 250.0e3, r2: 250.0e3, r3: 10.0e3, r4: 100.0e3, c1: 250.0e-12, c2: 100.0e-9, c3: 47.0e-9 }
+        .Chime => Parts { r1: 250.0e3, r2: 1.0e6, r3: 18.0e3, r4: 68.0e3, c1: 200.0e-12, c2: 22.0e-9, c3: 22.0e-9 }
+        .Slaughter => Parts { r1: 250.0e3, r2: 1.0e6, r3: 25.0e3, r4: 47.0e3, c1: 470.0e-12, c2: 22.0e-9, c3: 22.0e-9 }
+        _ => Parts { r1: 220.0e3, r2: 1.0e6, r3: 25.0e3, r4: 33.0e3, c1: 470.0e-12, c2: 22.0e-9, c3: 22.0e-9 }
+    }
+}
+/// The pots go from 0 to 1.
+pub fn Stack.set(mut k: Stack, amp: Amp, bass: f32, middle: f32, treble: f32, fast: f32) {
+    let p = amp.parts()
+    let (r1, r2, r3, r4, c1, c2, c3) = (p.r1, p.r2, p.r3, p.r4, p.c1, p.c2, p.c3)
+    let (t, m) = (treble.to_f64(), middle.to_f64())
+    // The bass pot turns logarithmically.
+    let l = (3.4 * (bass.to_f64() - 1.0)).exp()
+    let (c12, c13, c23, c123) = (c1 * c2, c1 * c3, c2 * c3, c1 * c2 * c3)
+    let b1 = t * c1 * r1 + m * c3 * r3 + l * (c1 * r2 + c2 * r2) + (c1 * r3 + c2 * r3)
+    let b2 = t * (c12 * r1 * r4 + c13 * r1 * r4) - m * m * (c13 * r3 * r3 + c23 * r3 * r3) + m * (c13 * r1 * r3 + c13 * r3 * r3 + c23 * r3 * r3) + l * (c12 * r1 * r2 + c12 * r2 * r4 + c13 * r2 * r4) + l * m * (c13 * r2 * r3 + c23 * r2 * r3) + (c12 * r1 * r3 + c12 * r3 * r4 + c13 * r3 * r4)
+    let b3 = l * m * (c123 * r1 * r2 * r3 + c123 * r2 * r3 * r4) - m * m * (c123 * r1 * r3 * r3 + c123 * r3 * r3 * r4) + m * (c123 * r1 * r3 * r3 + c123 * r3 * r3 * r4) + t * c123 * r1 * r3 * r4 - t * m * c123 * r1 * r3 * r4 + t * l * c123 * r1 * r2 * r4
+    let a1 = (c1 * r1 + c1 * r3 + c2 * r3 + c2 * r4 + c3 * r4) + m * c3 * r3 + l * (c1 * r2 + c2 * r2)
+    let a2 = m * (c13 * r1 * r3 - c23 * r3 * r4 + c13 * r3 * r3 + c23 * r3 * r3) + l * m * (c13 * r2 * r3 + c23 * r2 * r3) - m * m * (c13 * r3 * r3 + c23 * r3 * r3) + l * (c12 * r2 * r4 + c12 * r1 * r2 + c13 * r2 * r4 + c23 * r2 * r4) + (c12 * r1 * r4 + c13 * r1 * r4 + c12 * r3 * r4 + c12 * r1 * r3 + c13 * r3 * r4 + c23 * r3 * r4)
+    let a3 = l * m * (c123 * r1 * r2 * r3 + c123 * r2 * r3 * r4) - m * m * (c123 * r1 * r3 * r3 + c123 * r3 * r3 * r4) + m * (c123 * r3 * r3 * r4 + c123 * r1 * r3 * r3 - c123 * r1 * r3 * r4) + l * c123 * r1 * r2 * r4 + c123 * r1 * r3 * r4
+    // By the bilinear transform.
+    let c = 2.0 * fast.to_f64()
+    let (cc, ccc) = (c * c, c * c * c)
+    let over = -1.0 / (1.0 + a1 * c + a2 * cc + a3 * ccc)
+    k.b = [(-b1 * c - b2 * cc - b3 * ccc) * over, (-b1 * c + b2 * cc + 3.0 * b3 * ccc) * over, (b1 * c + b2 * cc - 3.0 * b3 * ccc) * over, (b1 * c - b2 * cc + b3 * ccc) * over]
+    k.a = [1.0, (-3.0 - a1 * c + a2 * cc + 3.0 * a3 * ccc) * over, (-3.0 + a1 * c + a2 * cc - 3.0 * a3 * ccc) * over, (-1.0 + a1 * c - a2 * cc + a3 * ccc) * over]
+}
+@inline
+pub fn Stack.next(mut k: Stack, x: f32) -> f32 {
+    let x = x.to_f64()
+    let y = k.b[0] * x + k.s[0]
+    k.s[0] = k.b[1] * x - k.a[1] * y + k.s[1]
+    k.s[1] = k.b[2] * x - k.a[2] * y + k.s[2]
+    k.s[2] = k.b[3] * x - k.a[3] * y
+    y.to_f32()
+}
+
+/// An amp in numbers: its tubes in order, behind which of them the tone stack is, and how its large tubes behave.
+@derive(Copy)
+priv struct Circuit {
+    tubes: [Tube; 4], stack: u64
+    /// What the gain knob, which is always behind the first tube, can do at most, and how much of the highs gets past it when it's low.
+    reach: f32, bright: f32
+    /// After the tone stack, which swallows most of the sound.
+    lift: f32
+    drive: f32, bias: f32
+    /// How much the supply gives in, and how much of the speaker's own resonance shows.
+    sag: f32, loose: f32
+    level: f32
+}
+priv const NONE: Tube = Tube { gain: 1.0, bias: 0.0, low: 0.0, high: 20_000.0 }
+priv fn Amp.plan(a: Amp) -> Circuit {
+    match a {
+        .Glass => Circuit {
+            tubes: [Tube { gain: 1.7, bias: 0.22, low: 22.0, high: 16_000.0 }, Tube { gain: 2.6, bias: 0.25, low: 28.0, high: 14_000.0 }, NONE, NONE]
+            stack: 1, reach: 6.0, bright: 0.35, lift: 3.4, drive: 1.15, bias: 0.05, sag: 0.22, loose: 0.45, level: 0.80
+        }
+        .Chime => Circuit {
+            tubes: [Tube { gain: 3.2, bias: 0.3, low: 60.0, high: 15_000.0 }, Tube { gain: 4.0, bias: 0.42, low: 70.0, high: 12_000.0 }, NONE, NONE]
+            stack: 2, reach: 5.5, bright: 0.5, lift: 2.6, drive: 2.1, bias: 0.24, sag: 0.5, loose: 1.0, level: 0.42
+        }
+        .Stack => Circuit {
+            tubes: [Tube { gain: 3.4, bias: 0.25, low: 70.0, high: 13_000.0 }, Tube { gain: 4.6, bias: 0.75, low: 60.0, high: 9_000.0 }, Tube { gain: 5.0, bias: 0.25, low: 30.0, high: 9_000.0 }, NONE]
+            stack: 3, reach: 9.0, bright: 0.45, lift: 2.1, drive: 1.7, bias: 0.06, sag: 0.35, loose: 0.6, level: 0.36
+        }
+        _ => Circuit {
+            tubes: [Tube { gain: 4.0, bias: 0.25, low: 95.0, high: 12_000.0 }, Tube { gain: 7.0, bias: 0.35, low: 150.0, high: 9_000.0 }, Tube { gain: 6.5, bias: 0.8, low: 90.0, high: 7_500.0 }, Tube { gain: 5.0, bias: 0.2, low: 40.0, high: 7_500.0 }]
+            stack: 4, reach: 14.0, bright: 0.3, lift: 2.1, drive: 1.25, bias: 0.04, sag: 0.12, loose: 0.7, level: 0.34
+        }
+    }
+}
+
+/// What the knobs come to.
+@derive(Copy)
+pub struct Dials { gain: f32, bass: f32, middle: f32, treble: f32, presence: f32, master: f32, drive: f32, color: f32, boost: f32 }
+pub fn Dials.of(p: Params) -> Dials {
+    // A logarithmic pot: a tenth in the middle.
+    let turn = (dsp.exp2(p.gain * 0.634) - 1.0) / 80.0
+    Dials { gain: turn, bass: p.bass * 0.1, middle: p.middle * 0.1, treble: p.treble * 0.1, presence: p.presence * 0.1, master: (dsp.exp2(p.master * 0.5) - 1.0) / 31.0, drive: p.drive * 0.1, color: p.color * 0.1, boost: dsp.gain(p.boost) }
+}
+priv fn Dials.towards(mut d: Dials, to: Dials, step: f32) {
+    d.gain += (to.gain - d.gain) * step
+    d.bass += (to.bass - d.bass) * step
+    d.middle += (to.middle - d.middle) * step
+    d.treble += (to.treble - d.treble) * step
+    d.presence += (to.presence - d.presence) * step
+    d.master += (to.master - d.master) * step
+    d.drive += (to.drive - d.drive) * step
+    d.color += (to.color - d.color) * step
+    d.boost += (to.boost - d.boost) * step
+}
+
+pub struct Rig {
+    rate: f32
+    /// Which amp and pedal are plugged in. Others are only plugged in while it's silent.
+    pub amp: Amp, pub pedal: Pedal
+    plan: Circuit
+    dials: Dials
+    coil: dsp.Filter
+    squash: dsp.Follower
+    lifter: dsp.Four
+    // The pedal.
+    tight: f32, soft: f32, dull: f32, hold: f32, muddy: f32
+    tubes: Tubes
+    // The amp.
+    stack: Stack
+    cut: f32, edge: f32, supply: f32, load: f32, swing: f32
+    /// Worked out once in a while: what the gain knob's capacitor lets past, and what the output stage makes of its input.
+    passes: f32, power: f32
+    // The speaker as the amp feels it.
+    cone: dsp.Filter, wire: dsp.Filter, block: dsp.Filter
+}
+pub fn Rig.new(p: Params, rate: f32) -> Rig {
+    let flat = dsp.low_pass(20_000.0, 0.7, rate)
+    let r = Rig {
+        rate, amp: p.amp, pedal: p.pedal, plan: p.amp.plan(), dials: Dials.of(p), coil: dsp.Filter.new(flat), squash: dsp.Follower.new(rate, 0.004, 0.18), lifter: dsp.Four.new()
+        tight: 0.0, soft: 0.0, dull: 0.0, hold: 0.0, muddy: 0.0, tubes: Tubes.new([NONE; 8], rate * OVER)
+        stack: Stack.new(), cut: 0.0, edge: 0.0, supply: 1.0, load: 0.0, swing: 0.0, passes: 0.0, power: 1.0
+        cone: dsp.Filter.new(flat), wire: dsp.Filter.new(flat), block: dsp.Filter.new(dsp.high_pass(38.0, 0.7, rate))
+    }
+    r.plug_in(p.amp, p.pedal)
+    r
+}
+/// Another amp or pedal, switched on and warm.
+pub fn Rig.plug_in(mut r: Rig, amp: Amp, pedal: Pedal) {
+    let plan = amp.plan()
+    r.amp = amp
+    r.pedal = pedal
+    r.plan = plan
+    let half = Tube { gain: 1.0, bias: plan.bias, low: 0.0, high: 60_000.0 }
+    let transistor = Tube { gain: 1.0, bias: if pedal == .Fuzz { FUZZY } else { 0.0 }, low: 0.0, high: 60_000.0 }
+    r.tubes = Tubes.new([Tube { bias: 0.0, ..transistor }, transistor, plan.tubes[0], plan.tubes[1], plan.tubes[2], plan.tubes[3], half, half], r.rate * OVER)
+    r.stack = Stack.new()
+    r.stack.set(amp, r.dials.bass, r.dials.middle, r.dials.treble, r.rate * OVER)
+    r.cut = 0.0
+    r.edge = 0.0
+    r.tight = 0.0
+    r.soft = 0.0
+    r.dull = 0.0
+    r.hold = 0.0
+    r.muddy = 0.0
+    r.supply = 1.0
+    r.load = 0.0
+    r.swing = 0.0
+    r.cone.set(dsp.bell(88.0, 1.1, 5.5 * plan.loose, r.rate))
+    r.wire.set(dsp.high_shelf(2600.0, 0.6, 2.0 * plan.loose, r.rate))
+}
+/// Once every [[TICK]] frames: the knobs get where they are going.
+pub fn Rig.tick(mut r: Rig, b: Build, p: Params) {
+    let to = Dials.of(p)
+    let was = r.dials
+    r.dials.towards(to, 1.0 - (-TICK.to_f32() / (r.rate * 0.02)).exp())
+    let d = r.dials
+    r.passes = r.plan.bright * d.gain.sqrt() * (1.0 - d.gain)
+    r.power = d.master * r.plan.drive * 7.0 / r.supply
+    if (d.bass - was.bass).abs() + (d.middle - was.middle).abs() + (d.treble - was.treble).abs() > 0.000_01 { r.stack.set(r.amp, d.bass, d.middle, d.treble, r.rate * OVER) }
+    // The pickups that are switched on ring as one. Turning the tone down first damps them, and then buries them.
+    let (hz, q, sum): (f32, f32, f32) = (0.0, 0.0, 0.0001)
+    for i in 0..3 { let w = b.blend[vst.Choice.index(p.pickup)][i] * b.pickups[i].level; hz += b.pickups[i].hz * w; q += b.pickups[i].q * w; sum += w }
+    let t = p.tone * 0.1
+    let (bright, dark) = ((t * 1.6 - 0.6).max(0.0), (1.0 - t * 1.6).max(0.0))
+    r.coil.set(dsp.low_pass(hz / sum * dsp.exp2(-3.0 * dark - 0.35 * (1.0 - bright)), dsp.mix(0.72, q / sum, bright), r.rate))
+}
+
+/// Where the second transistor of the fuzz idles.
+priv const FUZZY: f32 = 0.55
+/// One frame, from the pickups to the speaker's terminals.
+@inline
+pub fn Rig.next(mut r: Rig, x: f32, squeeze: f32) -> f32 {
+    let x = r.coil.next(x)
+    if squeeze > 0.0 {
+        let level = r.squash.next(x)
+        // Whatever is above -34 dB comes down, up to five to one, and all of it is lifted again.
+        let over = dsp.log2((level * 50.0).max(1.0))
+        x *= dsp.exp2(squeeze * (1.9 - 0.8 * over))
+    }
+    let y = lifted(mut r, x)
+    if r.amp == .Off { return y }
+    r.block.next(r.wire.next(r.cone.next(y)))
+}
+priv fn lifted(mut r: Rig, x: f32) -> f32 {
+    let four = r.lifter
+    let y = four.next(x) { v => r.fast(v) }
+    r.lifter = four
+    // Once a frame is enough for the supply.
+    r.load += (r.swing - r.load) * (360.0 / (r.rate * OVER))
+    r.supply += ((1.0 - r.plan.sag * r.load * 0.75).max(0.3) - r.supply) * (220.0 / (r.rate * OVER))
+    y
+}
+/// The same at four times the rate.
+@inline
+priv fn Rig.fast(mut r: Rig, x: f32) -> f32 {
+    let step = 1.0 / (r.rate * OVER)
+    // What the pedal and the amp made last time.
+    let was = r.tubes.plate
+    let (first, second): (f32, f32) = (0.0, 0.0)
+    let x = x
+    match r.pedal {
+        .Off => {}
+        .Overdrive => {
+            // The bass stays out of the diodes, and the clean sound goes along beside them.
+            r.tight += (x - r.tight) * (4524.0 * step)
+            r.hold += ((x - r.tight) * (5.0 + 110.0 * r.dials.drive * r.dials.drive) - r.hold) * (34_000.0 * step).min(0.9)
+            first = r.hold * 2.2
+            r.dull += (x * 0.9 + was.lane(0) * 0.26 - r.dull) * ((3200.0 + 34_000.0 * r.dials.color * r.dials.color) * step).min(0.9)
+            x = r.dull * r.dials.boost
+        }
+        .Fuzz => {
+            // Two transistors, the second one far off its middle.
+            r.tight += (x - r.tight) * (440.0 * step)
+            first = (x - r.tight) * (6.0 + 90.0 * r.dials.drive * r.dials.drive)
+            r.hold += (was.lane(0) - r.hold) * (190.0 * step)
+            second = (was.lane(0) - r.hold) * (3.0 + 9.0 * r.dials.drive)
+            r.soft += (was.lane(1) - r.soft) * (28_000.0 * step).min(0.9)
+            // The tone knob goes from what's below 500 Hz to what's above it.
+            r.muddy += (r.soft - r.muddy) * (3100.0 * step)
+            x = (r.muddy * (1.0 - r.dials.color) * 1.5 + (r.soft - r.muddy) * r.dials.color * 1.3) * 0.24 * r.dials.boost
+        }
+    }
+    if r.amp == .Off {
+        r.tubes.next(std.simd.f32x8.from_array([first, second, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+        return x
+    }
+    // Into the first tube, the gain knob, the second, and the third and fourth if there are any.
+    let y = was.lane(2)
+    // Turned down, the knob lets the highs past through a small capacitor.
+    r.cut += (y - r.cut) * (9400.0 * step)
+    let wiper = (y * r.dials.gain + (y - r.cut) * r.passes) * r.plan.reach
+    let (third, fourth, last): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    let toned = r.stack.next(if r.plan.stack == 1 { wiper } else if r.plan.stack == 2 { was.lane(3) } else if r.plan.stack == 3 { was.lane(4) } else { was.lane(5) }) * r.plan.lift
+    if r.plan.stack == 1 { wiper = toned; last = was.lane(3) } else { third = was.lane(3); fourth = was.lane(4); last = toned }
+
+    // The large tubes: one half pushes, the other pulls, and both drink from a supply that gives in.
+    r.edge += (last - r.edge) * (12_500.0 * step)
+    let v = (last + (last - r.edge) * r.dials.presence * 1.1) * r.power
+    r.tubes.next(std.simd.f32x8.from_array([first, second, x, wiper, third, fourth, v, -v]))
+    let y = (was.lane(6) - was.lane(7)) * 0.5 * r.supply
+    r.swing = y.abs()
+    y * r.plan.level
+}
+/// How hard the large tubes work, from 0 to 1.
+pub fn Rig.effort(r: Rig) -> f32 { if r.amp == .Off { 0.0 } else { (r.load * 1.3).min(1.0) } }
+pub fn Rig.latency(r: Rig) -> u32 { r.lifter.latency() }

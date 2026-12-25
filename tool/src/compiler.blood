@@ -105,6 +105,10 @@ pub fn Desk.refresh(d: Desk, at: str, name: str, kind: Copied) needs { std.sys.F
     }
     let changed = false
     for (home, from) in copied { if copy_tree(from, "$at/$home", how_built(kind))? { changed = true } }
+    // One that moved to the other folder would be there twice.
+    for h in HOMES { for there in folders("$at/$h") {
+        if !copied.any({ c => c.0 == "$h/$there" }) { let _ = try std.sys.Fs.remove_tree("$at/$h/$there"); changed = true }
+    } }
     if !exists("$at/workspace.blood") || read("$at/workspace.blood")? != manifest { write("$at/workspace.blood", manifest)?; changed = true }
     if changed { for slow in [false, true] { let _ = try std.sys.Fs.remove("${made(at, slow)}.of") } }
 }

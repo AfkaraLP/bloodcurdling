@@ -1,0 +1,139 @@
+/// Six electric guitars in numbers: what they are strung with, where their pickups sit, and how much of a note
+/// their wood swallows.
+namespace catgut
+
+pub const STRINGS: u64 = 6
+
+/// Named after what they do to people.
+@derive(Copy, Eq, vst.Choice)
+pub enum Guitar { Banshee, Undertaker, Butcher, Wraith, Reaper, Hydra }
+/// The switch. On a guitar with two pickups, the places in between are both of them, one louder than the other.
+@derive(Copy, Eq, vst.Choice)
+pub enum Pickup { Neck, @vst.Choice(name: "Neck + Mid") NeckMiddle, Middle, @vst.Choice(name: "Mid + Bridge") MiddleBridge, Bridge }
+@derive(Copy, Eq, vst.Choice)
+pub enum Tuning {
+    Standard, @vst.Choice(name: "Half Step Down") HalfDown, @vst.Choice(name: "Drop D") DropD, @vst.Choice(name: "D Standard") Down
+    @vst.Choice(name: "Drop C") DropC, @vst.Choice(name: "Open G") OpenG, @vst.Choice(name: "Open D") OpenD, @vst.Choice(name: "DADGAD") Dadgad
+    @vst.Choice(name: "Baritone B") Baritone
+}
+
+/// The keys of the open strings, from the lowest.
+pub fn Tuning.keys(t: Tuning) -> [i32; 6] {
+    match t {
+        .Standard => [40, 45, 50, 55, 59, 64]
+        .HalfDown => [39, 44, 49, 54, 58, 63]
+        .DropD => [38, 45, 50, 55, 59, 64]
+        .Down => [38, 43, 48, 53, 57, 62]
+        .DropC => [36, 43, 48, 53, 57, 62]
+        .OpenG => [38, 43, 50, 55, 59, 62]
+        .OpenD => [38, 45, 50, 54, 57, 62]
+        .Dadgad => [38, 45, 50, 55, 57, 62]
+        .Baritone => [35, 40, 45, 50, 54, 59]
+    }
+}
+
+/// A coil under the strings, or two of them side by side that cancel hum and some of the highs with it.
+@derive(Copy)
+pub struct Coil {
+    /// Millimetres from the bridge to its middle, under the lowest string, and how much closer the highest one is.
+    from_bridge: f32, slant: f32 = 0.0
+    /// Between the two coils of a humbucker, or 0.
+    apart: f32 = 0.0
+    /// Where it rings together with the cable, and how much.
+    hz: f32, q: f32
+    level: f32
+}
+/// One guitar.
+@derive(Copy)
+pub struct Build {
+    /// From the bridge to the nut, in millimetres.
+    pub scale: f32
+    pub frets: i32
+    pub pickups: [Coil; 3]
+    /// How loud each of the three is at each place of the switch.
+    pub blend: [[f32; 3]; 5]
+    /// Seconds in which the lowest open string falls by 60 dB, by itself.
+    pub sustain: f32
+    /// How easily the bridge gives way. It's where the strings hear each other, and what a hollow body has more of.
+    pub give: f32
+    /// Where the body rings, lowest first, in hertz.
+    pub body: [f32; 8]
+    /// How much its body hears of the amp.
+    pub howls: f32
+    /// Whether every string has a thin twin beside it.
+    pub is_double: bool
+}
+priv fn single(from_bridge: f32, slant: f32, hz: f32, q: f32, level: f32) -> Coil { Coil { from_bridge, slant, hz, q, level } }
+priv fn double(from_bridge: f32, hz: f32, q: f32, level: f32) -> Coil { Coil { from_bridge, apart: 18.5, hz, q, level } }
+
+const FIVE: [[f32; 3]; 5] = [[1.0, 0.0, 0.0], [0.62, 0.62, 0.0], [0.0, 1.0, 0.0], [0.0, 0.62, 0.62], [0.0, 0.0, 1.0]]
+const TWO: [[f32; 3]; 5] = [[1.0, 0.0, 0.0], [0.75, 0.0, 0.35], [0.6, 0.0, 0.6], [0.35, 0.0, 0.75], [0.0, 0.0, 1.0]]
+
+/// Its name on the headstock, and what it is.
+pub fn Guitar.about(g: Guitar) -> (str, str) {
+    match g {
+        .Banshee => ("BANSHEE", "three single coils, bolt-on maple")
+        .Undertaker => ("UNDERTAKER", "two single coils on a steel plate")
+        .Butcher => ("BUTCHER", "two humbuckers in a slab of mahogany")
+        .Wraith => ("WRAITH", "humbuckers in a body half full of air")
+        .Reaper => ("REAPER", "hot humbuckers for low tunings")
+        .Hydra => ("HYDRA", "twelve strings and two bright coils")
+    }
+}
+pub fn Guitar.build(g: Guitar) -> Build {
+    match g {
+        .Banshee => Build {
+            scale: 648.0, frets: 22
+            pickups: [single(162.0, 0.0, 4300.0, 2.2, 1.0), single(98.0, 0.0, 4400.0, 2.3, 1.08), single(48.0, 9.0, 4100.0, 2.1, 1.35)], blend: FIVE
+            sustain: 13.0, give: 0.0011, body: [118.0, 196.0, 262.0, 371.0, 498.0, 702.0, 1010.0, 1490.0], howls: 0.5, is_double: false
+        }
+        .Undertaker => Build {
+            scale: 648.0, frets: 22
+            pickups: [single(158.0, 0.0, 3300.0, 1.5, 0.95), single(98.0, 0.0, 4000.0, 2.0, 0.0), single(45.0, 14.0, 3800.0, 2.7, 1.55)], blend: TWO
+            sustain: 12.0, give: 0.0016, body: [104.0, 178.0, 284.0, 402.0, 561.0, 788.0, 1190.0, 1730.0], howls: 0.7, is_double: false
+        }
+        .Butcher => Build {
+            scale: 628.0, frets: 22
+            pickups: [double(152.0, 2700.0, 1.5, 0.95), double(98.0, 2700.0, 1.5, 0.0), double(45.0, 2900.0, 1.6, 1.5)], blend: TWO
+            sustain: 17.0, give: 0.0007, body: [92.0, 165.0, 238.0, 330.0, 455.0, 640.0, 920.0, 1330.0], howls: 0.6, is_double: false
+        }
+        .Wraith => Build {
+            scale: 628.0, frets: 22
+            pickups: [double(154.0, 3000.0, 1.4, 0.9), double(98.0, 3000.0, 1.4, 0.0), double(46.0, 3200.0, 1.5, 1.35)], blend: TWO
+            sustain: 9.0, give: 0.0052, body: [112.0, 187.0, 241.0, 346.0, 437.0, 590.0, 845.0, 1240.0], howls: 1.6, is_double: false
+        }
+        .Reaper => Build {
+            scale: 660.0, frets: 24
+            pickups: [double(150.0, 3600.0, 1.0, 1.5), double(98.0, 3600.0, 1.0, 0.0), double(41.0, 3900.0, 1.05, 2.5)], blend: TWO
+            sustain: 16.0, give: 0.0006, body: [88.0, 158.0, 251.0, 366.0, 520.0, 733.0, 1080.0, 1610.0], howls: 0.8, is_double: false
+        }
+        .Hydra => Build {
+            scale: 628.0, frets: 21
+            pickups: [single(150.0, 0.0, 4800.0, 1.8, 0.7), single(98.0, 0.0, 4800.0, 1.8, 0.0), single(50.0, 0.0, 5200.0, 1.9, 1.1)], blend: TWO
+            sustain: 9.0, give: 0.0026, body: [109.0, 192.0, 270.0, 388.0, 510.0, 690.0, 980.0, 1420.0], howls: 1.0, is_double: true
+        }
+    }
+}
+/// How far from the bridge a pickup is under each string.
+pub fn Coil.under(c: Coil, string: u64) -> f32 { c.from_bridge - c.slant * string.to_f32() / 5.0 }
+
+/// What a set of 10-46 is like, from the lowest string. `stiff` is how far a string's overtones are sharp at the
+/// open one, `pull` how hard its waves tug at the bridge, `wound` how many millimetres apart its windings are.
+@derive(Copy)
+pub struct Gauge { stiff: f32, pull: f32, wound: f32, sustain: f32, level: f32 }
+pub fn gauge(string: u64) -> Gauge {
+    let all: [Gauge; 6] = [
+        Gauge { stiff: 6.0e-5, pull: 1.00, wound: 0.46, sustain: 1.00, level: 0.92 }
+        Gauge { stiff: 5.0e-5, pull: 0.82, wound: 0.38, sustain: 0.92, level: 0.94 }
+        Gauge { stiff: 3.5e-5, pull: 0.60, wound: 0.30, sustain: 0.82, level: 0.96 }
+        Gauge { stiff: 6.5e-5, pull: 0.42, wound: 0.0, sustain: 0.66, level: 1.10 }
+        Gauge { stiff: 3.0e-5, pull: 0.31, wound: 0.0, sustain: 0.56, level: 0.95 }
+        Gauge { stiff: 1.5e-5, pull: 0.24, wound: 0.0, sustain: 0.48, level: 0.92 }
+    ]
+    all[string]
+}
+/// The twin of a string on a guitar with twelve: how many semitones above, and its own numbers.
+pub fn twin(string: u64) -> (f32, Gauge) {
+    let plain = Gauge { stiff: 2.2e-5, pull: 0.22, wound: 0.0, sustain: 0.44, level: 0.62 }
+    if string < 4 { (12.0, Gauge { stiff: 5.0e-5 - 1.0e-5 * string.to_f32(), sustain: 0.6 - 0.05 * string.to_f32(), ..plain }) } else { (0.04, Gauge { level: 0.8, ..plain }) }
+}

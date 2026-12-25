@@ -1,0 +1,601 @@
+/// Six strings, as the waves that run up and down them.
+///
+/// Whatever happens to a string travels both ways, turns over at the fret and at the bridge, and comes back. So each
+/// one is two delays: `right` holds what runs from the bridge to the fret, `left` what comes back. A place on the
+/// string is a place in both, their sum is how fast the string moves there, and everything that touches it does so
+/// at its own place: the pick, the palm, a finger on a harmonic, the frets it rattles against, the pickups.
+///
+/// ```text
+/// bridge  ── right ──────────────>  fret: what the string loses, and its stiffness
+///         <────────────── left ──
+/// ```
+///
+/// Each string moves in two directions that hardly know of each other: up and down in the first group of eight lanes,
+/// along the top in the second. On a guitar with twelve strings, the second group is the thin twins instead.
+namespace catgut
+
+/// Six and six.
+pub const LINES: u64 = 12
+/// How many frames apart the slow things are.
+pub const TICK: u64 = 16
+/// How many all-passes make a string stiff.
+priv const STIFF: u64 = 4
+/// Where a string's lane is among the sixteen.
+@inline
+priv fn slot(line: u64) -> u64 { if line < STRINGS { line } else { line + 2 } }
+
+/// What a string is made of, and what is done to its sound where it ends.
+@derive(Copy)
+priv struct Line {
+    /// Its pitch without a finger on it, and how many frames a wave takes per millimetre.
+    open_hz: f32, per_mm: f32
+    stiff: f32
+    /// Seconds to fall by 60 dB: the lowest overtones, and those at 5 kHz.
+    low: f32, high: f32
+    /// What it sounds at, and what that comes to: how long the way down and back is, and what the filters take of it.
+    hz: f32
+    late: f32
+    /// How much shorter it got under its own tension.
+    tension: f32
+    /// How much faster it dies because something soft touches it: 0 for nothing.
+    damp: f32
+}
+/// How a string is read at its fret: from where, and with which weights for eight samples in a row.
+@derive(Copy)
+priv struct Reach { right: u64, taps: simd<f32, 8>, left: u64 }
+
+/// A pick or a finger that takes the string along, and lets go of it.
+@derive(Copy)
+pub struct Attack {
+    /// Frames it holds on, and takes to slip off.
+    pub hold: f32, pub slip: f32
+    /// How hard, up and down, and along the top.
+    pub force: f32, pub along: f32
+    /// Frames from the bridge.
+    pub place: u64
+    /// How much of the string's old sound it stops, and how rough it is.
+    pub stop: f32, pub rough: f32
+}
+/// Something that touches a string for a while.
+@derive(Copy)
+priv struct Touching { place: u64, strength: f32, frames: u64 }
+/// A finger that slides along the windings.
+@derive(Copy)
+priv struct Squeak { at: f32, frames: f32, speed: f32, phase: f32, level: f32 }
+
+/// How much of a coil is in the sound, on its way to `to`.
+@derive(Copy)
+priv struct Tap { now: f32, to: f32 }
+
+pub struct Strings {
+    rate: f32
+    /// A row for each wave, first those from the bridge and then those from the fret. Each is a ring of `size` samples that
+    /// is there twice, one after the other, so that anything up to `size` ago is in one piece.
+    waves: Vec<f32>
+    size: u64
+    at: u64
+    lines: [Line; 12]
+    reach: [Reach; 12]
+    /// The reach from before a finger moved, and how much of it is still heard.
+    before: [Reach; 12]
+    fade: [f32; 12]
+    /// Loss: a gain and a low-pass, with its memory.
+    gain: [simd<f32, 8>; 2], dull: [simd<f32, 8>; 2], kept: [simd<f32, 8>; 2]
+    /// Stiffness: one setting for four all-passes in a row.
+    bend: [simd<f32, 8>; 2], chain: [[simd<f32, 8>; 5]; 2]
+    energy: [simd<f32, 8>; 2]
+    /// The bridge.
+    pull: [simd<f32, 8>; 2], give: [simd<f32, 8>; 2]
+    body: Body
+    /// How much of up and down turns into along the top on each round, and back.
+    twist: simd<f32, 8>
+    /// Six coils: two for each pickup.
+    taps: [Tap; 6]
+    coils: [[u64; 12]; 6]
+    /// Where that is in `waves`: on the way there, and on the way back.
+    there: [[u64; 12]; 6], back: [[u64; 12]; 6]
+    level: [simd<f32, 8>; 2]
+    /// How far the string is from where it rests over the pickups, and how much that matters.
+    away: [simd<f32, 8>; 2], magnet: [simd<f32, 8>; 2]
+    /// The frets: where the string would hit them, how far from them it is, and how far it may go.
+    rattle: [u64; 6], height: [f32; 6], room: [f32; 6]
+    /// Whether it moves far enough for that.
+    slaps: [bool; 6]
+    attacks: [Attack; 12], ages: [f32; 12]
+    /// Whether any of them is going on.
+    is_struck: bool
+    touches: [Touching; 6]
+    squeaks: [Squeak; 6]
+    noise: dsp.Noise
+    /// How well the air can still move each string. The farther they swing already, the less.
+    ease: simd<f32, 8>
+    /// How strong the air is, and how much of it goes along with what each string does already.
+    wind: f32, along: simd<f32, 8>
+    /// Which of them a hand leaves to it.
+    pub hears: [bool; 6]
+    /// Whether nothing moves at all.
+    pub sleeps: bool
+    /// Whether the second group are twins.
+    pub is_double: bool
+}
+
+/// The body and the neck, as eight places where they ring. The bridge moves with their sum, takes energy out of the
+/// strings where they ring, and hands it to the other strings.
+@derive(Copy)
+priv struct Body { low: simd<f32, 8>, high: simd<f32, 8>, a1: simd<f32, 8>, a2: simd<f32, 8>, a3: simd<f32, 8>, share: simd<f32, 8>, stiff: f32, yields: f32, load: f32 }
+priv fn Body.new(b: Build, pull: f32, rate: f32) -> Body {
+    let (a1, a2, a3) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8])
+    let share = [0.0f32; 8]
+    for i in 0..8 {
+        // The higher, the better damped. That's what wood does.
+        let k = 0.035 + 0.006 * i.to_f32()
+        let g = (std.f32.PI * b.body[i] / rate).tan()
+        a1[i] = 1.0 / (1.0 + g * (g + k))
+        a2[i] = g * a1[i]
+        a3[i] = g * a2[i]
+        share[i] = b.give * k * (if i % 3 == 1 { 9.0 } else { 6.0 })
+    }
+    let (a2, share) = (std.simd.f32x8.from_array(a2), std.simd.f32x8.from_array(share))
+    let y0 = dsp.wide.sum(a2 * share) + 0.10 * b.give
+    Body { low: dsp.wide.all(0.0), high: dsp.wide.all(0.0), a1: std.simd.f32x8.from_array(a1), a2, a3: std.simd.f32x8.from_array(a3), share, stiff: y0 / (1.0 + y0 * pull), yields: 1.0 / (1.0 + y0 * pull), load: pull }
+}
+
+/// How late a wave of `turn` radians a sample comes out of one all-pass.
+priv fn stiff_delay(c: f32, turn: f32) -> f32 {
+    let (s, k) = turn.sin_cos()
+    1.0 - 2.0 * (c * s).atan2(1.0 + c * k) / turn
+}
+
+/// Weights for reading at `t` samples past the fourth of eight, with `t` from 0 to 1. Lagrange's: no treble is lost.
+priv fn weights(t: f32) -> simd<f32, 8> {
+    // The first of the eight is the oldest.
+    let u = 4.0 - t
+    let over: [f32; 8] = [-1.0 / 5040.0, 1.0 / 720.0, -1.0 / 240.0, 1.0 / 144.0, -1.0 / 144.0, 1.0 / 240.0, -1.0 / 720.0, 1.0 / 5040.0]
+    let (below, above, out) = ([1.0f32; 8], [1.0f32; 8], [0.0f32; 8])
+    for i in 1..8 { below[i] = below[i - 1] * (u - (i - 1).to_f32()) }
+    for i in 1..8 { let j = 7 - i; above[j] = above[j + 1] * (u - (j + 1).to_f32()) }
+    for i in 0..8 { out[i] = below[i] * above[i] * over[i] }
+    std.simd.f32x8.from_array(out)
+}
+
+pub fn Strings.new(rate: f32) -> Strings {
+    let size: u64 = 64
+    // The lowest string of all is a B, bent down a whole octave.
+    while size.to_f32() < rate / 30.0 * 0.5 + 16.0 { size *= 2 }
+    let zero = dsp.wide.all(0.0)
+    let line = Line { open_hz: 82.0, per_mm: 0.4, stiff: 1.0e-5, low: 8.0, high: 0.5, hz: 82.0, late: 4.0, tension: 0.0, damp: 0.0 }
+    let reach = Reach { right: 16, taps: zero, left: 16 }
+    Strings {
+        rate, waves: Vec.filled(2 * LINES * 2 * size, 0.0), size, at: 0
+        lines: [line; 12], reach: [reach; 12], before: [reach; 12], fade: [0.0; 12]
+        gain: [zero; 2], dull: [zero; 2], kept: [zero; 2], bend: [zero; 2], chain: [[zero; 5]; 2], energy: [zero; 2]
+        pull: [zero; 2], give: [zero; 2], body: Body.new(Guitar.Banshee.build(), 1.0, rate), twist: zero
+        taps: [Tap { now: 0.0, to: 0.0 }; 6], coils: [[4; 12]; 6], there: [[0; 12]; 6], back: [[0; 12]; 6], level: [zero; 2], away: [zero; 2], magnet: [zero; 2]
+        rattle: [8; 6], height: [0.0; 6], room: [1.0; 6], slaps: [false; 6]
+        attacks: [Attack { hold: 0.0, slip: 0.0, force: 0.0, along: 0.0, place: 4, stop: 0.0, rough: 0.0 }; 12], ages: [-1.0; 12], is_struck: false
+        touches: [Touching { place: 4, strength: 0.0, frames: 0 }; 6]
+        squeaks: [Squeak { at: 0.0, frames: 0.0, speed: 0.0, phase: 0.0, level: 0.0 }; 6]
+        noise: dsp.Noise.new(1313), ease: dsp.wide.all(0.0), wind: 0.0, along: dsp.wide.all(0.0), hears: [false; 6], sleeps: true, is_double: false
+    }
+}
+
+/// Puts strings on a guitar and tunes them. `wear` is 0 for new ones and 1 for some that were never changed.
+pub fn Strings.string_up(mut s: Strings, b: Build, keys: [i32; 6], wear: f32) {
+    let (pull, give, level, magnet) = ([0.0f32; 16], [0.0f32; 16], [0.0f32; 16], [0.0f32; 16])
+    let total: f32 = 0.0
+    s.is_double = b.is_double
+    for i in 0..LINES {
+        let (n, second) = (i % STRINGS, i >= STRINGS)
+        let (up, thin) = twin(n)
+        let is_twin = second && b.is_double
+        let g = if is_twin { thin } else { gauge(n) }
+        let hz = dsp.note_hz(keys[n].to_f32() + (if is_twin { up } else if second { 0.006 } else { 0.0 }))
+        // A longer neck needs a tighter string, which is less stiff for its pitch.
+        let long = b.scale / 648.0
+        s.lines[i].open_hz = hz
+        s.lines[i].per_mm = s.rate / (2.0 * hz * b.scale)
+        s.lines[i].stiff = g.stiff / (long * long * long * long)
+        s.lines[i].low = b.sustain * g.sustain * (if second && !is_twin { 1.35 } else { 1.0 })
+        s.lines[i].high = (if g.wound > 0.0 { 1.4 } else { 2.2 }) * dsp.exp2(-3.6 * wear)
+        s.lines[i].damp = 0.0
+        s.lines[i].tension = 0.0
+        let k = slot(i)
+        // The bridge gives way up and down rather than along the top.
+        let way: f32 = if second && !is_twin { 0.35 } else { 1.0 }
+        pull[k] = g.pull * way
+        give[k] = way
+        total += g.pull * way * way
+        level[k] = g.level * (if second && !is_twin { 0.22 } else { 1.0 })
+        magnet[k] = 0.35 * hz / s.rate
+    }
+    for g in 0..2 {
+        s.pull[g] = std.simd.f32x8.load_slice(pull, g * 8)
+        s.give[g] = std.simd.f32x8.load_slice(give, g * 8)
+        s.level[g] = std.simd.f32x8.load_slice(level, g * 8)
+        s.magnet[g] = std.simd.f32x8.load_slice(magnet, g * 8)
+    }
+    s.body = Body.new(b, total, s.rate)
+    let twist = [0.0f32; 8]
+    if !b.is_double { for n in 0..STRINGS { twist[n] = 0.4 / s.lines[n].open_hz } }
+    s.twist = std.simd.f32x8.from_array(twist)
+    for p in 0..3 {
+        let c = b.pickups[p]
+        for i in 0..LINES {
+            let mm = c.under(i % STRINGS)
+            s.coils[p * 2][i] = s.frames_at(i, mm - c.apart * 0.5)
+            s.coils[p * 2 + 1][i] = s.frames_at(i, mm + c.apart * 0.5)
+        }
+    }
+    for i in 0..STRINGS {
+        // The last fret, where a hard blow makes the string slap the neck.
+        s.rattle[i] = s.frames_at(i, b.scale * dsp.exp2(-b.frets.to_f32() / 12.0))
+    }
+    s.silence()
+    for n in 0..STRINGS { s.press(n, s.lines[n].open_hz) }
+}
+/// How many frames from the bridge a place is that is `mm` millimetres away from it. A longer or shorter string
+/// changes nothing about that.
+pub fn Strings.frames_at(s: Strings, line: u64, mm: f32) -> u64 { (mm.max(1.0) * s.lines[line].per_mm).round().max(1.0).min((s.size / 2).to_f32()).to_u64() }
+/// Millimetres that go by per frame, for a sound that gets there as fast as the string lets it.
+pub fn Strings.open_hz(s: Strings, line: u64) -> f32 { s.lines[line].open_hz }
+
+/// Which pickups are heard. A single coil has only one half of the two.
+pub fn Strings.listen(mut s: Strings, b: Build, place: u64, at_once: bool) {
+    for p in 0..3 {
+        let (c, loud) = (b.pickups[p], b.blend[place][p])
+        let each = if c.apart > 0.0 { 0.55 } else { 1.0 }
+        for half in 0..2 {
+            let to = if half == 1 && c.apart == 0.0 { 0.0 } else { loud * c.level * each }
+            s.taps[p * 2 + half].to = to
+            if at_once { s.taps[p * 2 + half].now = to }
+        }
+    }
+}
+/// How low the strings lie: 0 for high above the frets, 1 for right on top of them.
+pub fn Strings.lower(mut s: Strings, action: f32) {
+    for i in 0..STRINGS { s.room[i] = (5.6 - 4.6 * action.sqrt()) * (0.036 + 0.004 * i.to_f32()) * s.rate / s.lines[i].open_hz * 0.5 }
+}
+
+/// Nothing moves any more.
+pub fn Strings.silence(mut s: Strings) {
+    let zero = dsp.wide.all(0.0)
+    for x in mut s.waves { x = 0.0 }
+    s.at = 0
+    s.fade = [0.0; 12]
+    s.kept = [zero; 2]
+    s.chain = [[zero; 5]; 2]
+    s.energy = [zero; 2]
+    s.away = [zero; 2]
+    s.body.low = zero
+    s.body.high = zero
+    s.height = [0.0; 6]
+    s.ages = [-1.0; 12]
+    s.is_struck = false
+    s.slaps = [false; 6]
+    for i in 0..STRINGS { s.touches[i].frames = 0; s.squeaks[i].frames = 0.0 }
+    for i in 0..LINES { s.lines[i].tension = 0.0 }
+    s.noise.restart()
+    s.sleeps = true
+}
+
+// --- What the left hand does
+
+/// Presses line `i` down where it sounds at `hz`. The old length fades into the new one within three milliseconds.
+priv fn Strings.fret(mut s: Strings, i: u64, hz: f32) {
+    let hz = hz.min(s.rate / 28.0)
+    s.lines[i].hz = hz
+    s.before[i] = s.reach[i]
+    s.fade[i] = 1.0
+    // A short string is stiffer. How much sooner should an overtone near 1.3 kHz come around?
+    let l = s.lines[i]
+    let stiff = l.stiff * (hz / l.open_hz) * (hz / l.open_hz)
+    let count = (1300.0 / hz).max(4.0)
+    let all = s.rate / hz
+    let sooner = all * (1.0 - 1.0 / (1.0 + stiff * count * count).sqrt()) / STIFF.to_f32()
+    let (low, high) = (std.f32.TAU * hz / s.rate, (std.f32.TAU * hz * count / s.rate).min(2.9))
+    // Further than this the all-passes would be longer than the string.
+    let (from, to): (f32, f32) = (-(all * 0.35 / STIFF.to_f32() - 1.0).max(0.0) / (all * 0.35 / STIFF.to_f32() + 1.0), 0.0)
+    for _ in 0..14 {
+        let c = (from + to) * 0.5
+        if stiff_delay(c, low) - stiff_delay(c, high) > sooner { from = c } else { to = c }
+    }
+    dsp.wide.put(mut s.bend[i / STRINGS], i % STRINGS, to)
+    s.reach[i].left = (all * 0.5).to_u64()
+    for t in 0..6 {
+        let place = std.num.min(s.coils[t][i], s.reach[i].left - 1)
+        s.there[t][i] = s.going(i) - place
+        s.back[t][i] = s.coming(i) - (s.reach[i].left - place)
+    }
+    s.weaken(i)
+}
+/// Works out what line `i` loses on its way, from its own decay and what touches it.
+priv fn Strings.weaken(mut s: Strings, i: u64) {
+    let l = s.lines[i]
+    // High up the neck there's less string for the same losses.
+    let short = (l.open_hz / l.hz).max(0.05).pow(0.35)
+    // Flesh takes the highs first.
+    let low = 1.0 / (l.low * short) + l.damp * l.damp * 9.0
+    let high = 1.0 / (l.high * short) + l.damp * 26.0
+    let around = 3.0 / l.hz
+    let (keeps, dulls) = (dsp.exp2(-3.321_928 * around * low), dsp.exp2(-3.321_928 * around * high))
+    let turn = std.f32.TAU * (5000.0f32).min(s.rate * 0.3) / s.rate
+    let ratio = (dulls / keeps * (dulls / keeps)).clamp(0.000_01, 0.999_9)
+    let b = (1.0 - ratio * turn.cos()) / (1.0 - ratio)
+    let a = b - (b * b - 1.0).max(0.0).sqrt()
+    // The low-pass already takes a little at the pitch itself.
+    let at = std.f32.TAU * l.hz / s.rate
+    let (sine, cosine) = at.sin_cos()
+    let through = (1.0 - a) / (1.0 - 2.0 * a * cosine + a * a).sqrt()
+    let gain = (keeps / through).min(0.999_96)
+    let (g, lane) = (i / STRINGS, i % STRINGS)
+    dsp.wide.put(mut s.dull[g], lane, a)
+    dsp.wide.put(mut s.gain[g], lane, gain * (1.0 - a))
+    s.lines[i].late = (a * sine).atan2(1.0 - a * cosine) / at + STIFF.to_f32() * stiff_delay(s.bend[g].lane(lane), at)
+    s.tune(i)
+}
+/// Finds where to read line `i` for its pitch.
+priv fn Strings.tune(mut s: Strings, i: u64) {
+    let l = s.lines[i]
+    let right = (s.rate / (l.hz * (1.0 + l.tension)) - l.late - s.reach[i].left.to_f32()).max(4.0).min((s.size - 9).to_f32())
+    let whole = right.to_u64()
+    s.reach[i].right = whole + 4
+    s.reach[i].taps = weights(right - whole.to_f32())
+}
+/// Presses all of string `n` down.
+pub fn Strings.press(mut s: Strings, n: u64, hz: f32) {
+    s.fret(n, hz)
+    s.fret(n + STRINGS, hz * s.apart(n))
+}
+/// Moves the pitch a little, for a bend or a vibrato, without lifting the finger.
+pub fn Strings.stretch(mut s: Strings, i: u64, hz: f32) {
+    if (s.lines[i].hz - hz).abs() < hz * 0.000_02 { return }
+    // Far enough for the way back to change as well.
+    if hz > s.lines[i].hz * 1.5 || hz < s.lines[i].hz * 0.7 { s.fret(i, hz); return }
+    s.lines[i].hz = hz.min(s.rate / 28.0)
+    s.tune(i)
+}
+/// How much something soft touches string `n`: 0 for nothing, 1 for a palm that lies on it.
+pub fn Strings.damp(mut s: Strings, n: u64, amount: f32) {
+    if (s.lines[n].damp - amount).abs() < 0.000_1 { return }
+    for i in [n, n + STRINGS] { s.lines[i].damp = amount; s.weaken(i) }
+}
+pub fn Strings.damping(s: Strings, n: u64) -> f32 { s.lines[n].damp }
+/// A finger lies on string `n` for a while, `place` frames from the bridge.
+pub fn Strings.touch(mut s: Strings, n: u64, place: u64, strength: f32, seconds: f32) { s.touches[n] = Touching { place, strength, frames: (seconds * s.rate).to_u64() } }
+/// Half of the string's way there and back at `hz`, so one of these is where the fret is.
+pub fn Strings.halfway(s: Strings, hz: f32) -> f32 { s.rate / hz * 0.5 }
+/// A finger slides over the windings of string `n`: `ridges` a second at its fastest.
+pub fn Strings.squeak(mut s: Strings, n: u64, ridges: f32, seconds: f32, level: f32) {
+    s.squeaks[n] = Squeak { at: 0.0, frames: (seconds * s.rate).max(1.0), speed: (ridges / s.rate).min(0.3), phase: 0.0, level }
+    s.sleeps = false
+}
+
+// --- What the right hand does
+
+/// A pick meets line `i`.
+pub fn Strings.strike(mut s: Strings, i: u64, a: Attack) {
+    s.attacks[i] = a
+    s.ages[i] = 0.0
+    s.is_struck = true
+    if i < STRINGS { s.slaps[i] = true }
+    s.sleeps = false
+}
+/// Something hits the string at the fret: a finger that comes down, or one that plucks as it leaves.
+pub fn Strings.knock(mut s: Strings, i: u64, force: f32) {
+    s.strike(i, Attack { hold: 0.0006 * s.rate, slip: 0.0005 * s.rate, force, along: 0.0, place: std.num.max(s.reach[i].left, 9) - 5, stop: 0.0, rough: 0.0 })
+}
+
+/// How strongly string `n` moves.
+pub fn Strings.motion(s: Strings, n: u64) -> f32 { (s.energy[0].lane(n) + s.energy[1].lane(n)).sqrt() }
+
+// --- The waves
+
+/// Where in `waves` the sample is that left the bridge just now, and the one that left the fret, at frame 0 of the ring.
+/// One from `ago` frames ago is `ago` before that.
+@inline priv fn Strings.going(s: Strings, i: u64) -> u64 { (2 * i + 1) * s.size }
+@inline priv fn Strings.coming(s: Strings, i: u64) -> u64 { (2 * (i + LINES) + 1) * s.size }
+@inline
+priv fn Strings.add(mut s: Strings, k: u64, x: f32, row: u64) {
+    // Both of the two copies.
+    let other = if k >= row + s.size { k - s.size } else { k + s.size }
+    s.waves[k] = s.waves[k] + x
+    s.waves[other] = s.waves[other] + x
+}
+/// Adds to both waves, `place` frames from the bridge.
+priv fn Strings.push(mut s: Strings, i: u64, place: u64, x: f32) {
+    let left = s.reach[i].left
+    let place = std.num.min(place, left - 1)
+    s.add(s.going(i) + s.at - place, x, 2 * i * s.size)
+    s.add(s.coming(i) + s.at - (left - place), x, 2 * (i + LINES) * s.size)
+}
+/// How fast the string moves at a place.
+@inline
+priv fn Strings.speed(s: Strings, i: u64, place: u64) -> f32 {
+    let left = s.reach[i].left
+    let place = std.num.min(place, left - 1)
+    let y = s.waves[s.going(i) + s.at - place] + s.waves[s.coming(i) + s.at - (left - place)]
+    if s.fade[i] > 0.0 { s.speed_before(i, place, y) } else { y }
+}
+priv fn Strings.speed_before(s: Strings, i: u64, place: u64, now: f32) -> f32 {
+    let left = s.before[i].left
+    let place = std.num.min(place, left - 1)
+    dsp.mix(now, s.waves[s.going(i) + s.at - place] + s.waves[s.coming(i) + s.at - (left - place)], s.fade[i])
+}
+/// The wave that gets to the fret.
+@inline
+priv fn Strings.arriving(s: Strings, i: u64, right: u64, taps: simd<f32, 8>) -> f32 {
+    dsp.wide.sum(std.simd.f32x8.load_slice(s.waves, s.going(i) + s.at - right) * taps)
+}
+
+/// Once every [[TICK]] frames: louder strings are tighter, and so a little sharp.
+pub fn Strings.tick(mut s: Strings) {
+    let loudest: f32 = 0.0
+    for g in 0..2 { loudest = loudest.max(s.energy[g].reduce_max()) }
+    let busy = s.is_struck
+    for i in 0..STRINGS { if s.squeaks[i].frames > 0.0 { busy = true } }
+    // However loud the amp is, a string takes only a little from it each time around. More would drag it out of tune.
+    // Whoever wants it to feed back finds the spot where the two are in step, so against a string it turns around.
+    let (ease, waves, along) = ([0.0f32; 8], s.energy[0].to_array(), s.along.to_array())
+    for n in 0..STRINGS { if s.hears[n] { ease[n] = (1.0 / (1.0 + 40.0 * loudest)).min(PUSH * (waves[n] / (s.wind + 1.0e-12)).sqrt()) * (2.0 * along[n] / (waves[n] * s.wind + 1.0e-20).sqrt()).clamp(-1.0, 1.0) } }
+    s.ease = std.simd.f32x8.load_slice(ease, 0)
+    // -120 dB below a hard stroke.
+    if loudest < 1.0e-12 && !busy { if !s.sleeps { s.silence() }; return }
+    for i in 0..LINES {
+        let want = (s.energy[i / STRINGS].lane(i % STRINGS) * 0.021).min(0.02)
+        if (want - s.lines[i].tension).abs() > 0.000_03 { s.lines[i].tension = want; s.tune(i) }
+    }
+    for i in 0..STRINGS {
+        // It can't get farther than it goes in a quarter of a round at its fastest.
+        s.slaps[i] = s.ages[i] >= 0.0 || s.energy[0].lane(i).sqrt() * s.rate / s.lines[i].hz > s.room[i]
+        if !s.slaps[i] { s.height[i] = 0.0 }
+    }
+    for t in 0..6 {
+        let on = s.taps[t].now + (s.taps[t].to - s.taps[t].now) * 0.12
+        s.taps[t].now = if (on - s.taps[t].to).abs() < 0.000_1 { s.taps[t].to } else { on }
+    }
+}
+
+/// A wave sets out, in one of the 24 rows.
+@inline
+priv fn Strings.leave(mut s: Strings, row: u64, x: f32) {
+    let k = 2 * row * s.size + s.at
+    s.waves[k] = x
+    s.waves[k + s.size] = x
+}
+/// Everything that touches string `n` but the pick. Gives what a finger that slides on it adds at the fret.
+@inline
+priv fn Strings.handle(mut s: Strings, n: u64) -> f32 {
+    if s.touches[n].frames > 0 {
+        s.touches[n].frames -= 1
+        s.brush(n, s.touches[n].place, s.touches[n].strength)
+    }
+    // Up against the frets, and back with less than it came with.
+    if s.slaps[n] {
+        let v = s.speed(n, s.rattle[n])
+        s.height[n] = (s.height[n] + v) * 0.998
+        if s.height[n] > s.room[n] && v > 0.0 { s.push(n, s.rattle[n], v * -0.72); s.height[n] = s.room[n] }
+    }
+    if s.squeaks[n].frames <= 0.0 { return 0.0 }
+    let q = s.squeaks[n]
+    let hand = dsp.sine(q.at / q.frames * 0.5)
+    let phase = (q.phase + q.speed * hand).fract()
+    s.squeaks[n].phase = phase
+    s.squeaks[n].at = q.at + 1.0
+    if q.at + 1.0 >= q.frames { s.squeaks[n].frames = 0.0 }
+    q.level * hand * hand * (dsp.sine(phase) + 0.6 * dsp.sine(phase * 2.0) + 0.9 * s.noise.next())
+}
+/// Something soft at a place: it takes a part of how fast the string moves there.
+@inline
+priv fn Strings.brush(mut s: Strings, n: u64, place: u64, strength: f32) {
+    for i in [n, n + STRINGS] { let v = s.speed(i, place); s.push(i, place, v * -strength) }
+}
+/// A pick pulls the string aside, slowly for a string, and lets go. What makes the sound is the letting go.
+priv fn Strings.pluck(mut s: Strings, i: u64) {
+    let (a, t) = (s.attacks[i], s.ages[i])
+    s.ages[i] = t + 1.0
+    let part: f32 = 0.0
+    if t < a.hold {
+        let way = t / a.hold
+        part = way * way * (1.0 + a.rough * s.noise.next())
+        if a.stop > 0.0 {
+            s.push(i, a.place, s.speed(i, a.place) * -a.stop)
+            if !s.is_double && i < STRINGS { s.push(i + STRINGS, a.place, s.speed(i + STRINGS, a.place) * -a.stop) }
+        }
+    } else if t < a.hold + a.slip { part = 0.5 + 0.5 * dsp.sine((t - a.hold) / a.slip * 0.5 + 0.25) } else { s.ages[i] = -1.0; return }
+    s.push(i, a.place, part * a.force)
+    if !s.is_double && i < STRINGS { s.push(i + STRINGS, a.place, part * a.along) }
+}
+
+/// The largest part of a string's own wave that the air adds to it.
+priv const PUSH: f32 = 0.012
+/// One frame of all six strings, as the pickups hear it. `air` is what the amp shakes them with.
+pub fn Strings.next(mut s: Strings, air: f32) -> f32 {
+    s.at = (s.at + 1) & (s.size - 1)
+    s.wind += (air * air - s.wind) * (100.0 / s.rate)
+    // What the hands do to the waves that are under way.
+    let rubs = [0.0f32; 6]
+    for n in 0..STRINGS { rubs[n] = s.handle(n) }
+    if s.is_struck {
+        s.is_struck = false
+        for i in 0..LINES { if s.ages[i] >= 0.0 { s.pluck(i); s.is_struck = true } }
+    }
+
+    // What the magnets see.
+    let seen = [0.0f32; 16]
+    for t in 0..6 {
+        let loud = s.taps[t].now
+        if loud == 0.0 { continue }
+        for i in 0..LINES {
+            let v = s.waves[s.there[t][i] + s.at] + s.waves[s.back[t][i] + s.at]
+            if s.fade[i] > 0.0 { v = s.speed_before(i, s.coils[t][i], v) }
+            seen[slot(i)] = seen[slot(i)] + v * loud
+        }
+    }
+
+    // What gets to the fret and to the bridge.
+    let (far, near) = ([0.0f32; 16], [0.0f32; 16])
+    for i in 0..LINES {
+        let k = slot(i)
+        let (a, b) = (s.arriving(i, s.reach[i].right, s.reach[i].taps), s.waves[s.coming(i) + s.at - s.reach[i].left])
+        if s.fade[i] > 0.0 {
+            a = dsp.mix(a, s.arriving(i, s.before[i].right, s.before[i].taps), s.fade[i])
+            b = dsp.mix(b, s.waves[s.coming(i) + s.at - s.before[i].left], s.fade[i])
+            s.fade[i] = (s.fade[i] - 330.0 / s.rate).max(0.0)
+        }
+        far[k] = a
+        near[k] = b
+    }
+    let (total, body) = (dsp.wide.all(0.0), s.body)
+    let (heard, back) = ([dsp.wide.all(0.0); 2], [dsp.wide.all(0.0); 2])
+    for g in 0..2 {
+        let x = std.simd.f32x8.load_slice(far, g * 8)
+        let y = x.fma(s.gain[g], s.kept[g] * s.dull[g])
+        s.kept[g] = y
+        // Stiffness: the high overtones overtake the low ones.
+        for k in 0..STIFF {
+            let next = (y - s.chain[g][k + 1]).fma(s.bend[g], s.chain[g][k])
+            s.chain[g][k] = y
+            y = next
+        }
+        s.chain[g][STIFF] = y
+        back[g] = dsp.wide.all(0.0) - y
+        let l = std.simd.f32x8.load_slice(near, g * 8)
+        heard[g] = l
+        s.energy[g] += (l * l - s.energy[g]) * (100.0 / s.rate)
+        total += l * s.pull[g]
+    }
+    // The bridge gives way under all of them together, and each of them feels it.
+    let force = dsp.wide.sum(total) * 2.0
+    let ringing = dsp.wide.sum((body.a1 * body.low - body.a2 * body.high) * body.share)
+    let moves = body.stiff * force + ringing * body.yields
+    let v3 = dsp.wide.all(force - moves * body.load) - body.high
+    let v1 = body.a1 * body.low + body.a2 * v3
+    let v2 = body.high + body.a2 * body.low + body.a3 * v3
+    s.body.low = v1 * 2.0 - body.low
+    s.body.high = v2 * 2.0 - body.high
+
+    if air != 0.0 { s.along -= (heard[0] * air + s.along) * (60.0 / s.rate) }
+    let up = s.give[0] * moves - heard[0] + s.ease * air
+    let along = s.give[1] * moves - heard[1]
+    let less = dsp.wide.all(1.0) - s.twist * s.twist * 0.5
+    let (up, along) = (up * less - along * s.twist, along * less + up * s.twist)
+    let (out_up, out_along) = (up.to_array(), along.to_array())
+    let (in_up, in_along) = (back[0].to_array(), back[1].to_array())
+    for n in 0..STRINGS {
+        s.leave(n, out_up[n])
+        s.leave(n + STRINGS, out_along[n])
+        s.leave(n + LINES, in_up[n] + rubs[n])
+        s.leave(n + LINES + STRINGS, in_along[n])
+    }
+    // A magnet pulls harder on a string that is close, so one half of the wave comes out larger.
+    let sound = dsp.wide.all(0.0)
+    for g in 0..2 {
+        let v = std.simd.f32x8.load_slice(seen, g * 8)
+        s.away[g] = (s.away[g] + v * s.magnet[g]) * 0.999
+        let d = s.away[g]
+        sound += v * s.level[g] * (d * 1.5 + d * d + 1.0)
+    }
+    dsp.wide.sum(sound)
+}
+/// How much higher the second line of string `n` sounds than the first.
+pub fn Strings.apart(s: Strings, n: u64) -> f32 { s.lines[n + STRINGS].open_hz / s.lines[n].open_hz }

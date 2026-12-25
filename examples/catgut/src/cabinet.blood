@@ -1,0 +1,88 @@
+/// The speakers, their box, and two microphones in front of them, as an impulse response that is worked out here, or
+/// somebody's own from a file.
+namespace catgut
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Cab { @vst.Choice(name: "1x12") One, @vst.Choice(name: "2x12") Two, @vst.Choice(name: "4x12") Four, @vst.Choice(name: "Off") Off }
+/// Seconds that it may last.
+pub const LONGEST: f32 = 0.2
+
+/// The box: where it stops, thumps and sounds hollow, where the cone breaks up and gives up, and what bounces around inside of it.
+@derive(Copy)
+priv struct Box { low: f32, thump: f32, thump_db: f32, hollow: f32, hollow_db: f32, bite: f32, bite_db: f32, top: f32, bounce: f32, seed: f32 }
+priv fn Cab.box_(c: Cab) -> Box {
+    match c {
+        .One => Box { low: 88.0, thump: 128.0, thump_db: 3.0, hollow: 480.0, hollow_db: -3.0, bite: 2900.0, bite_db: 3.5, top: 5600.0, bounce: 0.05, seed: 0.21 }
+        .Two => Box { low: 76.0, thump: 112.0, thump_db: 3.5, hollow: 440.0, hollow_db: -4.0, bite: 2700.0, bite_db: 4.0, top: 5300.0, bounce: 0.13, seed: 0.58 }
+        .Four => Box { low: 66.0, thump: 104.0, thump_db: 5.0, hollow: 410.0, hollow_db: -5.5, bite: 2450.0, bite_db: 5.0, top: 5000.0, bounce: 0.19, seed: 0.87 }
+        .Off => Box { low: 20.0, thump: 100.0, thump_db: 0.0, hollow: 400.0, hollow_db: 0.0, bite: 3000.0, bite_db: 0.0, top: 20_000.0, bounce: 0.0, seed: 0.0 }
+    }
+}
+/// What one microphone hears of a click, `edge` from 0 for the middle of the cone to 1 for its rim, `away` from 0 for the grille to 1 for half a metre.
+/// A `ribbon` is darker and warmer than a stage microphone.
+priv fn heard(b: Box, edge: f32, away: f32, ribbon: bool, rate: f32) -> Vec<f32> {
+    let top = (b.top * dsp.exp2(-0.85 * edge) * (if ribbon { 0.82 } else { 1.0 })).min(rate * 0.4)
+    let tones: Vec<dsp.Tone> = [
+        dsp.high_pass(b.low, 0.9, rate)
+        dsp.high_pass(b.low * 0.55, 0.6, rate)
+        dsp.bell(b.thump, 1.4, b.thump_db, rate)
+        dsp.bell(b.hollow, 0.7, b.hollow_db + 2.5 * edge, rate)
+        dsp.bell(b.bite, 0.9, (if ribbon { b.bite_db * 0.35 } else { b.bite_db }) - 6.0 * edge, rate)
+        // Close up, both kinds make the lows louder.
+        dsp.low_shelf(190.0, 0.7, (if ribbon { 5.0 } else { 3.0 }) * (1.0 - away), rate)
+        // A cone beams: its middle hears less of the rim, the higher the less.
+        dsp.high_shelf(1250.0, 0.55, -5.0, rate)
+        dsp.low_pass(top, 1.05, rate)
+        dsp.low_pass(top * 1.15, 0.6, rate)
+    ]
+    // Paper bends in rings, and each ring has a pitch of its own.
+    for i in 0..18 {
+        let n = i.to_f32()
+        let hz = (610.0 * dsp.exp2(n * 0.19 + 0.09 * dsp.sine((n * 0.391 + b.seed).fract()))).min(rate * 0.45)
+        let db = (1.0 + 0.17 * n) * dsp.sine((n * 0.618 + b.seed * 2.7 + 0.45 * edge + 0.23 * away + (if ribbon { 0.31 } else { 0.0 })).fract())
+        tones.push(dsp.bell(hz, 6.5, db, rate))
+    }
+    let filters = [dsp.Filter.new(t) for t in tones]
+    let count = (rate * 0.12).to_u64()
+    let direct: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let x: f32 = if i == 0 { 1.0 } else { 0.0 }
+        for f in mut filters { x = f.next(x) }
+        direct.push(x)
+    }
+    // Later, and duller: the other cones, the back of the box, the floor.
+    let late: [(f32, f32, f32); 6] = [
+        (0.00058 + 0.00045 * away, b.bounce * (0.4 + away), 2400.0)
+        (0.00126 + 0.0003 * away, -b.bounce * (0.3 + 0.7 * away), 1800.0)
+        (0.0019, 0.09, 1000.0)
+        (0.0028, -0.05 - b.bounce * 0.3, 700.0)
+        (0.0032 - 0.0007 * away, 0.34 * away, 3200.0)
+        (0.0094, 0.15 * away, 2100.0)
+    ]
+    let all = direct.clone()
+    for l in late {
+        let (seconds, amount, dark) = l
+        let (dull, start) = (dsp.Gentle.new(dark, rate), (seconds * rate).to_u64())
+        for i in start..count { all[i] = all[i] + amount * dull.low(direct[i - start]) }
+    }
+    let fade = (count / 4).to_f32()
+    for i in 0..count { all[i] = all[i] * ((count - i).to_f32() / fade).min(1.0) }
+    all
+}
+/// Left and right, one after the other: a stage microphone where the window has it, and a ribbon farther out, each a little to its side.
+pub fn Cab.response(c: Cab, edge: f32, away: f32, rate: f32) -> [Vec<f32>; 2] {
+    if c == .Off { return [[1.0f32], [1.0f32]] }
+    let b = c.box_()
+    let one = evened(heard(b, edge, away, false, rate), rate)
+    let two = evened(heard(b, (edge * 0.7 + 0.35).min(1.0), (away * 0.8 + 0.12).min(1.0), true, rate), rate)
+    let left = [one[i] * 0.66 + two[i] * 0.34 for i in 0..one.len()]
+    let right = [one[i] * 0.42 + two[i] * 0.58 for i in 0..one.len()]
+    [evened(left, rate), evened(right, rate)]
+}
+/// As loud as any other, as judged by where a guitar is loudest.
+pub fn evened(xs: [f32], rate: f32) -> Vec<f32> {
+    let (sum, high, low): (f32, dsp.Gentle, dsp.Gentle) = (0.0, dsp.Gentle.new(150.0, rate), dsp.Gentle.new(2200.0, rate))
+    for x in xs { let y = low.low(high.high(x)); sum += y * y }
+    let gain = if sum > 1.0e-12 { (std.f32.PI * 1850.0 / rate / sum).sqrt() } else { 0.0 }
+    [x * gain for x in xs]
+}

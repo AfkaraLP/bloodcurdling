@@ -1,0 +1,82 @@
+/// Behind the microphones: a chorus, a tape echo and a room.
+namespace catgut
+
+/// Two voices that drift around the dry one, one on each side.
+pub struct Chorus { past: dsp.Delay, phase: f32, step: f32, near: f32, reach: f32 }
+pub fn Chorus.new(rate: f32) -> Chorus { Chorus { past: dsp.Delay.new(rate, 0.02), phase: 0.0, step: 0.62 / rate, near: 0.0062 * rate, reach: 0.0021 * rate } }
+@inline
+pub fn Chorus.next(mut c: Chorus, x: (f32, f32), amount: f32) -> (f32, f32) {
+    let (l, r) = x
+    c.past.push((l + r) * 0.5)
+    c.phase = (c.phase + c.step).fract()
+    if amount <= 0.0 { return x }
+    let a = c.past.read(c.near + c.reach * dsp.sine(c.phase))
+    let b = c.past.read(c.near * 1.3 + c.reach * dsp.sine(c.phase + 0.31))
+    let dry = 1.0 - 0.35 * amount
+    (l * dry + a * amount * 0.72, r * dry + b * amount * 0.72)
+}
+
+/// A loop of tape that wobbles, and gets duller and dirtier on every round.
+pub struct Echo { tape: dsp.Delay, time: dsp.Glide, dull: dsp.Gentle, thin: dsp.Gentle, phase: f32, step: f32, rate: f32 }
+/// The longest echo there is, in seconds.
+priv const TAPE: f32 = 2.0
+pub fn Echo.new(rate: f32, seconds: f32) -> Echo {
+    Echo { tape: dsp.Delay.new(rate, TAPE * 1.1), time: dsp.Glide.new(rate, 0.15, seconds.min(TAPE) * rate), dull: dsp.Gentle.new(3400.0, rate), thin: dsp.Gentle.new(130.0, rate), phase: 0.0, step: 0.9 / rate, rate }
+}
+@inline
+pub fn Echo.next(mut e: Echo, x: (f32, f32), seconds: f32, repeats: f32, amount: f32) -> (f32, f32) {
+    let (l, r) = x
+    e.phase = (e.phase + e.step).fract()
+    let ago = e.time.next(seconds.min(TAPE) * e.rate) + (dsp.sine(e.phase) * 0.00022 * e.rate).to_f64()
+    let y = e.tape.read_far(ago)
+    // The second head sits a little farther along.
+    let z = e.tape.read_far(ago * 1.018)
+    e.tape.push(dsp.soft_clip(e.thin.high(e.dull.low((l + r) * 0.5 + y * repeats))))
+    (l + y * amount, r + z * amount)
+}
+
+/// Eight paths that sound takes through a room, each feeding all the others.
+pub struct Room { past: Vec<f32>, size: u64, at: u64, lengths: [u64; 8], keep: simd<f32, 8>, dull: simd<f32, 8>, soft: f32, early: dsp.Delay, rate: f32, set: f32 }
+priv const PATHS: [f32; 8] = [0.0213, 0.0261, 0.0307, 0.0349, 0.0411, 0.0467, 0.0523, 0.0601]
+pub fn Room.new(rate: f32, big: f32) -> Room {
+    let size: u64 = 64
+    while size.to_f32() < rate * 0.16 { size *= 2 }
+    let r = Room { past: Vec.filled(size * 8, 0.0), size, at: 0, lengths: [1; 8], keep: dsp.wide.all(0.0), dull: dsp.wide.all(0.0), soft: 0.0, early: dsp.Delay.new(rate, 0.08), rate, set: -1.0 }
+    r.resize(big)
+    r
+}
+/// From a closet at 0 to a hall at 1.
+pub fn Room.resize(mut r: Room, big: f32) {
+    if big == r.set { return }
+    r.set = big
+    let (scale, seconds) = (0.32 + 2.1 * big * big, 0.28 + 3.4 * big * big)
+    let keep = [0.0f32; 8]
+    for i in 0..8 {
+        r.lengths[i] = (PATHS[i] * scale * r.rate).to_u64()
+        keep[i] = dsp.gain(-60.0 * PATHS[i] * scale / seconds)
+    }
+    r.keep = std.simd.f32x8.from_array(keep)
+    r.soft = 1.0 - (-std.f32.TAU * (5200.0 - 2400.0 * big) / r.rate).exp()
+}
+@inline
+pub fn Room.next(mut r: Room, x: (f32, f32), amount: f32) -> (f32, f32) {
+    let (left, right) = x
+    let mask = r.size - 1
+    let out = [0.0f32; 8]
+    for i in 0..8 { out[i] = r.past[i * r.size + ((r.at + r.size - r.lengths[i]) & mask)] }
+    let y = std.simd.f32x8.from_array(out) * r.keep
+    r.dull += (y - r.dull) * r.soft
+    let d = r.dull
+    // What comes back from the walls first.
+    r.early.push((left + right) * 0.5)
+    let first = r.early.ago((0.0071 * r.rate).to_u64()) * 0.5 - r.early.ago((0.0127 * r.rate).to_u64()) * 0.38
+    let second = r.early.ago((0.0093 * r.rate).to_u64()) * 0.5 - r.early.ago((0.0166 * r.rate).to_u64()) * 0.36
+    let into = d - dsp.wide.sum(d) * 0.25 + dsp.wide.pick(SIDES < dsp.wide.all(0.0), dsp.wide.all(left * 0.35 + first * 0.3), dsp.wide.all(right * 0.35 + second * 0.3))
+    let new = into.to_array()
+    for i in 0..8 { r.past[i * r.size + r.at] = new[i] }
+    r.at = (r.at + 1) & mask
+    let (a, b) = (dsp.wide.sum(d * SIDES), dsp.wide.sum(d * TURNS))
+    (left + (first * 0.6 + a * 0.55) * amount, right + (second * 0.6 + b * 0.55) * amount)
+}
+priv const SIDES: simd<f32, 8> = std.simd.f32x8.from_array([-1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0])
+priv const TURNS: simd<f32, 8> = std.simd.f32x8.from_array([1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0])
