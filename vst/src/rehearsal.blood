@@ -136,7 +136,7 @@ pub fn Rehearsal.load<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, s
 priv fn Rehearsal.prepare<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, slot: u64) {
     let file: Option<Sound> = if r.files[slot] is .Some(f) { .Some(f.clone()) } else { .None }
     r.since = 0
-    let _ = r.stage.swap_sound(slot, prepared<T, P>(r.setup, slot, r.normal, move file))
+    let _ = r.stage.swap_sound(slot, prepared<T, P>(r.setup, slot, r.normal, r.stage.kept(), move file))
 }
 
 /// The largest sample.

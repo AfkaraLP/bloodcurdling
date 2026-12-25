@@ -428,7 +428,7 @@ priv fn Trial.prepare<T: Plugin<P> + Prove, P: Params>(mut t: Trial<T, P>, kind:
             1 => .Some(Sound { rate: 8000.0, channels: 1, samples: [] })
             _ => .None
         }
-        let made = prepared<T, P>(t.plan.setup, slot, normal, move file)
+        let made = prepared<T, P>(t.plan.setup, slot, normal, t.whole.kept(), move file)
         let _ = t.whole.swap_sound(slot, made.clone())
         let _ = t.part.swap_sound(slot, move made)
     }

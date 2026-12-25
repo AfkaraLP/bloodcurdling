@@ -56,22 +56,24 @@ pub fn Stage.sounding(move s: Stage, move sounds: Vec<Sound>) -> Stage {
     for slot in 0..s.io.sounds.len() { s.push(0, .Event { event: .Sound { slot } }) }
     move s
 }
-/// What the plugin makes of `file` for a slot, with these normalized parameter values.
-pub fn prepared<T: Plugin<P> + Prove, P: Params>(setup: Setup, slot: u64, normal: [f64], move file: Option<Sound>) -> Sound {
+/// What the plugin makes of `file` for a slot, with these normalized parameter values and kept numbers.
+pub fn prepared<T: Plugin<P> + Prove, P: Params>(setup: Setup, slot: u64, normal: [f64], kept: [f32], move file: Option<Sound>) -> Sound {
     let specs = Params.specs<P>()
-    Plugin.prepare<T>(setup, slot, Params.load<P>([specs[i].plain(normal[i]) for i in 0..specs.len()]), move file)
+    Plugin.prepare<T>(setup, slot, Params.load<P>([specs[i].plain(normal[i]) for i in 0..specs.len()]), kept, move file)
 }
-/// The same for every slot, with no files.
+/// The same for every slot, with no files, and with what it keeps at first.
 pub fn first_sounds<T: Plugin<P> + Prove, P: Params>(setup: Setup, normal: [f64]) -> Vec<Sound> {
-    [prepared<T, P>(setup, slot, normal, .None) for slot in 0..std.num.min(Plugin.info<T>().sounds, MOST_SOUNDS)]
+    let kept = first_kept<T, P>()
+    [prepared<T, P>(setup, slot, normal, kept, .None) for slot in 0..std.num.min(Plugin.info<T>().sounds, MOST_SOUNDS)]
 }
 
 /// For a format: a number for all that [[Plugin.prepare]] gets to see, so that a sound made from the same
 /// needn't be made again. A file counts by its path. Never 0.
-pub fn stamp(setup: Setup, slot: u64, normal: [f64], path: str) -> u64 {
+pub fn stamp(setup: Setup, slot: u64, normal: [f64], kept: [f32], path: str) -> u64 {
     let h: u64 = 0xcbf2_9ce4_8422_2325
     for x in [setup.rate.to_bits().to_u64(), setup.max_frames, setup.channels, if setup.offline { 1 } else { 0 }, slot] { h = stir(h, x) }
     for x in normal { h = stir(h, x.to_bits()) }
+    for x in kept { h = stir(h, x.to_bits().to_u64()) }
     for i in 0..path.len() { h = stir(h, path.byte(i).to_u64()) }
     std.num.max(h, 1)
 }
@@ -84,11 +86,11 @@ pub fn Stage.take_sounds(mut s: Stage) -> Vec<Sound> { std.mem.replace(mut s.io.
 
 test "a stamp tells apart whatever a sound is made from" {
     let setup = Setup { rate: 48000.0, max_frames: 512, channels: 2 }
-    let first = stamp(setup, 0, [0.5, 0.25], "/a.wav")
-    assert first == stamp(setup, 0, [0.5, 0.25], "/a.wav") && first != 0
+    let first = stamp(setup, 0, [0.5, 0.25], [0.5], "/a.wav")
+    assert first == stamp(setup, 0, [0.5, 0.25], [0.5], "/a.wav") && first != 0
     for other in [
-        stamp(Setup { rate: 44100.0, ..setup }, 0, [0.5, 0.25], "/a.wav"), stamp(Setup { offline: true, ..setup }, 0, [0.5, 0.25], "/a.wav")
-        stamp(setup, 1, [0.5, 0.25], "/a.wav"), stamp(setup, 0, [0.25, 0.5], "/a.wav"), stamp(setup, 0, [0.5, 0.25], "/b.wav"), stamp(setup, 0, [0.5, 0.25], "")
+        stamp(Setup { rate: 44100.0, ..setup }, 0, [0.5, 0.25], [0.5], "/a.wav"), stamp(Setup { offline: true, ..setup }, 0, [0.5, 0.25], [0.5], "/a.wav")
+        stamp(setup, 1, [0.5, 0.25], [0.5], "/a.wav"), stamp(setup, 0, [0.25, 0.5], [0.5], "/a.wav"), stamp(setup, 0, [0.5, 0.25], [0.5], "/b.wav"), stamp(setup, 0, [0.5, 0.25], [0.5], ""), stamp(setup, 0, [0.5, 0.25], [0.75], "/a.wav")
     ] { assert other != first }
 }
 

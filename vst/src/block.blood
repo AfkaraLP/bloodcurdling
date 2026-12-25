@@ -30,7 +30,7 @@ pub enum Event {
     /// song. [[nth]] turns it into a place in a pattern. `grid` tells several [[Plugin.grids]] apart.
     Step { number: i64, grid: u64 }
     /// What the plugin [[Info.keeps]] is there, or the window or a session changed some of it.
-    Kept
+    Kept { first: u64, count: u64 }
     /// Another sound is in slot `slot`: see [[Info.sounds]].
     Sound { slot: u64 }
 }
@@ -141,8 +141,10 @@ pub struct Block {
     priv written: Vec<u64>
     priv first_written: u64
     priv last_written: u64
-    /// Whether the next block already starts with [[Event]]`.Kept`.
+    /// Whether the next block already starts with [[Event]]`.Kept`, and between which places something is new.
     priv told: bool
+    priv first_new: u64
+    priv last_new: u64
 }
 priv const SILENT: i32 = -2
 
@@ -176,6 +178,8 @@ pub fn Block.new(setup: Setup) -> Block {
         first_written: std.u64.MAX
         last_written: 0
         told: false
+        first_new: std.u64.MAX
+        last_new: 0
     }
 }
 

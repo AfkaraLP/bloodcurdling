@@ -73,10 +73,10 @@ pub fn make_sound(plugin: u32, board: std.sync.Shared<vst.Board>, setup: vst.Set
     let path = board.with { b => b.depot.path(slot) }
     let file: Option<vst.Sound> = if path == "" { .None } else { read_sound(path) }
     let state: vst.FileState = if path == "" { .None } else if file is .Some(_) { .Ready } else { .Failed }
-    let normal = board.with { b => b.all() }
+    let (normal, kept) = board.with { b => (b.all(), b.all_kept()) }
     // One without its file is tried again the next time.
-    let stamp = if state is .Failed { 0 } else { vst.stamp(setup, slot, normal, path) }
-    let order = vst.Order { setup, slot, normal, file: move file }
+    let stamp = if state is .Failed { 0 } else { vst.stamp(setup, slot, normal, kept, path) }
+    let order = vst.Order { setup, slot, normal, kept, file: move file }
     let made = Code.ask(vst.Call.prepare(plugin, std.hot.box_new_shared<vst.Order>(move order)))
     // It may have been given another file meanwhile, which comes next.
     if board.with({ b => b.depot.path(slot) }) == path { board.with { b => b.depot.set_state(slot, state) } }
@@ -89,9 +89,9 @@ pub fn make_sound(plugin: u32, board: std.sync.Shared<vst.Board>, setup: vst.Set
 }
 /// The sound for a slot of a plugin that starts: the one it had, if it would come out the same.
 pub fn renew_sound(plugin: u32, board: std.sync.Shared<vst.Board>, setup: vst.Setup, slot: u64, move had: vst.Sound) -> vst.Sound needs { Threads, Code } {
-    let (path, normal, state) = board.with { b => (b.depot.path(slot), b.all(), b.depot.state(slot)) }
+    let (path, normal, kept, state) = board.with { b => (b.depot.path(slot), b.all(), b.all_kept(), b.depot.state(slot)) }
     // A file that was just picked again may have something else in it by now.
-    if state != .Loading && had.made == vst.stamp(setup, slot, normal, path) { return move had }
+    if state != .Loading && had.made == vst.stamp(setup, slot, normal, kept, path) { return move had }
     move make_sound(plugin, board, setup, slot) ?? vst.Sound.silent()
 }
 

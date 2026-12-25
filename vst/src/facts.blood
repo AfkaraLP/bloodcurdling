@@ -212,7 +212,7 @@ impl vst.Plugin<Params> for Keeper {
     fn info() -> vst.Info { vst.Info { name: "Keeper", vendor: "", keeps: vst.Kept { count: 130, low: 0.0, high: 2.0 } } }
     fn new(setup: vst.Setup, params: Params) -> Self { Keeper { params, news: 0 } }
     fn kept_at_first(index: u64) -> f32 { if index == 100 { 0.25 } else { 0.0 } }
-    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) { if event is .Kept { plugin.news += 1; io.meter(Meter.Peak, plugin.news.to_f32()) } }
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) { if event is .Kept { first, count } { plugin.news += 1; io.meter(Meter.Peak, plugin.news.to_f32()); io.meter_at(8, first.to_f32()); io.meter_at(9, count.to_f32()) } }
     fn process(mut plugin: Self, mut io: vst.Block) {
         for i in 0..io.frames() {
             io.keep(129, io.kept(129).max(io.get(0, i)))
@@ -225,14 +225,15 @@ priv fn kept_is_kept() -> bool {
     let r = vst.Rehearsal.new<Keeper, Params>(48000.0, 1)
     let out = r.play(300) { i, _ => if i == 7 { 9.0 } else { 0.1 } }
     // Nine is above the limit.
-    if r.kept(129) != 2.0 || vst.peak(out[0]) != 0.25 || r.meter(Meter.Peak) != 1.0 { return false }
+    if r.kept(129) != 2.0 || vst.peak(out[0]) != 0.25 || r.meter(Meter.Peak) != 1.0 || r.meter_at(8) != 0.0 || r.meter_at(9) != 130.0 { return false }
     r.keep(5, 0.5)
+    r.keep(8, 0.75)
     r.keep(70, -1.0)
     r.keep(71, 0.0 / 0.0)
     let out = r.play(129) { _, _ => 0.0 }
-    out[0][5] == 0.5 && out[0][70] == 0.0 && out[0][71] == 0.0 && r.meter(Meter.Peak) == 2.0
+    out[0][5] == 0.5 && out[0][70] == 0.0 && out[0][71] == 0.0 && r.meter(Meter.Peak) == 2.0 && r.meter_at(8) == 5.0 && r.meter_at(9) == 4.0
 }
-/// What a plugin keeps stays within its limits, reaches it before the next sound, and says so.
+/// What a plugin keeps stays within its limits, reaches it before the next sound, and says what is new.
 priv const KEPT_IS_KEPT: Fact = Fact(kept_is_kept())
 
 // Atomics are only there natively, so this can't be a fact.
@@ -304,7 +305,7 @@ priv struct Player { params: Params, at: u64 }
 impl vst.Plugin<Params> for Player {
     fn info() -> vst.Info { vst.Info { name: "Player", vendor: "", role: .Instrument, sounds: 1 } }
     fn new(setup: vst.Setup, params: Params) -> Self { Player { params, at: 0 } }
-    fn prepare(setup: vst.Setup, slot: u64, params: Params, move file: Option<vst.Sound>) -> vst.Sound {
+    fn prepare(setup: vst.Setup, slot: u64, params: Params, kept: [f32], move file: Option<vst.Sound>) -> vst.Sound {
         if file is .Some(f) { return vst.Sound.of(f.rate, [x * 2.0 for x in f.samples]) }
         vst.Sound.of(setup.rate, [i.to_f32() * 0.1 for i in 0..(2.0 + params.amount * 4.0).to_u64()])
     }
@@ -418,7 +419,7 @@ priv struct Copycat { params: Params }
 impl vst.Plugin<Params> for Copycat {
     fn info() -> vst.Info { vst.Info { name: "Copycat", vendor: "", sounds: 1 } }
     fn new(setup: vst.Setup, params: Params) -> Self { Copycat { params } }
-    fn prepare(setup: vst.Setup, slot: u64, params: Params, move file: Option<vst.Sound>) -> vst.Sound { vst.Sound.of(setup.rate, [params.amount]) }
+    fn prepare(setup: vst.Setup, slot: u64, params: Params, kept: [f32], move file: Option<vst.Sound>) -> vst.Sound { vst.Sound.of(setup.rate, [params.amount]) }
     fn remakes(slot: u64, was: Params, now: Params) -> bool { (was.amount - now.amount).abs() > 0.1 }
     fn picture(slot: u64, sound: vst.Sound) -> Vec<f32> { [sound.at(0, 0), 7.0] }
     fn process(mut plugin: Self, mut io: vst.Block) {

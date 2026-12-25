@@ -121,9 +121,9 @@ pub trait Plugin<P> {
     /// when the host settles on a [[Setup]], and when it starts the plugin again after a parameter moved.
     /// Hosts never wait for it while they look for plugins. `file` is what was picked, at its own rate.
     ///
-    /// Resample it, cut it up, or ignore it and work something out from `params`. Left alone, the
-    /// slot holds the file.
-    fn prepare(setup: Setup, slot: u64, params: P, move file: Option<Sound>) -> Sound { move file ?? Sound.silent() }
+    /// Resample it, cut it up, or ignore it and work something out from `params`, or from `kept`: the
+    /// numbers it [[Info.keeps]]. Left alone, the slot holds the file.
+    fn prepare(setup: Setup, slot: u64, params: P, kept: [f32], move file: Option<Sound>) -> Sound { move file ?? Sound.silent() }
 
     /// Whether a slot has to be made again now that the parameters went from `was`, which it was last
     /// made with, to `now`. Then [[Plugin.prepare]] runs without anybody asking:

@@ -253,9 +253,10 @@ pub fn Engine.run<T: Plugin<P> + Prove, P: Params>(mut e: Engine<T, P>, mut stag
                 }
                 .Event { event } => {
                     // A bypassed plugin lets notes through, as it does sound.
-                    if stage.bypass && !(event is .Kept) { stage.io.pass_on(at, event) }
+                    if stage.bypass && !(event is .Kept { .. }) { stage.io.pass_on(at, event) }
                     if moved { Prove.load(mut e.plugin, e.plain); e.remake(mut stage); moved = false }
                     stage.io.point_at(at, frames)
+                    let event = if event is .Kept { .. } { stage.io.kept_news() } else { event }
                     Plugin.event(mut e.plugin, mut stage.io, event)
                 }
             }

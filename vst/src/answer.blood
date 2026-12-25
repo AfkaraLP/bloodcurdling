@@ -32,7 +32,7 @@ priv const OP_PREPARE: u32 = 5
 priv const OP_REST: u32 = 6
 
 /// A sound to be made: see [[Plugin.prepare]].
-pub struct Order { pub setup: Setup, pub slot: u64, pub normal: Vec<f64>, pub file: Option<Sound> }
+pub struct Order { pub setup: Setup, pub slot: u64, pub normal: Vec<f64>, pub kept: Vec<f32>, pub file: Option<Sound> }
 
 /// What came of it, and what the window sees of that: see [[Plugin.picture]].
 pub struct Made { pub sound: Sound, pub picture: Vec<f32> }
@@ -94,8 +94,8 @@ pub fn answer<T: Plugin<P> + Prove + std.Portable + std.Storable, P: Params + st
     }
     if call.op == OP_RUN { return run_boxed<T, P>(call.a, call.b, call.c) }
     if call.op == OP_PREPARE {
-        let Order { setup, slot, normal, file } = std.hot.box_into_inner<Order>(call.a)
-        let sound = prepared<T, P>(setup, slot, normal, move file)
+        let Order { setup, slot, normal, kept, file } = std.hot.box_into_inner<Order>(call.a)
+        let sound = prepared<T, P>(setup, slot, normal, kept, move file)
         let picture = Plugin.picture<T>(slot, sound)
         return std.hot.box_new_shared<Made>(Made { sound: move sound, picture })
     }

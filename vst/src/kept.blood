@@ -13,7 +13,9 @@ namespace vst
 /// 0, or as [[Plugin.kept_at_first]] says.
 ///
 /// The plugin gets [[Event]]`.Kept` before its first sound, and at the start of the next block when
-/// the window or a session changed some. That's the place to work out a table from them. Hosts can't automate them. For what should be automated, use a parameter.
+/// the window or a session changed some. The sound waits for whatever is done there, so for more than a
+/// little, have [[Plugin.prepare]] do it in the background: it gets to see them too. Hosts can't automate
+/// them. For what should be automated, use a parameter.
 @derive(Copy, Eq)
 pub struct Kept {
     /// At most [[MOST_KEPT]].
@@ -44,16 +46,29 @@ pub fn Stage.keeping(move s: Stage, k: Kept, first: [f32]) -> Stage {
     s.io.limits = Kept { count, ..k }
     s.io.kept = [x for x in first]
     s.io.written = Vec.filled((count + 63) / 64, 0)
-    if count > 0 { s.tell_kept() }
+    if count > 0 { s.io.first_new = 0; s.io.last_new = count; s.tell_kept() }
     move s
 }
 /// Changes one from outside the plugin. Follow it with [[Stage.tell_kept]].
-@inline pub fn Stage.put_kept(mut s: Stage, index: u64, x: f32) { s.io.kept[index] = s.io.limits.limit(x) }
-/// Has the plugin hear that something changed, once a block at most.
+@inline
+pub fn Stage.put_kept(mut s: Stage, index: u64, x: f32) {
+    let y = s.io.limits.limit(x)
+    if s.io.kept[index] == y { return }
+    s.io.kept[index] = y
+    s.io.first_new = std.num.min(s.io.first_new, index)
+    s.io.last_new = std.num.max(s.io.last_new, index + 1)
+}
+/// Has the plugin hear what changed, if anything did, once a block at most.
 pub fn Stage.tell_kept(mut s: Stage) {
-    if s.io.told { return }
+    if s.io.told || s.io.first_new >= s.io.last_new { return }
     s.io.told = true
-    s.push(0, .Event { event: .Kept })
+    s.push(0, .Event { event: .Kept { first: 0, count: 0 } })
+}
+/// For [[Engine]]: the event as the plugin gets it, with everything in it that changed until now.
+pub fn Block.kept_news(mut b: Block) -> Event {
+    let first = std.mem.replace(mut b.first_new, std.u64.MAX)
+    let last = std.mem.replace(mut b.last_new, 0)
+    .Kept { first: std.num.min(first, last), count: last.saturating_sub(first) }
 }
 pub fn Stage.kept(s: Stage) -> [f32] from { s } { s.io.kept.view_of() }
 

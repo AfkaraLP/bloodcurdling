@@ -73,9 +73,14 @@ priv fn handles_reach() -> bool {
     let _ = press(mut ui, 150.0, 150.0)
     let _ = at(mut ui, 270.0, 150.0)
     let _ = release(mut ui)
-    (ui.normal(Params.Id.Other) - 0.9).abs() < 0.001
+    if (ui.normal(Params.Id.Other) - 0.9).abs() > 0.001 { return false }
+    // Taken by its edge, it stays where it is until the mouse moves, and then moves as far.
+    let _ = press(mut ui, 274.0, 150.0)
+    if (ui.normal(Params.Id.Other) - 0.9).abs() > 0.001 { return false }
+    let _ = at(mut ui, 154.0, 150.0)
+    (ui.normal(Params.Id.Other) - 0.5).abs() < 0.001
 }
-/// A small handle can be dragged across the whole graph, and only from where it is.
+/// A small handle can be dragged across the whole graph, only from where it is, and without a jump.
 priv const HANDLES_REACH: Fact = Fact(handles_reach())
 
 /// Two knobs to paint over on the left, and on the right a pad that moves both and plays a note.
@@ -223,7 +228,7 @@ priv struct Holder { params: Params }
 impl vst.Plugin<Params> for Holder {
     fn info() -> vst.Info { vst.Info { name: "Holder", vendor: "", sounds: 1 } }
     fn new(setup: vst.Setup, params: Params) -> Self { Holder { params } }
-    fn prepare(setup: vst.Setup, slot: u64, params: Params, move file: Option<vst.Sound>) -> vst.Sound { move file ?? vst.Sound.of(setup.rate, [0.5]) }
+    fn prepare(setup: vst.Setup, slot: u64, params: Params, kept: [f32], move file: Option<vst.Sound>) -> vst.Sound { move file ?? vst.Sound.of(setup.rate, [0.5]) }
     fn picture(slot: u64, sound: vst.Sound) -> Vec<f32> { [sound.at(0, 0)] }
     fn process(mut plugin: Self, mut io: vst.Block) {}
 }
@@ -370,4 +375,14 @@ test "eight pixels are the nearest there are" {
     let wanted = [0u32, 0, 0, 1, 128, 254, 255, 255]
     let p = panel.eight_pixels(x, std.simd.f32x8.splat(0.0), x).to_array()
     for i in 0..8 { assert p[i] == (wanted[i] << 16) | wanted[i] }
+}
+test "an area is what lies below its curve" {
+    let c = panel.Canvas.new(40, 40, panel.Size { width: 40, height: 40 })
+    c.area(panel.rect(10.0, 10.0, 20.0, 20.0), panel.hex(0xFFFFFF)) { x => if x < 0.5 { 0.25 } else { 0.75 } }
+    for y in 0..40 { for x in 0..40 {
+        // Where it jumps it may be anything in between.
+        if x == 19 || x == 20 { continue }
+        let inside = x >= 10 && x < 30 && y < 30 && y >= (if x < 20 { 25 } else { 15 })
+        assert c.pixels[y * 40 + x] == if inside { 0xFFFFFF } else { 0 }
+    } }
 }

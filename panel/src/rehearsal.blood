@@ -99,7 +99,7 @@ pub fn Rehearsal.value<F: Panel, T: vst.Plugin<P> + vst.Prove, P: vst.Params, I:
 /// makes of `sound`.
 pub fn Rehearsal.load<F: Panel, T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut r: Rehearsal<F, T, P>, slot: u64, path: str, sound: vst.Sound) requires slot < r.ui.slots.len() {
     let setup = vst.Setup { rate: 48000.0, max_frames: 512, channels: 2 }
-    let made = vst.prepared<T, P>(setup, slot, [x for x in r.ui.normal], .Some(sound.clone()))
+    let made = vst.prepared<T, P>(setup, slot, [x for x in r.ui.normal], r.ui.kept, .Some(sound.clone()))
     r.ui.sync_sound(slot, path, .Ready, vst.Plugin.picture<T>(slot, made))
     r.draw()
 }

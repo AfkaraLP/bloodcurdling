@@ -393,7 +393,7 @@ priv fn deck<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(setup: vst.Setup, norm
 }
 priv fn deck_in<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(setup: vst.Setup, normal: Vec<f64>, tempo: f64, move world: World) -> Deck<T, P> {
     let engine = vst.Engine.start<T, P>(setup, normal)
-    let sounds = [vst.prepared<T, P>(setup, slot, normal, world.clone_file(slot)) for slot in 0..world.files.len()]
+    let sounds = [vst.prepared<T, P>(setup, slot, normal, world.kept, world.clone_file(slot)) for slot in 0..world.files.len()]
     let stage = vst.Stage.new(setup, engine.latency().to_u64(), false).keeping(vst.Plugin.info<T>().keeps, world.kept).sounding(move sounds)
     Deck { engine, stage, setup, beat: 0.0, tempo, stopped: false, world: move world, normal: normal.clone() }
 }
@@ -405,7 +405,7 @@ priv fn Deck.play<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut d: Deck<T, P>
     // What a host does in the background is done here before the next block.
     let wanted = d.stage.take_wanted()
     for slot in 0..d.stage.sounds() {
-        if (wanted >> slot) & 1 == 1 { let _ = d.stage.swap_sound(slot, vst.prepared<T, P>(d.setup, slot, d.normal, d.world.clone_file(slot))) }
+        if (wanted >> slot) & 1 == 1 { let _ = d.stage.swap_sound(slot, vst.prepared<T, P>(d.setup, slot, d.normal, d.stage.kept(), d.world.clone_file(slot))) }
     }
 }
 /// What the next `n` frames bring: sound, a sidechain, parameters that move, and notes. Returns how
