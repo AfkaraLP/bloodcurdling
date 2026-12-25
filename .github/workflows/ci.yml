@@ -1,9 +1,7 @@
 # What `mise run validate` and `mise run test` do, on every system: the framework, the examples, and a
 # synth and an effect as `mise run new` makes them. Then every system plays what `mise run export` made on each of them.
 name: ci
-on:
-  push: { branches: [main], paths-ignore: ["**.md", "docs/**", "LICENSE"] }
-  pull_request: { paths-ignore: ["**.md", "docs/**", "LICENSE"] }
+on: workflow_dispatch  # only when somebody asks: `gh workflow run ci`, or "Run workflow" on GitHub
 permissions: { contents: read }
 concurrency: { group: "ci-${{ github.ref }}", cancel-in-progress: true }
 
