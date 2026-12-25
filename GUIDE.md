@@ -271,7 +271,7 @@ mise run render my_arp silent.wav notes=C2,G2,C3 sent=arp.mid
 mise run listen my_synth midi=arp.mid
 ```
 
-Hosts keep a plugin's code until they end, so restart them after installing a new build.
+Hosts keep a plugin's code until they end, so restart them after an install.
 
 ## Examples
 
@@ -280,7 +280,7 @@ Hosts keep a plugin's code until they end, so restart them after installing a ne
 ## Where Blood is strict
 
 - `c.tick(c.cords(x))` is refused when both change `c`. First `let y = c.cords(x)`.
-- Only floats have `a.max(b)`. For whole numbers it's `std.num.max(a, b)`.
+- Only floats have `a.max(b)`. Whole numbers: `std.num.max(a, b)`.
 - `priv` is for one file. Tests in theirs see only `pub`.
 - There is no `let l = mut c.lines[i]`. Change `c.lines[i].at`, or pass `mut c.lines[i]`.
 - Only a tuple comes apart, `let (l, r) = pair`: not an array, nor the pairs in `for x in mut pairs`.
