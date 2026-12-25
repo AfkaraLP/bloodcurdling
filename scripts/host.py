@@ -387,15 +387,17 @@ def layouts(p, tone, ev):
 def long_blocks(p, tone, size_matters):
     """Hosts promise how long a block can get. When one breaks its word, nothing in the block may get lost."""
     ev = [note(True, 60, 0.8, 0), note(False, 60, 0.8, 400)] if p.takes_notes else []
-    knob = next((x for x in p.params if not x.flags & 0x10018 and x.steps == 0), None)
-    turns = {knob.id: [(300, 0.3)]} if knob else {}
-    def play(most):
+    def play(most, knob):
         p.stop(); p.start(frames=most)
-        out = [p.run([tone, tone], turns, ev)] + [p.run([tone, tone]) for _ in range(20)]
+        out = [p.run([tone, tone], {knob.id: [(300, 0.3)]} if knob else {}, ev)] + [p.run([tone, tone]) for _ in range(20)]
         if knob: call(p.k, 15, I, (U, knob.id), (D, knob.start))
         return [v for block in out for c in block for v in c]
+    # A knob that remakes a sound in the background doesn't sound the same twice, so that needs another one.
+    for knob in [x for x in p.params if not x.flags & 0x10018 and x.steps == 0][:4] + [None]:
+        right = play(512, knob)
+        if right == play(512, knob): break
     # Parameters move on every 16th frame, so that is where to cut.
-    right, cut = play(512), play(256)
+    cut = play(256, knob)
     worst = max(abs(a - b) for a, b in zip(right, cut))
     assert all(map(math.isfinite, cut)) and (size_matters or worst < 0.005), f"a block longer than promised should sound the same, and is off by {worst:.4f}"
     p.stop(); p.start(); print(f"  a block longer than promised: off by {worst:.6f}")

@@ -143,9 +143,9 @@ priv fn plain_world<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>() -> World {
     let files: Vec<Option<vst.Sound>> = [.None for _ in 0..count]
     World { kept: vst.first_kept<T, P>(), files, paths: ["" for _ in 0..count] }
 }
-/// The files as the window sees them, before the plugin has made anything of them.
-priv fn World.slots(w: World) -> Vec<panel.Slot> {
-    [panel.Slot { path: w.paths[i].clone(), state: if w.files[i] is .Some(_) { .Ready } else { .None }, picture: if w.files[i] is .Some(f) { f.overview() } else { [] } } for i in 0..w.files.len()]
+/// The sounds as the window sees them, with what the plugin made of them.
+priv fn World.slots<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(w: World, d: Deck<T, P>) -> Vec<panel.Slot> {
+    [panel.Slot { path: w.paths[i].clone(), state: if w.files[i] is .Some(_) { .Ready } else { .None }, picture: vst.Plugin.picture<T>(i, d.stage.io.sound(i)) } for i in 0..w.files.len()]
 }
 priv fn World.clone_file(w: World, slot: u64) -> Option<vst.Sound> { if w.files[slot] is .Some(f) { .Some(f.clone()) } else { .None } }
 priv fn world_of<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(asked: Asked) -> World needs { std.sys.Fs } fails { Stop } {
@@ -567,20 +567,19 @@ priv fn speed<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: 
     let (drawn, slowest, often) = drawing<T, P, F>(asked, world)
     say("drawing the window while it plays${if asked.mouse.is_empty() { "" } else { " and the mouse drags" }}: $drawn ms, the slowest $slowest ms, up to $often times a second")
 }
-/// The average and the slowest of 100 drawings in milliseconds, a sixtieth of a second of sound apart, so
+/// The middle one and the slowest of 100 drawings in milliseconds, a sixtieth of a second of sound apart, so
 /// that the meters move as they do in a host.
 priv fn drawing<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(asked: Asked, world: World) -> (str, str, u64) needs { std.sys.Clock } {
     let info = vst.Plugin.info<T>()
     let instrument = info.role == .Instrument
-    let slots = world.slots()
-    let film = panel.Film.new<F>(vst.Params.specs<P>(), slots, [r.name.clone() for r in vst.ready_presets<T, P>()], asked.preset, 1)
     let size = asked.rate.to_u64() / 60
     let d = deck_in<T, P>(vst.Setup { rate: asked.rate.to_f32(), max_frames: size, channels: 2 }, asked.normal, asked.tempo, world.clone())
+    let film = panel.Film.new<F>(vst.Params.specs<P>(), world.slots<T, P>(d), [r.name.clone() for r in vst.ready_presets<T, P>()], asked.preset, 1)
     if instrument || info.takes_notes {
         let notes: Vec<u8> = if asked.quiet { [] } else if asked.notes.len() > 0 { asked.notes.clone() } else { [48u8, 55, 60, 63, 67, 70, 74, 79] }
         for n in notes { d.stage.push(0, .Event { event: .NoteOn { note: n, velocity: asked.velocity, channel: 0, id: -1 } }) }
     }
-    let (total, worst) = (0u64, 0u64)
+    let all: Vec<u64> = Vec.with_capacity(100)
     for n in 0..110 {
         for ch in 0..2 {
             let xs = d.stage.whole(ch, size)
@@ -593,9 +592,10 @@ priv fn drawing<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(aske
         film.frame(d.normal, info.keeps, d.stage.kept(), d.stage.meters(), d.marks, d.stage.transport())
         d.marks.clear()
         let took = std.sys.Clock.now() - start
-        if n >= 10 { total += took; worst = std.num.max(worst, took) }
+        if n >= 10 { all.push(took) }
     }
-    (vst.fixed(total.to_f64() / 100.0 / 1.0e6, 1), vst.fixed(worst.to_f64() / 1.0e6, 1), film.per_second())
+    all.sort()
+    (vst.fixed(all[50].to_f64() / 1.0e6, 1), vst.fixed(all[99].to_f64() / 1.0e6, 1), film.per_second())
 }
 /// The average of the quickest second of ten, which other programs disturbed the least, what all but one of a hundred
 /// blocks stay below, and the slowest, after a second of sound if it's silence
@@ -653,7 +653,7 @@ priv fn look<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: V
     let next: u64 = 0
     let every = std.num.max((d.setup.rate / 512.0 / 50.0).round().to_u64(), 1)
     let names = [r.name.clone() for r in vst.ready_presets<T, P>()]
-    let sounds = [panel.Slot { path: world.paths[i].clone(), state: if world.files[i] is .Some(_) { .Ready } else { .None }, picture: vst.Plugin.picture<T>(i, d.stage.io.sound(i)) } for i in 0..world.files.len()]
+    let sounds = world.slots<T, P>(d)
     // The window is open all along, so that what builds up in it does.
     let film = panel.Film.new<F>(vst.Params.specs<P>(), sounds, names, asked.preset, 2)
     let blocks = ((if asked.seconds > 0.0 { asked.seconds } else { 1.0 }) * d.setup.rate.to_f64() / 512.0).to_u64() + 1
