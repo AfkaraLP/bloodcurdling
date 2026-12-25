@@ -18,13 +18,11 @@ priv fn Desk.explain(d: Desk, name: str, text: str, native: Verdict) -> str need
 }
 /// The compiler gave up on playing it, which says nothing about whether it works. The native run does.
 priv fn Desk.too_much(d: Desk, name: str, memory: bool, native: Verdict) -> str needs { std.sys.Fs } fails { Stop } {
-    let heavy = d.says(name, "heavy")?
     let what = if memory { "playing it takes more memory than the compiler has. It gets 64 MB for everything the plugin makes and copies while it plays, added up: what `new` fills, once for every time it starts the plugin, and what `process` hands around by value" }
-        else { "playing it, `new` included, takes more steps than the compiler has patience for${if heavy { ", even with `heavy: true`" } else { "" }}" }
+        else { "playing it, `new` included, takes more steps than the compiler has patience for" }
     if native.wrong { return "$name is refused, for two reasons. When played natively:\n${native.text}\nAnd in the compiler, $what. Fix the first one before the second." }
-    let out = "$name is refused, though nothing went wrong when it was played natively: $what."
-    if heavy { "$out\nLeave playing it to the native run, which `mise run check`, `build` and `install` always do:\n    @derive(vst.Fuzz)\n    @vst.Fuzz(huge: true)\nIt still proves the types and effects." }
-    else { "$out\nHave the compiler play a third of it:\n    @derive(vst.Fuzz)\n    @vst.Fuzz(heavy: true)\nIf that isn't enough, `huge: true` instead leaves all the playing to the native run." }
+    let less = if d.says(name, "heavy")? { "" } else { "\nIf it's only a little too much, `heavy: true` instead has the compiler play a third." }
+    "$name is refused, though nothing went wrong when it was played natively: $what.\nLeave playing it to the native run, which `mise run check`, `build` and `install` always do:\n    @derive(vst.Fuzz)\n    @vst.Fuzz(huge: true)\nThe compiler still proves the types and effects.$less"
 }
 
 @derive(Copy, Eq)

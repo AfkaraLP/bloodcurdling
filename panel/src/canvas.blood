@@ -351,7 +351,7 @@ pub fn Canvas.line(mut c: Canvas, from: Point, to: Point, thickness: f32, color:
     }
 }
 
-/// The curve `y = f(x)`, both from 0 to 1 across `r`, with `y` going up.
+/// The curve `y = f(x)`, both from 0 to 1 across `r`, with `y` going up. Where it leaves `r` it isn't drawn.
 pub fn Canvas.curve(mut c: Canvas, r: Rect, thickness: f32, color: Color, f: (f32) -> f32) {
     let k = c.scale
     let half = thickness * k / 2.0
@@ -362,14 +362,14 @@ pub fn Canvas.curve(mut c: Canvas, r: Rect, thickness: f32, color: Color, f: (f3
     // tall, so where it's steep it reaches into the columns beside it.
     let side = half.ceil().to_u64() + 1
     let first = s.x0.to_f32() - side.to_f32()
-    let ys = [y0 + h * (1.0 - f(((first + i.to_f32() - x0) / w).clamp(0.0, 1.0)).clamp(0.0, 1.0)) for i in 0..s.x1 - s.x0 + 2 * side + 1]
+    let ys = [y0 + h * (1.0 - f(((first + i.to_f32() - x0) / w).clamp(0.0, 1.0)).clamp(-9.0, 10.0)) for i in 0..s.x1 - s.x0 + 2 * side + 1]
     for x in s.x0..s.x1 {
         let px = x.to_f32() + 0.5
         if px < x0 || px > x0 + w { continue }
         let k = x - s.x0
         let (top, bottom) = (ys[k], ys[k])
         for y in ys[k..k + 2 * side + 2] { top = top.min(y); bottom = bottom.max(y) }
-        let tall = c.span(px, top - half - 1.0, px, bottom + half + 1.0)
+        let tall = c.span(px, (top - half - 1.0).max(y0 - half), px, (bottom + half + 1.0).min(y0 + h + half))
         for y in tall.y0..tall.y1 {
             let py = y.to_f32() + 0.5
             // How far it is to the nearest of the little lines around here.

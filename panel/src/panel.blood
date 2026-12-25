@@ -90,6 +90,8 @@ pub fn Film.drag<P: Panel>(mut f: Film<P>, from: Point, to: Point) {
         let _ = f.ui.end_frame()
     }
 }
+/// How many times a second it's drawn at most. See [[Ui.redraw_at_most]].
+pub fn Film.per_second<P: Panel>(f: Film<P>) -> u64 { 60 / f.ui.pace() }
 /// The parameters from 0 to 1 and the kept numbers, as the panel has them.
 pub fn Film.settings<P: Panel>(f: Film<P>) -> (Vec<f64>, Vec<f32>) { ([x for x in f.ui.normal], f.ui.kept.clone()) }
 /// The last frame.

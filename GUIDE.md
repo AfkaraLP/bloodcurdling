@@ -174,7 +174,7 @@ What made the difference, most important first:
 2. **Work things out once per block, not per sample.** `Adsr.steps(rate)`, `note_hz`, and filter settings that don't move belong above the frame loop. So do divisions: multiply by `1.0 / rate`. What does move, but slowly, can wait: `if plugin.slow.due(16) { .. }`, with a `dsp.Every` in the plugin, is true on every 16th frame however the host cuts its blocks.
 3. **Use `dsp.sine`, `dsp.exp2`, `dsp.log2`, `dsp.gain`** rather than `sin()`, `exp()`, `ln()` in the loop. They are close to exact for audio, and the compiler checks how close.
 4. **Loop over the voices with `for v in mut plugin.voices.all`,** and skip those where `vst.is_silent(v)`. The loop can use the rest of the plugin, which a closure can't.
-5. **In your own `simd` code,** avoid `.to_i32()`, `.floor()` and `if` per lane. `dsp.wide.pick(a < b, x, y)` chooses without a branch, and `a.fma(b, c)` does `a * b + c` in one step.
+5. **In your own `simd` code,** avoid `.to_i32()`, `.floor()` and `if` per lane. `dsp.wide.pick(a < b, x, y)` chooses without a branch, and `a.fma(b, c)` does `a * b + c` in one step. `x.lane(i)` reads one of the eight, `x.to_array()` all of them, and `std.simd.f32x8.load_slice(xs, at)` takes eight in a row from a list.
 6. **Make every buffer in `new`, and change it in place.** `check` refuses a plugin that allocates later. `let held = plugin.held[ch]` is free to read from, but changing `held` copies all of it: pass `mut plugin.held[ch]` to a function instead.
 
 `mise run speed NAME` measures, also in silence, and the window while it plays. `mise run profile NAME` shows which of your lines the time goes to. Measure first: in that FM synth 61 % was one line.

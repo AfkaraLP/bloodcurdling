@@ -561,12 +561,12 @@ priv fn speed<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: 
     if (std.num.parse_f64(closed) ?? 0.0) < (std.num.parse_f64(open) ?? 0.0) * 0.9 { say("the same with the window closed: $closed %") }
     let (usual, _) = timed<T, P>(512, asked, world, instrument, notes, false, true)
     say("silence: $usual % of one core")
-    let (drawn, slowest) = drawing<T, P, F>(asked, world)
-    say("drawing the window while it plays: $drawn ms, the slowest $slowest ms, up to 60 times a second")
+    let (drawn, slowest, often) = drawing<T, P, F>(asked, world)
+    say("drawing the window while it plays: $drawn ms, the slowest $slowest ms, up to $often times a second")
 }
 /// The average and the slowest of 100 drawings in milliseconds, a sixtieth of a second of sound apart, so
 /// that the meters move as they do in a host.
-priv fn drawing<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(asked: Asked, world: World) -> (str, str) needs { std.sys.Clock } {
+priv fn drawing<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(asked: Asked, world: World) -> (str, str, u64) needs { std.sys.Clock } {
     let info = vst.Plugin.info<T>()
     let instrument = info.role == .Instrument
     let slots = world.slots()
@@ -590,7 +590,7 @@ priv fn drawing<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(aske
         let took = std.sys.Clock.now() - start
         if n >= 10 { total += took; worst = std.num.max(worst, took) }
     }
-    (vst.fixed(total.to_f64() / 100.0 / 1.0e6, 1), vst.fixed(worst.to_f64() / 1.0e6, 1))
+    (vst.fixed(total.to_f64() / 100.0 / 1.0e6, 1), vst.fixed(worst.to_f64() / 1.0e6, 1), film.per_second())
 }
 /// The average of the quickest second of ten, which other programs disturbed the least, and the slowest block
 /// of them all, after a second of sound if it's silence
