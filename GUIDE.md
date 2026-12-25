@@ -185,7 +185,7 @@ The synth that `mise run new my_synth instrument` makes plays 8 notes in about 0
 **By playing it:** it didn't allocate or trap, made no NaN or infinity, didn't blow up, sounded the same however blocks were cut, and saved what it loaded. That happens twice:
 
 - The *compiler* plays 6 ms: three sets of parameters, noise, a chord, a pedal. A plugin that fails can't be built, by any command.
-- *`mise run check`, `build` and `install`* also play it natively for a minute of sound or so, with every pair of parameters at its extremes, settings at random, what it [keeps](#what-isnt-a-parameter) at its limits, blocks from 1 to 4096 frames, 24 keys at once, and a song that stops and jumps back. **`blood check` and `blood build` on their own skip this one, so ship with `mise run build` or `install`.** Hosts show what `blood build` makes as "Gain (not fully checked)", or "(never played)" with `huge`.
+- *`mise run check`, `build` and `install`* also play it natively for a minute of sound or so, with every pair of parameters at its extremes, settings at random, what it [keeps](#what-isnt-a-parameter) at its limits, blocks from 1 to 4096 frames, 24 keys at once, and a song that stops and jumps back. **`blood check` and `blood build` on their own skip this one, so ship with `mise run build` or `install`.** Hosts show what `blood build` makes as "Gain (not fully checked)".
 
 When something fails, you get the fact, your line, the frame and the settings. Each fact is a constant, such as `Gain_BLOCK_SIZE_IS_INAUDIBLE`: `.Holds`, `.NotPlayed` with `huge`, or `.Waived`.
 

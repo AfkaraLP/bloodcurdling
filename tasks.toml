@@ -1,6 +1,6 @@
 # The commands, for this repository and for yours. `mise tasks` lists them.
 
-# What all of them run. Compiled when it has changed, which takes some ten seconds the first time.
+# What all of them run. Compiled when it has changed.
 [tool]
 hide = true
 quiet = true
