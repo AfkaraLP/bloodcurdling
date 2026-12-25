@@ -444,6 +444,15 @@ pub fn Ui.text(mut ui: Ui, r: Rect, size: f32, align: Align, color: Color, text:
 }
 /// A rounded background for a group of controls.
 pub fn Ui.card(mut ui: Ui, r: Rect) { ui.canvas.fill(r, 8.0, ui.theme.card) }
+/// The same with a heading. Returns the room below it. What the parameters of the group `title` are
+/// called leaves that out from here on: "Attack" and not "Amp Attack".
+pub fn Ui.group(mut ui: Ui, r: Rect, title: str) -> Rect {
+    ui.card(r)
+    let inner = r.inset(8.0)
+    ui.text(inner.cut_top(16.0), 11.0, .Left, ui.theme.dim, title)
+    for i in 0..ui.specs.len() { if ui.specs[i].name == "$title ${ui.specs[i].short}" { ui.tight[i] = true } }
+    inner
+}
 /// Nothing is drawn outside of `r` from here on, for a drawing that may be larger than its place:
 ///
 /// ```blood

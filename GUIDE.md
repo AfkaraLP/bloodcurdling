@@ -127,13 +127,16 @@ fn prepare(setup: vst.Setup, slot: u64, params: Params, kept: [f32], move file: 
 
 - `file` is the WAV file somebody picked, with its own `rate`, or `None`. A slot needn't be about files at all: a reverb can work out its impulse response there, and a synth its wavetables from the `kept` numbers that somebody drew.
 - `io.sound(0)` is what `prepare` made, in `event` and `process`. `Event.Sound { slot }` says that a new one has arrived. Until then the old one stays, and afterwards `io.sound_before(0)` still has it for about two seconds, to fade from one to the other.
+- To hand a sound to a function that takes `[f32]`, say `io.sound(0).channel(0)`. `io.sound(0).samples` would copy all of it on every call.
 - A file that changes on the disk is read again when somebody picks it again.
 - `remakes` says which parameters it depends on, and `prepare` runs again when they change. For any other reason, ask with `io.prepare(0)`:
 
   ```blood
   fn remakes(slot: u64, was: Params, now: Params) -> bool { was.size != now.size || was.reverse != now.reverse }
   ```
-- `ui.file(rect, 0)` shows the wave, and lets people pick a file from a list on a click. It draws how loud each of 256 pieces is. For anything else, such as the cycle of a wavetable, answer `fn picture(slot: u64, sound: vst.Sound) -> Vec<f32>` with the numbers you want to draw, and read them with `ui.picture(0)`. The session remembers the path, not the sound.
+
+  Turning such a knob brings many sounds in a row, and each takes the place of `sound_before`. For a fade that is longer than a few milliseconds, ask for the next with `io.prepare(0)` when the last fade is over.
+- `ui.file(rect, 0)` shows the wave, and lets people pick a file from a list on a click. It draws how loud each of 256 pieces is. For anything else, such as the cycle of a wavetable, answer `fn picture(slot: u64, sound: vst.Sound) -> Vec<f32>` with the numbers you want to draw, and read them with `ui.picture(0)`. `ui.file_line(rect, 0)` is only the name to click on, to go with a drawing of your own. The session remembers the path, not the sound.
 
 There can be 64 slots.
 
@@ -214,7 +217,7 @@ To listen, there are `vst.peak(xs)`, `vst.loudness(xs)`, `vst.strength(xs, 440.0
 
 ## The window
 
-`panel` is a small immediate-mode UI: `draw` runs when something moved, and `ui.knob(rect, Params.Id.Drive)` is a working knob. Lay out by cutting rectangles. A click on the value under a knob or slider lets people type one. Widgets: `knob`, `slider`, `toggle`, `choice` (buttons, or a menu if they don't fit), `menu`, `control` (picks one), `controls` (all of them), `meter`, `curve`, `file`, `presets`, `text`, `card`. Most have a twin ending in `_at` that takes a number, for loops. `mise run look echo out.png` draws the window to a file, after a second of sound that it watched. `seconds=5` lets a history or a spectrum fill up.
+`panel` is a small immediate-mode UI: `draw` runs when something moved, and `ui.knob(rect, Params.Id.Drive)` is a working knob. Lay out by cutting rectangles. A click on the value under a knob or slider lets people type one. Widgets: `knob`, `slider`, `toggle`, `choice` (buttons, or a menu if they don't fit), `menu`, `control` (picks one), `controls` (all of them), `meter`, `curve`, `file`, `presets`, `text`, `card`, `group` (a card with a heading, whose knobs leave the group's name out). Most have a twin ending in `_at` that takes a number, for loops. `mise run look echo out.png` draws the window to a file, after a second of sound that it watched. `mouse=100,40` clicks first, and `mouse=100,40,100,20` drags. `seconds=5` lets a history or a spectrum fill up.
 
 A knob in a group shows the short name if "Bands 2 Threshold" doesn't fit, and then so does the rest of its group. `ui.label(id, "Thresh")` sets another, and `""` none.
 
@@ -257,7 +260,7 @@ mise run render echo in.wav out.wav "Feedback=80 %"
 mise run render my_synth out.wav notes=48,60,64 velocity=0.3 wheel=1 bend=-1 tempo=90 rate=96000
 ```
 
-`side=kick.wav` goes to the sidechain, `preset="Glass"` starts from a preset, `load=kick.wav` (or `load1=`, for the second slot) picks a file, and `keep=1,0,0.5` or `keep=melody.txt` sets what the plugin keeps. `look` takes all of these too, a sound file included: `mise run look echo in.wav out.png`. `speed` plays noise, and takes the rest.
+`side=kick.wav` goes to the sidechain, `preset="Glass"` starts from a preset, `load=kick.wav` (or `load1=`, for the second slot) picks a file, and `keep=1,0,0.5` or `keep=melody.txt` sets what the plugin keeps. `look` takes all of these too, a sound file included: `mise run look echo in.wav out.png`. `speed` plays noise, and takes the rest, `rate=192000` too.
 
 `"Feedback=0 %@1.5"` moves a knob after 1.5 seconds, and `seconds=8` sets the length. Notes can come from a MIDI file and go to one, so an arpeggiator can play a synth:
 
@@ -290,7 +293,7 @@ The tasks take the name of any of them. For a synth with many notes, start with 
 - `c.tick(c.cords(x))` is refused when both change `c`. Say `let y = c.cords(x)` first.
 - The larger of two whole numbers is `std.num.max(a, b)`. Only floats have `a.max(b)`.
 - A type with a range isn't a plain number: `(p.low, 1.0)` is not an `(f32, f32)`, and an `if` can't give one or the other. Read it first: `let low: f32 = p.low`.
-- In a closure, `mut` goes before what is changed, `f(mut x)`, and a loop is often simpler: a closure can't change the plugin while it is borrowed.
+- There is no `let line = mut c.lines[i]`. Change `c.lines[i].at` where it is, or pass `mut c.lines[i]` to a function.
 - A tuple comes apart, `let (l, r) = pair`, and an array doesn't: use `xs[0]`.
 
 ## Limits

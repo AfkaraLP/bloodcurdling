@@ -351,8 +351,40 @@ pub fn Trial.settings<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, index: u6
     "${std.text.join(shown, ", ")}$more at the highest, the rest at the lowest"
 }
 
-/// Queues what happens in the `n` frames that start `at` frames into case `t.next`.
-priv fn cue(mut s: Stage, specs: Vec<ParamSpec>, starts: Vec<f64>, kept: Vec<f32>, plan: Plan, index: u64, kind: Case, beat: f64, at: u64, n: u64) {
+/// The settings that case `index` needs to go wrong, in words. It's played again on its own, with one
+/// parameter after the other back where it starts. `None` if it doesn't fail alone, or if
+/// [[Trial.settings]] says it already.
+pub fn Trial.culprits<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, index: u64) -> Option<str> {
+    let kind = t.kind(index)
+    if kind is .Preset { .. } | .Alone { .. } | .Mix { mix: 0 } | .Steady { high: false, .. } { return .None }
+    let normal = [kind.place(i, t.starts[i]) for i in 0..t.starts.len()]
+    if !t.fails_alone(index, normal) { return .None }
+    for i in 0..normal.len() {
+        let was = normal[i]
+        if was == t.starts[i] { continue }
+        normal[i] = t.starts[i]
+        if !t.fails_alone(index, normal) { normal[i] = was }
+    }
+    let left = ["${t.specs[i].name}=${t.specs[i].show(t.specs[i].plain(normal[i]))}" for i in 0..normal.len() if normal[i] != t.starts[i]]
+    .Some(if left.is_empty() { "everything where it starts" } else { std.text.join(left, ", ") })
+}
+/// Whether case `index` makes something too loud, or no number at all, in a plugin that just started.
+priv fn Trial.fails_alone<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, index: u64, normal: Vec<f64>) -> bool {
+    let (setup, kind) = (t.plan.setup, t.kind(index))
+    let e = Engine.start<T, P>(setup, normal)
+    let s = Stage.new(setup, e.latency().to_u64(), false).keeping(Plugin.info<T>().keeps, first_kept<T, P>()).sounding(first_sounds<T, P>(setup, normal))
+    let at: u64 = 0
+    for n in t.plan.whole {
+        cue(mut s, normal, t.own_kept(kind), t.plan, index, kind, 0.0, at, n)
+        e.run(mut s, n)
+        for ch in 0..setup.channels { for x in s.whole(ch, n) { if !x.is_finite() || !is_sane(x, Prove.is_loud<T>()) { return true } } }
+        at += n
+    }
+    false
+}
+
+/// Queues what happens in the `n` frames that start `at` frames into case `index`.
+priv fn cue(mut s: Stage, normal: Vec<f64>, kept: Vec<f32>, plan: Plan, index: u64, kind: Case, beat: f64, at: u64, n: u64) {
     let from = index * plan.hold + at
     // Three quarters of a steady stretch are noise. Any other case ends with a click and silence.
     let steady = kind is .Steady { .. }
@@ -375,7 +407,7 @@ priv fn cue(mut s: Stage, specs: Vec<ParamSpec>, starts: Vec<f64>, kept: Vec<f32
         }
         s.tell_kept()
     }
-    if at == 0 { for p in 0..specs.len() { s.push(0, .Param { index: p, normal: kind.place(p, starts[p]) }) } }
+    if at == 0 { for p in 0..normal.len() { s.push(0, .Param { index: p, normal: normal[p] }) } }
     if loud > 0 {
         let part = plan.hold / 96
         let crowd = kind is .Wander { turn: 1, .. }
@@ -440,6 +472,7 @@ pub fn Trial.step<T: Plugin<P> + Prove, P: Params>(mut t: Trial<T, P>, each: (He
     let index = t.next
     let kind = t.kind(index)
     let (starts, kept) = (t.from(kind), t.own_kept(kind))
+    let normal = [kind.place(i, starts[i]) for i in 0..starts.len()]
     // A loop in the song, back to its start.
     if kind is .Wander { seed, turn: 0 } && seed % 4 == 1 { t.beat = 0.0 }
     let hold = t.plan.hold
@@ -452,7 +485,7 @@ pub fn Trial.step<T: Plugin<P> + Prove, P: Params>(mut t: Trial<T, P>, each: (He
     let full = false
     let at: u64 = 0
     for n in t.plan.whole {
-        cue(mut t.whole, t.specs, starts, kept, t.plan, index, kind, t.beat, at, n)
+        cue(mut t.whole, normal, kept, t.plan, index, kind, t.beat, at, n)
         if settling { t.a.run(mut t.whole, n) } else { play_quietly(mut t.a, mut t.whole, n) }
         for ch in 0..t.plan.setup.channels {
             let ys = t.whole.whole(ch, n)
@@ -464,7 +497,7 @@ pub fn Trial.step<T: Plugin<P> + Prove, P: Params>(mut t: Trial<T, P>, each: (He
     }
     at = 0
     for n in t.plan.pieces {
-        cue(mut t.part, t.specs, starts, kept, t.plan, index, kind, t.beat, at, n)
+        cue(mut t.part, normal, kept, t.plan, index, kind, t.beat, at, n)
         if settling { t.b.run(mut t.part, n) } else { play_quietly(mut t.b, mut t.part, n) }
         for ch in 0..t.plan.setup.channels {
             let ys = t.part.whole(ch, n)

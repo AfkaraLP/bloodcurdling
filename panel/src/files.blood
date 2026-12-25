@@ -45,13 +45,13 @@ pub fn Ui.browse(mut ui: Ui, slot: u64) requires slot < ui.slots.len() {
     ui.moving = true
 }
 
-/// A slot's sound and its file's name. A click opens the list, and the cross takes the file away.
+/// A slot's sound and its file's name. A click opens the list, and the cross takes the file away. For
+/// another picture of the sound, draw that yourself and put [[Ui.file_line]] below it.
 pub fn Ui.file(mut ui: Ui, r: Rect, slot: u64) requires slot < ui.slots.len() {
     let theme = ui.theme
     let area = r
     let words = area.cut_bottom(20.0)
-    let hot = ui.hovered(r)
-    ui.canvas.fill(r, 6.0, if hot { theme.track.mix(theme.text, 0.05) } else { theme.track.mix(theme.card, 0.4) })
+    ui.canvas.fill(r, 6.0, if ui.hovered(r) { theme.track.mix(theme.text, 0.05) } else { theme.track.mix(theme.card, 0.4) })
     let wave = area.inset(6.0)
     let count = ui.slots[slot].picture.len()
     if count > 0 && wave.height > 4.0 {
@@ -61,7 +61,13 @@ pub fn Ui.file(mut ui: Ui, r: Rect, slot: u64) requires slot < ui.slots.len() {
             ui.canvas.fill(rect(wave.x + k.to_f32() * wide, wave.y + (wave.height - h) / 2.0, wide + 0.4, h), 0.0, theme.accent)
         }
     }
-    let line = words.inset(0.0)
+    ui.file_line(words, slot)
+    if ui.drag_nth("panel.file", slot, area) is .Some(_) { if ui.is_tap() { ui.browse(slot) } }
+}
+/// Only the name of a slot's file, or what became of it, to click on, and the cross.
+pub fn Ui.file_line(mut ui: Ui, r: Rect, slot: u64) requires slot < ui.slots.len() {
+    let theme = ui.theme
+    let line = r
     let _ = line.cut_left(8.0)
     let _ = line.cut_right(4.0)
     let has = ui.slots[slot].path != ""
@@ -80,7 +86,7 @@ pub fn Ui.file(mut ui: Ui, r: Rect, slot: u64) requires slot < ui.slots.len() {
         .Failed => "Can't read ${last_part(ui.slots[slot].path)}"
     }
     ui.text(line, 11.0, .Left, if has { theme.text } else { theme.dim }, shortened(text, line.width, 11.0))
-    if ui.drag_nth("panel.file", slot, r) is .Some(_) { if ui.is_tap() { ui.browse(slot) } }
+    if ui.drag_nth("panel.file.name", slot, r) is .Some(_) { if ui.is_tap() { ui.browse(slot) } }
 }
 
 /// Draws the list over everything else. [[frame]] does.

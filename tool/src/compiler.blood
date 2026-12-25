@@ -35,6 +35,12 @@ pub fn hints(text: str) -> str {
     if text.contains("cannot prove this literal satisfies the field's refinement") {
         out.push("\n\nHint: the compiler can't check where a range of `f32` starts when it's written `x: Place = Place(0.0)`, as it can for whole numbers. Write it above the field, with its unit if it has one:\n    @vst.Params(default: \"0\")\n    x: Place")
     }
+    if text.contains("LenderKilled") {
+        out.push("\n\nHint: a method that returns a view, `-> [f32]` or `-> view T`, holds on to everything it was given. Make it a function of only what it reads, or read what you need into a `let` first.")
+    }
+    if has(r"type_mismatch: expected `?\(?f32\b.*found `?\(?\w+\.[A-Z]\w*", text) {
+        out.push("\n\nHint: a type with a range isn't a plain `f32` until it's read as one: `let x: f32 = p.level`. That goes for each part of a pair, and for both sides of an `if`.")
+    }
     out
 }
 
@@ -118,5 +124,6 @@ test "a forgotten derive is named" {
     assert (missing("no impl of `vst.Params` for `gain.Params`") is .Some(t) && t.starts_with("`Params` needs"))
     assert missing("something else") is .None
     assert hints("`mut` parameter `s` is left moved-out").contains("`s.past[i] = x`") && hints("fine") == ""
+    assert hints("rejected type_mismatch: expected `f32`, found `gain.Level` (a.b)").contains("read as one") && !hints("rejected type_mismatch: expected `f32`, found `u64`").contains("read as one")
     assert hints("rejected type_mismatch: expected `a.Place`, found `f32`; the checker cannot prove this literal satisfies the field's refinement (a.Params)").contains("@vst.Params(default: \"0\")")
 }

@@ -77,6 +77,20 @@ pub fn Film.frame<P: Panel>(mut f: Film<P>, normal: [f64], limits: vst.Kept, kep
     frame(mut f.face, mut f.ui)
     let _ = f.ui.end_frame()
 }
+/// Presses the mouse at one place of the panel and lets go at another, or clicks if they're the same.
+pub fn Film.drag<P: Panel>(mut f: Film<P>, from: Point, to: Point) {
+    for i in 0..=10 {
+        let way = (i.to_f32() / 8.0).min(1.0)
+        f.ui.mouse.at = Point { x: from.x + (to.x - from.x) * way, y: from.y + (to.y - from.y) * way }
+        if i == 0 { f.ui.press(false) }
+        if i == 9 { f.ui.release() }
+        f.ui.beat()
+        frame(mut f.face, mut f.ui)
+        let _ = f.ui.end_frame()
+    }
+}
+/// The parameters from 0 to 1 and the kept numbers, as the panel has them.
+pub fn Film.settings<P: Panel>(f: Film<P>) -> (Vec<f64>, Vec<f32>) { ([x for x in f.ui.normal], f.ui.kept.clone()) }
 /// The last frame.
 pub fn Film.picture<P: Panel>(move f: Film<P>) -> Canvas {
     let Film { ui, .. } = move f

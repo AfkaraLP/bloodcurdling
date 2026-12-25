@@ -111,7 +111,7 @@ priv fn Desk.trapped(d: Desk, r: Ran, lines: Vec<str>, kind: str, rest: str, pro
         let code = d.source(shown)?
         out.push("\n  ${if !line.is_empty() && line != place { at_word() } else { "at" }} $shown${if code.is_empty() { "" } else { ":  $code" }}")
     }
-    if copies { out.push("\n     This copies a whole buffer. A `let` that is changed afterwards is a copy: change the original in place, or pass it to a function as `mut`") }
+    if copies { out.push("\n     This copies a whole buffer. Two things do: a `let` that is changed afterwards (change the original in place, or pass it to a function as `mut`), and a `Vec` that is somebody else's given to a function that takes `[f32]`, as in `f(io.sound(0).samples)` (say `io.sound(0).channel(0)`, or `.samples.view_of()`)") }
     out.push("\n  in $setup, $last")
     // Something that started under the settings before can be what fails.
     if cases.len() > 1 && !last.contains("from frame 0:") {
