@@ -73,6 +73,11 @@ pub fn Every.restart(mut e: Every) { e.left = 0 }
 /// How much of the distance is left after one frame, if a third of it is left after `seconds`.
 pub fn keep_for(rate: f32, seconds: f32) -> f32 { if seconds * rate <= 0.0 { 0.0 } else { (-1.0 / (seconds * rate)).exp() } }
 
+/// The frequency at `x` on a graph from 20 Hz at 0 to 20 kHz at 1, as wide for each octave.
+pub fn hz_at(x: f32) -> f32 { 20.0 * exp2(x * 9.965_784) }
+/// Where a frequency is on that graph.
+pub fn place_of_hz(hz: f32) -> f32 { log2(hz.max(0.001) / 20.0) / 9.965_784 }
+
 /// Tracks how loud something is: up in `attack` seconds, down in `release`.
 @derive(Copy)
 pub struct Follower { priv level: f32, priv up: f32, priv down: f32 }

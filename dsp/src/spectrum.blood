@@ -224,3 +224,72 @@ priv fn Spectral.put_back(mut s: Spectral) {
     // Four windows overlap everywhere, and their squares add up to 2.
     for i in 0..size { s.made[(s.at + i) & (size - 1)] += s.piece[i] * s.window[i] * 0.5 }
 }
+
+/// What a window needs to show a spectrum: how loud each part of the hearing range is, over time.
+///
+/// ```blood
+/// if io.is_watched() && plugin.scope.push(x) {
+///     for i in 0..PLACES { io.meter_at(i, plugin.scope.levels[i]) }
+/// }
+/// ```
+///
+/// and in the window
+///
+/// ```blood
+/// ui.canvas.area(graph, color) { x => (ui.level_along(0, PLACES, x) + 90.0) / 90.0 }
+/// ```
+///
+/// `x` is from 20 Hz to 20 kHz there, as in [[hz_at]].
+pub struct Analyzer {
+    /// How loud each place is, in decibels: 0 for a full sine.
+    pub levels: Vec<f32>
+    priv fft: RealFft
+    priv window: Vec<f32>
+    priv heard: Vec<f32>
+    priv piece: Vec<f32>
+    priv bins: Bins
+    /// Between which bins each place lies.
+    priv edges: Vec<f32>
+    priv at: u64
+    priv every: Every
+    priv hop: u64
+    priv fall: f32
+}
+/// `places` is how many levels there are. A louder one shows at once, and falls by `fall` decibels a
+/// second. `start` is the frame of the first one, so that two of them can take turns: 0, and
+/// `rate / 120`.
+pub fn Analyzer.new(rate: f32, places: u64, fall: f32, start: u64) -> Analyzer requires places > 0 {
+    // About a twelfth of a second.
+    let size: u64 = 1024
+    while size.to_f32() < rate * 0.06 { size *= 2 }
+    let turn = std.f64.TAU / size.to_f64()
+    let hop = (rate / 60.0).max(1.0).to_u64()
+    Analyzer {
+        levels: Vec.filled(places, -120.0), fft: RealFft.new(size), window: [((0.5 - 0.5 * (i.to_f64() * turn).cos()) * 4.0 / size.to_f64()).to_f32() for i in 0..size]
+        heard: Vec.filled(size, 0.0), piece: Vec.filled(size, 0.0), bins: Bins.new(size)
+        edges: [(hz_at(i.to_f32() / places.to_f32()) * size.to_f32() / rate).min((size / 2 - 1).to_f32()) for i in 0..=places]
+        at: 0, every: Every.after(start), hop, fall: fall * hop.to_f32() / rate
+    }
+}
+/// Takes a sample, and says whether the levels are new: 60 times a second.
+@inline
+pub fn Analyzer.push(mut a: Analyzer, x: f32) -> bool {
+    a.heard[a.at] = x
+    a.at = (a.at + 1) & (a.heard.len() - 1)
+    if !a.every.due(a.hop) { return false }
+    a.look()
+    true
+}
+priv fn Analyzer.look(mut a: Analyzer) {
+    let size = a.heard.len()
+    for i in 0..size { a.piece[i] = a.heard[(a.at + i) & (size - 1)] * a.window[i] }
+    a.fft.forward(a.piece, mut a.bins)
+    for i in 0..a.levels.len() {
+        let (low, high) = (a.edges[i], a.edges[i + 1])
+        let from = low.to_u64()
+        // The loudest there is in it, and between two bins where the places are narrower than those.
+        let most = mix(a.bins.size(from), a.bins.size(from + 1), low - from.to_f32())
+        for k in from + 1..high.to_u64() + 1 { most = most.max(a.bins.size(k)) }
+        a.levels[i] = decibels(most).max(a.levels[i] - a.fall)
+    }
+}

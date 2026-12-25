@@ -100,6 +100,48 @@ pub fn Noise.next(mut n: Noise) -> simd<f32, 8> {
     std.simd.u32x8.to_f32(x >> 9) * 0.000_000_238_418_58 - 1.0
 }
 
+/// Eight oscillators that play a [[dsp.wavetable]], each at its own pitch and its own place between the waves: eight notes, or
+/// the unison voices of one.
+@derive(Copy)
+pub struct WaveOsc { priv phase: simd<f32, 8> }
+pub fn WaveOsc.new(phase: f32) -> WaveOsc { WaveOsc { phase: all(phase - phase.floor()) } }
+/// Starts one of them again at `phase`, from 0 to 1.
+pub fn WaveOsc.restart(mut o: WaveOsc, lane: u64, phase: f32) { put(mut o.phase, lane, phase - phase.floor()) }
+/// `step` is `hz / rate`, and `place` goes from 0, the first wave, to 1, the last. A table with nothing in it is silent.
+@inline
+pub fn WaveOsc.next(mut o: WaveOsc, table: [f32], step: simd<f32, 8>, place: simd<f32, 8>) -> simd<f32, 8> {
+    let waves = dsp.waves_in(table)
+    if waves == 0 { return all(0.0) }
+    let step = step.max(all(0.0)).min(all(0.49))
+    let p = o.phase
+    let on = p + step
+    o.phase = pick(on >= 1.0, on - 1.0, on)
+    let high = step * dsp.WAVE_FRAMES.to_f32()
+    let squares = (high * high).max(all(0.5)).to_array()
+    let across = place.max(all(0.0)).min(all(1.0)) * (waves - 1).to_f32()
+    let at = p * dsp.WAVE_FRAMES.to_f32()
+    let (ats, wheres) = (at.to_array(), across.to_array())
+    let (a, b, c, d): ([f32; 8], [f32; 8], [f32; 8], [f32; 8]) = ([0.0; 8], [0.0; 8], [0.0; 8], [0.0; 8])
+    let (part, between): ([f32; 8], [f32; 8]) = ([0.0; 8], [0.0; 8])
+    for k in 0..8 {
+        let (i, w) = (std.num.min(ats[k].to_u64(), dsp.WAVE_FRAMES - 1), std.num.min(wheres[k].to_u64(), waves - 1))
+        // The exponent of a square counts half octaves.
+        let row = std.num.min((squares[k].to_bits() >> 23).to_u64() - 126, dsp.WAVE_VERSIONS - 1) * dsp.WAVE_ROW + i
+        let (first, second) = (w * dsp.WAVE_VERSIONS * dsp.WAVE_ROW + row, std.num.min(w + 1, waves - 1) * dsp.WAVE_VERSIONS * dsp.WAVE_ROW + row)
+        a[k] = table[first]
+        b[k] = table[first + 1]
+        c[k] = table[second]
+        d[k] = table[second + 1]
+        part[k] = ats[k] - i.to_f32()
+        between[k] = wheres[k] - w.to_f32()
+    }
+    let (a, b) = (std.simd.f32x8.from_array(a), std.simd.f32x8.from_array(b))
+    let (c, d) = (std.simd.f32x8.from_array(c), std.simd.f32x8.from_array(d))
+    let (part, between) = (std.simd.f32x8.from_array(part), std.simd.f32x8.from_array(between))
+    let (x, y) = (a + (b - a) * part, c + (d - c) * part)
+    x + (y - x) * between
+}
+
 /// See [[dsp.Osc]]. Instead of a frequency and the rate, it takes how many cycles to move per frame,
 /// `hz / rate`, so that a note's division is done once.
 @derive(Copy)
@@ -159,6 +201,16 @@ pub struct Tone {
     pub band: simd<f32, 8>
     pub low: simd<f32, 8>
 }
+/// Gives one lane a tone of its own, of any kind: eight bands of an equalizer side by side.
+pub fn Tone.put(mut t: Tone, lane: u64, tone: dsp.Tone) {
+    let w = tone.wide()
+    put(mut t.a1, lane, w.a1.lane(0))
+    put(mut t.a2, lane, w.a2.lane(0))
+    put(mut t.a3, lane, w.a3.lane(0))
+    put(mut t.direct, lane, w.direct.lane(0))
+    put(mut t.band, lane, w.band.lane(0))
+    put(mut t.low, lane, w.low.lane(0))
+}
 /// A low-pass with its own frequency per voice, given as `hz / rate`.
 @inline
 pub fn low_pass(turn: simd<f32, 8>, q: f32) -> Tone { Tone { low: all(1.0), ..tone(turn, q).0 } }
@@ -204,6 +256,25 @@ pub fn Filter.next(mut f: Filter, t: Tone, x: simd<f32, 8>) -> simd<f32, 8> {
     f.s1 = v1 * 2.0 - f.s1
     f.s2 = v2 * 2.0 - f.s2
     t.direct * x + t.band * v1 + t.low * v2
+}
+
+/// See [[dsp.Follower]]. Each has its own times.
+@derive(Copy)
+pub struct Follower { priv level: simd<f32, 8>, priv up: simd<f32, 8>, priv down: simd<f32, 8> }
+pub fn Follower.new(rate: f32, attack: f32, release: f32) -> Follower {
+    Follower { level: all(0.0), up: all(dsp.keep_for(rate, attack)), down: all(dsp.keep_for(rate, release)) }
+}
+/// Changes the times of one of them without a jump.
+pub fn Follower.set(mut f: Follower, lane: u64, rate: f32, attack: f32, release: f32) {
+    put(mut f.up, lane, dsp.keep_for(rate, attack))
+    put(mut f.down, lane, dsp.keep_for(rate, release))
+}
+@inline pub fn Follower.value(f: Follower) -> simd<f32, 8> { f.level }
+@inline
+pub fn Follower.next(mut f: Follower, x: simd<f32, 8>) -> simd<f32, 8> {
+    let target = x.abs()
+    f.level = target + (f.level - target) * pick(target > f.level, f.up, f.down)
+    f.level
 }
 
 /// See [[dsp.Envelope]].

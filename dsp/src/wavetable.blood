@@ -1,0 +1,75 @@
+/// Waves of your own: drawn in the window, worked out, or cut from a file.
+namespace dsp
+
+/// How long every wave is once it's in a table.
+pub const WAVE_FRAMES: u64 = 2048
+/// How many versions of it there are, half an octave apart, each with fewer overtones than the one before. Played high up, a wave with
+/// all of them would fold back as noise.
+pub const WAVE_VERSIONS: u64 = 20
+/// The first sample of a version is there again after the last, for reading in between.
+pub const WAVE_ROW: u64 = WAVE_FRAMES + 1
+
+/// Gets waves ready for [[dsp.wide.WaveOsc]]. `cycles` has `waves` of them one after the other, each a single cycle of any length.
+///
+/// It takes a millisecond or so for each, which is far too long for `process`. [[vst.Plugin.prepare]] is the place, and the slot of a
+/// sound can hold it. Here the waves are what the plugin [[vst.Info.keeps]], drawn in the window:
+///
+/// ```blood
+/// fn prepare(setup: vst.Setup, slot: u64, params: Params, kept: [f32], move file: Option<vst.Sound>) -> vst.Sound {
+///     vst.Sound.of(setup.rate, dsp.wavetable(kept, 4))
+/// }
+/// fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) { if event is .Kept { .. } { io.prepare(0) } .. }
+/// ```
+///
+/// Whatever a wave has in it that isn't a wave, being off the middle, is taken out.
+pub fn wavetable(cycles: [f32], waves: u64) -> Vec<f32> requires waves > 0 && cycles.len() >= waves && cycles.len() % waves == 0 {
+    let n = cycles.len() / waves
+    let out: Vec<f32> = Vec.with_capacity(waves * WAVE_VERSIONS * WAVE_ROW)
+    let (fft, all, some) = (RealFft.new(WAVE_FRAMES), Bins.new(WAVE_FRAMES), Bins.new(WAVE_FRAMES))
+    let turn: Vec<f32> = Vec.filled(WAVE_FRAMES, 0.0)
+    for w in 0..waves {
+        for i in 0..WAVE_FRAMES {
+            let at = i.to_f32() * n.to_f32() / WAVE_FRAMES.to_f32()
+            let k = at.to_u64()
+            turn[i] = mix(cycles[w * n + k], cycles[w * n + (k + 1) % n], at - k.to_f32())
+        }
+        fft.forward(turn, mut all)
+        for v in 0..WAVE_VERSIONS {
+            let most = overtones(v)
+            for k in 0..=WAVE_FRAMES / 2 {
+                let on = k >= 1 && k <= most
+                some.re[k] = if on { all.re[k] } else { 0.0 }
+                some.im[k] = if on { all.im[k] } else { 0.0 }
+            }
+            fft.backward(some, mut turn)
+            for x in turn { out.push(x) }
+            out.push(turn[0])
+        }
+    }
+    out
+}
+priv fn overtones(version: u64) -> u64 { (1023.0 * exp2(-0.5 * version.to_f32())).max(1.0).to_u64() }
+/// How many waves a table has.
+pub fn waves_in(table: [f32]) -> u64 { table.len() / (WAVE_VERSIONS * WAVE_ROW) }
+
+// Too many Fourier transforms for a fact.
+test "a wavetable sounds like what was drawn, and high notes don't fold back" {
+    // A sine and a saw, which has every overtone there is.
+    let table = wavetable([if i < 64 { sine(i.to_f32() / 64.0) } else { (i - 64).to_f32() / 32.0 - 1.0 } for i in 0..128], 2)
+    assert waves_in(table) == 2
+    let o = dsp.wide.WaveOsc.new(0.0)
+    let steps = std.simd.f32x8.from_array([0.01, 0.01, 0.15, 0.15, 0.3, 0.3, 0.01, 0.01])
+    let places = std.simd.f32x8.from_array([0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.5, -3.0])
+    // How strong each is at a frequency none of them has, a tenth of the rate: there only what folds back would be.
+    let (re, im) = (dsp.wide.all(0.0), dsp.wide.all(0.0))
+    for i in 0..100 {
+        let x = o.next(table, steps, places)
+        assert near(x.lane(0), sine(i.to_f32() * 0.01), 0.003) && x.lane(0) == x.lane(7)
+        assert near(x.lane(6), (x.lane(0) + x.lane(1)) / 2.0, 0.000_1)
+        let turn = i.to_f32() * 0.1
+        re = re + x * sine(turn)
+        im = im + x * sine(turn + 0.25)
+    }
+    for k in 2..6 { assert (re.lane(k) * re.lane(k) + im.lane(k) * im.lane(k)).sqrt() / 50.0 < 0.003 }
+    assert o.next([], steps, places).lane(0) == 0.0
+}
