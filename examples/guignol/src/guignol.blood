@@ -136,9 +136,9 @@ priv fn Guignol.press(mut plugin: Guignol, note: u8, velocity: f32, table: [f32]
     let uneven = (b.worn + p.age * 1.5) * chance(key, 3)
     // An upright's soft pedal only brings the hammers closer.
     let speed = hammer_speed(velocity, p.dynamics) * b.speed * (1.0 - soft * (if b.shifts { 0.12 } else { 0.42 }))
-    let bite = (2.781 + 0.535 * t + b.bite).max(1.5)
+    let bite = (3.381 + 0.535 * t + b.bite).max(1.5)
     // The felt beside the grooves that the strings have cut into it is softer.
-    let firm = (24.334 + 4.977 * t + 0.335 * t * t) + b.hard + (p.hardness - 0.5) * 5.0 + 0.5 * uneven - (if b.shifts { 1.1 * soft } else { 0.0 })
+    let firm = (27.194 - ((n - 48.0) / 12.0).clamp(0.0, 1.0) + 4.977 * t + 0.335 * t * t) + b.hard + (p.hardness - 0.5) * 5.0 + 0.5 * uneven - (if b.shifts { 1.1 * soft } else { 0.0 })
     // A softer felt that bites less would feel ten times as hard at the same number, so it's held where it is at a third of a millimetre.
     let firm = firm + b.bite * 8.1
     let weight = 0.006_57 * (-0.275 * t).exp() * b.weight
