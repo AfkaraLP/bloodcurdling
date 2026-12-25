@@ -1,0 +1,51 @@
+# What a plugin may call on a Mac, for `mise run export` on other systems. Below each library is what it has, `@` for a
+# class of Objective-C. Whatever isn't here can't be linked: add it below the library that Apple's documentation names.
+
+usr/lib/libSystem /usr/lib/libSystem.B.dylib
+    abort access acos acosf acosh acoshf arc4random_buf asin asinf asinh asinhf atan atan2 atan2f atanf atanh atanhf
+    atexit bzero calloc cbrt cbrtf ceil ceilf clock_gettime close closedir copysign copysignf cos cosf cosh coshf
+    dladdr dlclose dlerror dlopen dlsym dprintf erf erfc erfcf erff __error _exit exit exp __exp10 __exp10f exp2
+    exp2f expf expm1 expm1f fabs fabsf fclose fcntl fdim fdimf fegetenv fesetenv fflush floor floorf fma fmaf fmax
+    fmaxf fmin fminf fmod fmodf fopen fprintf fputc fputs fread free frexp frexpf fseek fstat fsync ftell fwrite
+    getcwd getentropy getenv getpagesize getpid getppid gettimeofday hypot hypotf isatty issetugid ldexp ldexpf
+    lgamma lgammaf llrint llrintf llround llroundf log log10 log10f log1p log1pf log2 log2f logf _longjmp longjmp
+    lrint lrintf lround lroundf lseek lstat mach_absolute_time mach_timebase_info madvise malloc memchr memcmp
+    memcpy memmove memset memset_pattern16 memset_pattern4 memset_pattern8 mkdir mmap modf modff mprotect munmap
+    nanosleep nearbyint nearbyintf nextafter nextafterf _NSGetArgc _NSGetArgv _NSGetEnviron _NSGetExecutablePath
+    open opendir os_unfair_lock_lock os_unfair_lock_unlock pipe poll posix_memalign pow powf pread printf
+    pthread_atfork pthread_attr_destroy pthread_attr_init pthread_attr_setstacksize pthread_cond_broadcast
+    pthread_cond_destroy pthread_cond_init pthread_cond_signal pthread_cond_wait pthread_create pthread_detach
+    pthread_getspecific pthread_is_threaded_np pthread_join pthread_key_create pthread_key_delete pthread_main_np
+    pthread_mutex_destroy pthread_mutex_init pthread_mutex_lock pthread_mutex_trylock pthread_mutex_unlock
+    pthread_once pthread_self pthread_setspecific pthread_threadid_np putchar puts pwrite qsort read readdir
+    readlink realloc realpath remainder remainderf rename rint rintf rmdir round roundf scalbn scalbnf sched_yield
+    _setjmp setjmp sin __sincos_stret __sincosf_stret sinf sinh sinhf snprintf sqrt sqrtf __stack_chk_fail
+    __stack_chk_guard stat strchr strcmp strlen strncmp strrchr strstr strtod strtol strtoul strtoull sysconf sysctl
+    sysctlbyname tan tanf tanh tanhf tgamma tgammaf _tlv_atexit _tlv_bootstrap trunc truncf __ulock_wait
+    __ulock_wake unlink _Unwind_Backtrace _Unwind_DeleteException _Unwind_GetIP _Unwind_GetLanguageSpecificData
+    _Unwind_GetRegionStart _Unwind_RaiseException _Unwind_Resume _Unwind_SetGR _Unwind_SetIP usleep vsnprintf write
+
+usr/lib/libobjc /usr/lib/libobjc.A.dylib
+    class_addIvar class_addMethod class_createInstance objc_allocateClassPair objc_autoreleasePoolPop
+    objc_autoreleasePoolPush objc_disposeClassPair objc_getClass objc_lookUpClass objc_msgSend __objc_personality_v0
+    objc_registerClassPair objc_release objc_retain object_getClass object_getInstanceVariable
+    object_setInstanceVariable sel_registerName
+
+System/Library/Frameworks/CoreFoundation.framework/CoreFoundation /System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
+    CFBundleGetBundleWithIdentifier CFDataCreate CFRelease CFRetain CFRunLoopAddTimer CFRunLoopGetCurrent
+    CFRunLoopGetMain CFRunLoopRemoveTimer CFRunLoopTimerCreate CFRunLoopTimerInvalidate CFStringCreateWithCString
+    kCFRunLoopCommonModes kCFRunLoopDefaultMode
+
+System/Library/Frameworks/Foundation.framework/Foundation /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation
+    @NSArray @NSBundle @NSData @NSDictionary NSLog @NSNumber @NSObject @NSString @NSURL
+
+System/Library/Frameworks/AppKit.framework/AppKit /System/Library/Frameworks/AppKit.framework/Versions/C/AppKit
+    @NSApplication @NSCursor @NSEvent @NSImage @NSPasteboard @NSScreen @NSTrackingArea @NSView @NSWindow
+
+System/Library/Frameworks/CoreGraphics.framework/CoreGraphics /System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics
+    CGBitmapContextCreate CGBitmapContextCreateImage CGColorSpaceCreateDeviceRGB CGColorSpaceCreateWithName
+    CGColorSpaceRelease CGContextDrawImage CGContextRelease CGDataProviderCreateWithCFData
+    CGDataProviderCreateWithData CGDataProviderRelease CGImageCreate CGImageRelease kCGColorSpaceSRGB
+
+System/Library/Frameworks/QuartzCore.framework/QuartzCore /System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore
+    CACurrentMediaTime @CALayer @CATransaction

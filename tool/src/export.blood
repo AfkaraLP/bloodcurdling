@@ -1,0 +1,118 @@
+/// Plugins for all three systems, from any of them. Blood compiles for the others by itself, but to link, it wants to
+/// know which libraries they have and what is in those. Apple's and Microsoft's own answer is an SDK of gigabytes. Ours
+/// is a list for each system in `cross/`, of what a plugin calls. The plugins find the real ones where they are played.
+namespace tool
+
+/// A library, as a list in `cross/` has it. Without a `real` one it's empty, and only there because Blood asks for it.
+priv struct Library { name: str, real: str, holds: Vec<str> }
+priv fn libraries(list: str) -> Vec<Library> {
+    let out: Vec<Library> = []
+    for line in list.lines() {
+        let words = [w.clone() for w in line.trim().split(" ") if !w.is_empty()]
+        if words.is_empty() || line.starts_with("#") { continue }
+        if !line.starts_with(" ") { out.push(Library { name: words[0].clone(), real: if words.len() > 1 { words[1].clone() } else { "" }, holds: [] }) }
+        else if out.len() > 0 { let last = out.len() - 1; for w in words { out[last].holds.push(w.clone()) } }
+    }
+    out
+}
+/// What Apple's linker reads in place of a library.
+priv fn Library.tbd(l: Library) -> str {
+    let names = [if h.starts_with("@") { "'_OBJC_CLASS_$$_${h[1..]}'" } else { "'_$h'" } for h in l.holds]
+    "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '${l.real}'\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ ${std.text.join(names, ", ")} ]\n...\n"
+}
+/// What Microsoft's makes one of.
+priv fn Library.def(l: Library) -> str { "LIBRARY ${l.real}\nEXPORTS\n${std.text.join(l.holds, "\n")}\n" }
+/// And a library for Linux with nothing behind its names, as assembly.
+priv fn Library.assembly(l: Library) -> str {
+    let out = ".data\n"
+    for h in l.holds {
+        let parts = h.split(":")
+        let name = parts[0].clone()
+        out.push(if parts.len() > 1 { ".globl $name\n.type $name, @object\n.size $name, ${parts[1]}\n$name: .zero ${parts[1]}\n" } else { ".globl $name\n.type $name, @function\n$name:\n" })
+    }
+    "$out.section .note.GNU-stack, \"\", @progbits\n"
+}
+
+/// Everything there is to link with for a system, in `.cache/cross`, and what clang has to be told about it. Paths
+/// are from a plugin's copy, as clang takes these apart at every space.
+priv fn Desk.ready(d: Desk, system: System) -> str needs { World } fails { Stop } {
+    let name = system.name()
+    let (from, at, near) = ("${d.root}/tool/cross/$name", "${d.work}/.cache/cross/$name", "../../cross/$name")
+    make_folder(at)?
+    let all = libraries(read("$from.txt")?)
+    match system {
+        .Mac => {
+            for l in all { write("$at/${l.name}.tbd", l.tbd())? }
+            write("$at/SDKSettings.json", "{ \"CanonicalName\": \"macosx15.0\", \"Version\": \"15.0\", \"MaximumDeploymentTarget\": \"15.0.99\" }\n")?
+            "+-fuse-ld=lld +-isysroot$near +-lobjc"
+        }
+        .Windows => {
+            for l in all {
+                if l.real.is_empty() { write("$at/${l.name}.lib", "!<arch>\n")?; continue }
+                write("$at/${l.name}.def", l.def())?
+                d.makes("lld-link", ["/lib", "/machine:x64", "/def:${l.name}.def", "/out:${l.name}.lib"], at)?
+            }
+            d.makes("clang", ["--target=x86_64-pc-windows-msvc", "-O2", "-c", "$from.c", "-o", "startup.obj"], at)?
+            "+$near/startup.obj +-Wl,/libpath:$near"
+        }
+        .Linux => {
+            for l in all {
+                write("$at/${l.name}.s", l.assembly())?
+                d.makes("clang", ["--target=x86_64-unknown-linux-gnu", "-fuse-ld=lld", "-shared", "-nostdlib", "-Wl,-soname,${l.real}", "${l.name}.s", "-o", "${l.name}.so"], at)?
+            }
+            d.makes("clang", ["--target=x86_64-unknown-linux-gnu", "-O2", "-fPIC", "-c", "$from.c", "-o", "startup.o"], at)?
+            "+$near/startup.o +-fuse-ld=lld +-nostartfiles +-nodefaultlibs +-L$near +-lm +-lc"
+        }
+    }
+}
+priv fn Desk.makes(d: Desk, program: str, args: Vec<str>, at: str) needs { World } fails { Stop } {
+    let r = d.quietly(program, args, at)?
+    if !r.is_fine() { fail Stop { text: "`$program ${std.text.join(args, " ")}` failed:\n${r.stderr}${r.stdout}" } }
+}
+
+/// Another system than this one, and how to link for it.
+pub struct Abroad { pub system: System, pub options: str }
+
+/// One bundle per plugin, which has a program for each system and works on all of them.
+pub fn Desk.export(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } {
+    make_folder("${d.work}/.cache/cross")?
+    let mine = lock("${d.work}/.cache/cross")?
+    defer std.sys.Fs.close_quiet(move mine)
+    let others: Vec<Abroad> = []
+    for system in SYSTEMS { if system != here() { others.push(Abroad { system, options: d.ready(system)? }) } }
+    d.each(names, .Export(others))?
+}
+/// This system's goes first, as it's fuzzed natively too. The sound is the same code everywhere.
+pub fn Desk.export_one(d: Desk, name: str, others: [Abroad]) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
+    let r = d.build_one(name)?
+    if !r.ok { return r }
+    let bundle = "${d.work}/build/export/${title(name)}.vst3"
+    let own = inside(name, here())
+    write_bytes("$bundle/$own", read_bytes("${d.bundle(name)}/$own")?)?
+    for o in others {
+        let out = "$bundle/${inside(name, o.system)}"
+        make_folder(above(out))?
+        let said = d.compiled(name, ["build", name.clone(), "--emit", "cdylib", "--target", o.system.target(), "-o", out.clone()], o.options)?
+        if !said.is_empty() { return Report { ok: false, text: "$name can't be built for ${o.system.name()}: ${unknown(said, o.system)}" } }
+    }
+    // For whoever would link with the plugin, which nobody does.
+    let _ = try std.sys.Fs.remove("$bundle/${inside(name, .Windows)}.lib")
+    describe(bundle)?
+    let more = swap(r"^[^\n]*\n?", r.text, "")
+    Report { ok: true, text: "build/export/${leaf(bundle)}  for Linux, macOS and Windows\n$more".trim_end() }
+}
+/// What the linker didn't find is missing in a list.
+priv fn unknown(said: str, system: System) -> str {
+    let names: Vec<str> = []
+    for m in find_all(r"undefined symbol: (\S+)", said) { if !names.contains(m.groups[1]) { names.push(m.groups[1].clone()) } }
+    if names.is_empty() { return said.trim() }
+    "it calls ${std.text.join(names, ", ")}. If that is part of the system, add it to tool/cross/${system.name()}.txt in the framework, below the library it's in."
+}
+
+test "lists of libraries" {
+    let all = libraries("# x\n\nusr/a /usr/a.dylib\n    f @C\n    g:8\n\nempty\n")
+    assert all.len() == 2 && all[0].holds.len() == 3 && all[1].real.is_empty()
+    assert all[0].tbd().contains("symbols: [ '_f', '_OBJC_CLASS_$$_C',") && all[0].def().starts_with("LIBRARY /usr/a.dylib\nEXPORTS\nf\n")
+    assert all[0].assembly().contains("g: .zero 8")
+    assert unknown("x: undefined symbol: foo\nx: undefined symbol: foo\n", .Windows).starts_with("it calls foo. ")
+}

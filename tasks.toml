@@ -47,6 +47,11 @@ env = { PYTHONUTF8 = "1" }
 description = "Build, then copy to where hosts look for plugins"
 run = [{ task = "tool" }, "bloodcurdling install"]
 
+[export]
+description = "Build one bundle for Linux, macOS and Windows, on any of them, into build/export/"
+run = [{ task = "tool" }, "bloodcurdling export"]
+tools = { "conda:lld" = "23.1.7" }  # a Mac's own only links for Macs
+
 [why]
 description = "Show where a plugin fails, and with which settings"
 run = [{ task = "tool" }, "bloodcurdling why"]

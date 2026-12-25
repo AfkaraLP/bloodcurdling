@@ -1,5 +1,5 @@
 # What `mise run validate` and `mise run test` do, on every system: the framework, the examples, and a
-# synth and an effect as `mise run new` makes them.
+# synth and an effect as `mise run new` makes them. Then every system plays what `mise run export` made on each of them.
 name: ci
 on:
   push: { branches: [main], paths-ignore: ["**.md", "docs/**", "LICENSE"] }
@@ -64,3 +64,42 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: "!cancelled()"
         with: { name: "windows-of-the-plugins-${{ matrix.os }}", path: "build/*.png", retention-days: 7 }
+      - run: mise run export beep xy_filter
+        if: "!cancelled() && steps.ready.outcome == 'success'"
+      - uses: actions/upload-artifact@v4
+        if: "!cancelled()"
+        with: { name: "exported-on-${{ matrix.os }}", path: build/export, retention-days: 7 }
+
+  exported:
+    needs: plugins
+    if: "!cancelled()"
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-24.04, macos-15, windows-2025] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    defaults: { run: { shell: bash } }
+    env: { PYTHONUTF8: "1" }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/cache/restore@v4
+        with: { path: .cache/validator/bin, key: "validator-${{ matrix.os }}-${{ hashFiles('scripts/vst3sdk.version') }}", fail-on-cache-miss: true }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "exported-on-*", path: exported }
+      - name: A screen, on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -qy xvfb libx11-6 libxcomposite1 libxcb1
+          Xvfb :99 -screen 0 1280x1024x24 +extension Composite &
+          echo DISPLAY=:99 >> "$GITHUB_ENV"
+      - run: |
+          validator=$(find .cache/validator/bin -name validator -o -name validator.exe | head -1)
+          bad=0; played=0
+          for plugin in exported/*/*.vst3; do
+            echo "== $plugin"
+            "$validator" "$plugin" > said.txt 2>&1 || { bad=1; grep -i "failed\|error" said.txt || tail -20 said.txt; }
+            grep "^Result" said.txt || bad=1
+            python scripts/host.py "$plugin" --window "${plugin%.vst3}.png" || bad=1
+            played=$((played + 1))
+          done
+          [ $bad = 0 ] && [ $played = 6 ]

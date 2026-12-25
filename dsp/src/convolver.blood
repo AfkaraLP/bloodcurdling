@@ -19,8 +19,9 @@ priv fn Stretch.pieces(s: Stretch, frames: u64) -> u64 {
     if end > s.from { (end - s.from + s.size - 1) / s.size } else { 0 }
 }
 
-/// Gets one channel of an impulse response, recorded at the rate `from`, ready for a [[Convolver]] at the rate `to`. That takes a while,
-/// so do it in [[vst.Plugin.prepare]]:
+/// Gets one channel of an impulse response, recorded at the rate `from`, ready for a [[Convolver]] at the rate `to`.
+/// What comes out are its frequencies in pieces, so a picture of it has to be made from the file. It takes a while, so do it in
+/// [[vst.Plugin.prepare]]:
 ///
 /// ```blood
 /// fn prepare(setup: vst.Setup, slot: u64, params: Params, kept: [f32], move file: Option<vst.Sound>) -> vst.Sound {

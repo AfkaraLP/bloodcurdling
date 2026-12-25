@@ -290,7 +290,7 @@ A host that has opened a plugin keeps its code until the host itself ends, so re
 
 ## Limits
 
-- VST3 only, on Linux, macOS and Windows: [docs/systems.md](docs/systems.md). Not yet tried in a real DAW.
+- VST3 only, on Linux, macOS and Windows, and `mise run export` builds for all three: [docs/systems.md](docs/systems.md). Not yet tried in a real DAW.
 - 32-bit audio, mono or stereo, and mono into stereo: the plugin then starts from the same on both sides. At most 512 meters.
 - Plugins live in this workspace, and their manifest needs `Dep { name: "vst", allow_ffi: true }`, which `new` writes. Blood doesn't let a downloaded package call C.
 - Files are WAV only, picked from a list in the window. A session holds the path, so a moved file has to be picked again.

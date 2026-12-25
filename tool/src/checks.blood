@@ -25,13 +25,12 @@ priv fn Desk.too_much(d: Desk, name: str, memory: bool, native: Verdict) -> str 
     "$name is refused, though nothing went wrong when it was played natively: $what.\nLeave playing it to the native run, which `mise run check`, `build` and `install` always do:\n    @derive(vst.Fuzz)\n    @vst.Fuzz(huge: true)\nThe compiler still proves the types and effects.$less"
 }
 
-@derive(Copy, Eq)
-pub enum Job { Check, Test, Build }
+pub enum Job { Check, Test, Build, Export(Vec<Abroad>) }
 /// What came of one plugin.
 pub struct Report { pub ok: bool, pub text: str }
 
 /// Does the job for each plugin, two at a time, and shows what came of them in order.
-priv fn Desk.each(d: Desk, names: Vec<str>, job: Job) needs { World, std.tasks.Tasks } fails { Stop } {
+pub fn Desk.each(d: Desk, names: Vec<str>, job: Job) needs { World, std.tasks.Tasks } fails { Stop } {
     let shown = Mutex.new(Queue { waiting: [Option<Report>.None for _ in names], next: 0, bad: false })
     let _ = std.tasks.for_n_bounded(names.len(), 2) { i => d.turn(names, i, job, shown) }
     if Mutex.into_inner(move shown).bad { fail Stop { text: "" } }
@@ -50,24 +49,24 @@ priv fn Queue.take(mut s: Queue, i: u64, r: Report) needs { std.sys.Stdio } {
     }
 }
 priv fn Desk.work_on(d: Desk, name: str, job: Job) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
-    match job { .Check => d.check_one(name)?, .Test => d.test_one(name)?, .Build => d.build_one(name)? }
+    match job { .Check => d.check_one(name)?, .Test => d.test_one(name)?, .Build => d.build_one(name)?, .Export(others) => d.export_one(name, others)? }
 }
 
 /// The compiler's share of the fuzzing, and the long native run at the same time.
 priv fn Desk.fuzzed(d: Desk, name: str, args: Vec<str>) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
-    let (native, said) = all { d.why(name)?, d.compiled(name, args)? }
+    let (native, said) = all { d.why(name)?, d.compiled(name, args, "")? }
     if !said.is_empty() { return Report { ok: false, text: d.explain(name, said, native)? } }
     if native.wrong { return Report { ok: false, text: "$name is refused: it compiles, but goes wrong when played for longer.\n${native.text}" } }
     let lines = [l.clone() for l in native.text.lines() if l != "Every fact holds."]
     for l in d.forgotten(name)? { lines.push(l.clone()) }
     Report { ok: true, text: std.text.join(lines, "\n") }
 }
-/// Runs the compiler on one plugin. What it refuses is the result.
-priv fn Desk.compiled(d: Desk, name: str, args: Vec<str>) -> str needs { World } fails { Stop } {
+/// Runs the compiler on one plugin, with `options` for clang. What it refuses is the result.
+pub fn Desk.compiled(d: Desk, name: str, args: Vec<str>, options: str) -> str needs { World } fails { Stop } {
     let at = d.copy_of(name, .Fuzz)?
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
-    let r = d.blood(args, at)?
+    let r = d.blood_with(args, at, options)?
     if r.is_fine() { "" } else if r.stderr.is_empty() && r.stdout.is_empty() { "the compiler stopped with ${r.code}" } else { "${r.stderr}${r.stdout}" }
 }
 /// Things that compile and stay silent.
@@ -148,9 +147,9 @@ pub fn Desk.test_framework(d: Desk) needs { World } fails { Stop } {
 }
 
 pub fn Desk.build(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } { d.each(names, .Build)? }
-priv fn Desk.build_one(d: Desk, name: str) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
+pub fn Desk.build_one(d: Desk, name: str) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
     let bundle = d.bundle(name)
-    let out = "$bundle/${inside(name)}"
+    let out = "$bundle/${inside(name, here())}"
     let fresh = "${swap(r"\.(so|vst3)$", out, "")}.new"
     make_folder(above(out))?
     let r = d.fuzzed(name, ["build", name.clone(), "--emit", "cdylib", "-o", fresh.clone()])?
@@ -164,10 +163,10 @@ pub fn Desk.install(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } f
     d.build(names)?
     for name in names {
         let to = "${d.vst_folder()}/${leaf(d.bundle(name))}"
-        let out = "$to/${inside(name)}"
+        let out = "$to/${inside(name, here())}"
         let fresh = "${swap(r"\.(so|vst3)$", out, "")}.new"
         make_folder(above(out))?
-        try { let _ = std.sys.Fs.copy_file("${d.bundle(name)}/${inside(name)}", fresh)? } catch { e => fail Stop { text: "can't copy $name to $to: $e" } }
+        try { let _ = std.sys.Fs.copy_file("${d.bundle(name)}/${inside(name, here())}", fresh)? } catch { e => fail Stop { text: "can't copy $name to $to: $e" } }
         put(fresh, out)?
         d.finish(to)?
         say(to)

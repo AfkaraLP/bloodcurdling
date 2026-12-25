@@ -1,0 +1,60 @@
+# What a plugin may call on Windows, for `mise run export` on other systems. Below each library is what it has. Whatever
+# isn't here can't be linked: add it below the library that Microsoft's documentation names. All of these come with
+# Windows 10.
+
+ucrt ucrtbase.dll
+    abort acos acosf acosh acoshf __acrt_iob_func _aligned_free _aligned_malloc _aligned_realloc asin asinf asinh
+    asinhf atan atan2 atan2f atanf atanh atanhf __C_specific_handler calloc cbrt cbrtf ceil ceilf _close
+    _controlfp_s copysign copysignf cos cosf cosh coshf erf erfc erfcf erff _errno _exit exit exp exp2 exp2f expf
+    expm1 expm1f fabs fclose fdim fdimf fflush floor floorf fma fmaf fmax fmaxf fmin fminf fmod fmodf fopen fputc
+    fputs fread free frexp fseek ftell fwrite getenv hypot _hypotf __intrinsic_setjmp ldexp lgamma lgammaf llrint
+    llrintf llround llroundf log log10 log10f log1p log1pf log2 log2f logf longjmp lrint lrintf lround lroundf
+    malloc memchr memcmp memcpy memmove memset modf modff nearbyint nearbyintf nextafter nextafterf __p___argc
+    __p___argv __p___wargv __p__environ pow powf putchar puts qsort _read realloc remainder remainderf rint rintf
+    round roundf scalbn scalbnf sin sinf sinh sinhf sqrt sqrtf __stdio_common_vfprintf __stdio_common_vsprintf
+    strchr strcmp strlen strncmp strrchr strstr strtod strtol strtoul strtoull tan tanf tanh tanhf tgamma tgammaf
+    trunc truncf _wfopen _write
+
+kernel32 KERNEL32.dll
+    AcquireSRWLockExclusive CloseHandle CreateFileW CreateThread DeleteFileW ExitProcess FindClose FindFirstFileW
+    FindNextFileW FlsAlloc FlsFree FlsGetValue FlsSetValue FlushInstructionCache FormatMessageW FreeLibrary
+    GetCommandLineW GetCurrentDirectoryW GetCurrentProcess GetCurrentProcessId GetCurrentThread GetCurrentThreadId
+    GetEnvironmentVariableW GetFileAttributesExW GetFileAttributesW GetFileSizeEx GetFileType GetFullPathNameW
+    GetLastError GetLogicalDrives GetModuleFileNameA GetModuleFileNameW GetModuleHandleA GetModuleHandleExA
+    GetModuleHandleExW GetModuleHandleW GetProcAddress GetProcessHeap GetStdHandle GetSystemInfo
+    GetSystemTimeAsFileTime GetSystemTimePreciseAsFileTime GetTickCount64 GlobalAlloc GlobalFree GlobalLock
+    GlobalUnlock HeapAlloc HeapFree HeapReAlloc IsDebuggerPresent LoadLibraryA LoadLibraryExW LoadLibraryW
+    MultiByteToWideChar OutputDebugStringA QueryPerformanceCounter QueryPerformanceFrequency RaiseException ReadFile
+    ReleaseSRWLockExclusive RtlCaptureContext RtlCaptureStackBackTrace RtlLookupFunctionEntry RtlUnwindEx
+    RtlVirtualUnwind SetEnvironmentVariableW SetFilePointerEx SetLastError SetThreadPriority
+    SetUnhandledExceptionFilter Sleep SwitchToThread TerminateProcess TlsAlloc TlsFree TlsGetValue TlsSetValue
+    UnhandledExceptionFilter VirtualAlloc VirtualFree VirtualProtect VirtualQuery WaitForSingleObject
+    WideCharToMultiByte WriteFile
+
+user32 USER32.dll
+    AdjustWindowRectEx BeginPaint CallWindowProcW ClientToScreen CloseClipboard CreateWindowExW DefWindowProcW
+    DestroyWindow DispatchMessageW EmptyClipboard EndPaint GetAsyncKeyState GetCapture GetClientRect
+    GetClipboardData GetCursorPos GetDC GetDpiForWindow GetFocus GetKeyState GetMessageW GetParent GetWindowLongPtrW
+    GetWindowRect InvalidateRect IsWindow KillTimer LoadCursorW MessageBoxW MoveWindow OpenClipboard PeekMessageW
+    PostMessageW RedrawWindow RegisterClassExW ReleaseCapture ReleaseDC ScreenToClient SendMessageW SetCapture
+    SetClipboardData SetCursor SetFocus SetParent SetTimer SetWindowLongPtrW SetWindowPos ShowWindow TrackMouseEvent
+    TranslateMessage UnregisterClassW UpdateWindow ValidateRect
+
+gdi32 GDI32.dll
+    BitBlt CreateBitmap CreateCompatibleBitmap CreateCompatibleDC CreateDIBSection DeleteDC DeleteObject GetDIBits
+    GetStockObject SelectObject SetDIBitsToDevice StretchDIBits
+
+synchronization api-ms-win-core-synch-l1-2-0.dll
+    WaitOnAddress WakeByAddressAll WakeByAddressSingle
+
+bcrypt bcrypt.dll
+    BCryptGenRandom
+
+ws2_32 WS2_32.dll
+    WSACleanup WSAGetLastError WSAStartup
+
+# Blood names these too. What it needs of them is in `ucrt` and in windows.c.
+msvcrt
+vcruntime
+oldnames
+legacy_stdio_definitions

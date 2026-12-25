@@ -26,6 +26,15 @@ pub fn mac() -> bool { std.os.target() is .MacOs }
 pub fn windows() -> bool { std.os.target() is .Windows }
 pub fn exe() -> str { if windows() { ".exe" } else { "" } }
 
+/// The systems a plugin runs on.
+@derive(Copy, Eq)
+pub enum System { Linux, Mac, Windows }
+pub const SYSTEMS: [System; 3] = [.Linux, .Mac, .Windows]
+pub fn here() -> System { if mac() { .Mac } else if windows() { .Windows } else { .Linux } }
+pub fn System.name(s: System) -> str { match s { .Linux => "linux", .Mac => "macos", .Windows => "windows" } }
+/// What Blood calls it.
+pub fn System.target(s: System) -> str { match s { .Linux => "linux-x64", .Mac => "macos-arm64", .Windows => "windows-x64" } }
+
 pub fn slashes(path: str) -> str { if windows() { path.replace("\\", "/") } else { path.clone() } }
 pub fn is_whole(path: str) -> bool { path.starts_with("/") || (windows() && has(r"^[A-Za-z]:", path)) }
 /// `path` as typed in the folder `from`, whole.
@@ -78,10 +87,10 @@ pub fn title(name: str) -> str {
     out
 }
 pub fn Desk.bundle(d: Desk, name: str) -> str { "${d.work}/build/${title(name)}.vst3" }
-/// Where the program is in a bundle.
-pub fn inside(name: str) -> str {
+/// Where a system's program is in a bundle. One bundle has room for all of them.
+pub fn inside(name: str, system: System) -> str {
     let t = title(name)
-    if mac() { "Contents/MacOS/$t" } else if windows() { "Contents/x86_64-win/$t.vst3" } else { "Contents/x86_64-linux/$t.so" }
+    match system { .Mac => "Contents/MacOS/$t", .Windows => "Contents/x86_64-win/$t.vst3", .Linux => "Contents/x86_64-linux/$t.so" }
 }
 /// Where hosts look for the bundles of one user.
 pub fn Desk.vst_folder(d: Desk) -> str {
@@ -106,6 +115,13 @@ priv fn rename(from: str, to: str) needs { std.sys.Fs } fails { Stop } {
 /// What a bundle on macOS has besides its program.
 pub fn Desk.finish(d: Desk, at: str) needs { std.sys.Fs, std.sys.Process } fails { Stop } {
     if !mac() { return }
+    describe(at)?
+    // Signed by nobody in particular, which is enough on the Mac it was built on.
+    let r = d.quietly("codesign", ["--force", "--sign", "-", at.clone()], "")?
+    if !r.is_fine() { fail Stop { text: "codesign refused $at:\n${r.stderr}" } }
+}
+/// What macOS wants to read about a bundle.
+pub fn describe(at: str) needs { std.sys.Fs } fails { Stop } {
     let name = std.text.strip_suffix(leaf(at), ".vst3") ?? leaf(at)
     let keys = ""
     for (key, value) in [("CFBundleName", name.clone()), ("CFBundleExecutable", name.clone()), ("CFBundleIdentifier", "blood.vst.${lower(name)}"), ("CFBundlePackageType", "BNDL"),
@@ -115,9 +131,6 @@ pub fn Desk.finish(d: Desk, at: str) needs { std.sys.Fs, std.sys.Process } fails
     let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n"
     write("$at/Contents/Info.plist", "$head$keys\t<key>CSResourcesFileMapped</key>\n\t<true/>\n</dict>\n</plist>\n")?
     write("$at/Contents/PkgInfo", "BNDL????")?
-    // Signed by nobody in particular, which is enough on the Mac it was built on.
-    let r = d.quietly("codesign", ["--force", "--sign", "-", at.clone()], "")?
-    if !r.is_fine() { fail Stop { text: "codesign refused $at:\n${r.stderr}" } }
 }
 pub fn lower(text: str) -> str {
     let out = ""

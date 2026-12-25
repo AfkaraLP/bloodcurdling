@@ -28,6 +28,7 @@ priv fn obey(all: Vec<str>) needs { World, std.sys.Env, std.sys.Random, std.task
         "build" => d.build(d.known(args)?)?
         "validate" => d.validate(d.known(args)?)?
         "install" => d.install(d.known(args)?)?
+        "export" => d.export(d.known(args)?)?
         "test" => {
             let named = [a.clone() for a in args if a != "framework"]
             let names = if args.len() > 0 && named.is_empty() { [] } else { d.known(named)? }

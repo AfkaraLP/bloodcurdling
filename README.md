@@ -117,6 +117,7 @@ mise run new tape_echo             # or: mise run new my_synth instrument
 mise run check tape_echo           # types, fuzzing, torture
 mise run listen tape_echo song.wav # hear it scream
 mise run install tape_echo         # bury it where hosts dig
+mise run export tape_echo          # one coffin for Linux, macOS and Windows, nailed shut on any of them
 ```
 
 It all lives in `plugins/tape_echo/src/tape_echo.blood`. One file. One coffin.

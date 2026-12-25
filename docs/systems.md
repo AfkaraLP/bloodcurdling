@@ -10,7 +10,20 @@ The source is the same everywhere, and so are the commands. What differs:
 | sizes in `vst.Ask` are in | pixels | points | pixels |
 | `why` and `profile` point at | a line | a line | the function it is in, as Blood notes no lines there. A trap in your own code still has its line |
 
-Build on the system you build for. A Mac refuses a downloaded plugin that Apple hasn't seen: to give yours to others, sign it with your own certificate and have it notarized. Blood calls its Windows support experimental.
+A Mac refuses a downloaded plugin that Apple hasn't seen: to give yours to others, sign it with your own certificate and have it notarized. Blood calls its Windows support experimental.
+
+## For all three from one
+
+```sh
+mise run export tape_echo         # build/export/TapeEcho.vst3
+```
+
+That is one bundle with a program for each system, and it works on all of them. It takes no Mac, no Windows and none of their SDKs: `tool/cross/` lists what a plugin calls there, and the real libraries are found where it's played.
+
+- The long native run is done on your system. The other two are the same code, and what the compiler proves is proven for them too, but nobody has played them until you do.
+- If a plugin calls something of the system that isn't in the list, the message says what to add where.
+- C of your own can't include the system's headers, as there are none for the other systems.
+- For Macs it's still unsigned, or rather signed by nobody. Signing and notarizing take an Apple account, and tools like `rcodesign` do it from any system.
 
 `.github/workflows/ci.yml` tries the framework, the examples and what `new` makes on all three, and keeps pictures of their windows.
 

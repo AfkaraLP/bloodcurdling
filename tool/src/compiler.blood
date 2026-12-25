@@ -56,9 +56,12 @@ pub fn hints(text: str) -> str {
     out
 }
 
-pub fn Desk.blood(d: Desk, args: Vec<str>, cwd: str) -> Ran needs { World } fails { Stop } {
+pub fn Desk.blood(d: Desk, args: Vec<str>, cwd: str) -> Ran needs { World } fails { Stop } { d.blood_with(args, cwd, "")? }
+/// The same, with `options` for the clang that Blood links with.
+pub fn Desk.blood_with(d: Desk, args: Vec<str>, cwd: str, options: str) -> Ran needs { World } fails { Stop } {
     let more: Vec<(str, str)> = []
-    if linux() && d.var("CCC_OVERRIDE_OPTIONS").is_empty() && d.which("clang") is .Some(clang) {
+    if !options.is_empty() { more.push(("CCC_OVERRIDE_OPTIONS", "# $options")) }
+    else if linux() && d.var("CCC_OVERRIDE_OPTIONS").is_empty() && d.which("clang") is .Some(clang) {
         // The clang in mise.toml brings its own C library to link with, but forgets where that is once it's
         // told what system to build for, as Blood does. Then only systems with a /lib64/libm.so.6 would do.
         let own = "${above(above(resolved(clang)))}/x86_64-conda-linux-gnu/sysroot"
