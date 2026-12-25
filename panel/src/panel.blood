@@ -73,6 +73,7 @@ pub fn Film.frame<P: Panel>(mut f: Film<P>, normal: [f64], limits: vst.Kept, kep
     for i in 0..meters.len() { f.ui.sync_meter(i, meters[i]) }
     f.ui.sync_kept(limits, [x for x in kept])
     f.ui.sync_transport(transport)
+    f.ui.beat()
     frame(mut f.face, mut f.ui)
     let _ = f.ui.end_frame()
 }

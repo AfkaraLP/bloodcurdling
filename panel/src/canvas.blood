@@ -116,6 +116,16 @@ pub fn Canvas.unclip(mut c: Canvas) { c.open = Span { x0: 0, x1: c.width, y0: 0,
 /// The point under a pixel.
 pub fn Canvas.point_at(c: Canvas, x: f32, y: f32) -> Point { Point { x: (x - c.left) / c.scale, y: (y - c.top) / c.scale } }
 
+/// How many pixels a point is.
+pub fn Canvas.scale(c: Canvas) -> f32 { c.scale }
+/// How many pixels `r` is across and down: what to make a picture for [[Canvas.image]] with, for the
+/// sharpest there is.
+pub fn Canvas.pixels_in(c: Canvas, r: Rect) -> (u64, u64) {
+    let (x, y) = (c.left + r.x * c.scale, c.top + r.y * c.scale)
+    (count((x + r.width * c.scale).round() - x.round()), count((y + r.height * c.scale).round() - y.round()))
+}
+priv fn count(x: f32) -> u64 { if x > 0.0 && x < 65536.0 { x.to_u64() } else { 0 } }
+
 pub fn Canvas.clear(mut c: Canvas, color: Color) {
     let word = pack(color)
     for i in 0..c.pixels.len() { c.pixels[i] = word }
@@ -337,6 +347,73 @@ pub fn Canvas.curve(mut c: Canvas, r: Rect, thickness: f32, color: Color, f: (f3
             if cover > 0.0 { c.blend(y * c.width + x, color, cover) }
         }
     }
+}
+
+/// A picture of your own, stretched over `r`: `width` by `height` pixels as `0x00RRGGBB`, row by row.
+/// [[Canvas.pixels_in]] says how many pixels `r` has. With exactly that many they are copied, and with
+/// fewer, which are quicker to make, what is between them is blended.
+///
+/// ```blood
+/// let (width, height) = ui.canvas.pixels_in(r)
+/// ui.canvas.image(r, panel.picture(width / 2, height / 2), width / 2, height / 2)
+/// ```
+pub fn Canvas.image(mut c: Canvas, r: Rect, pixels: [u32], width: u64, height: u64) requires pixels.len() == width * height {
+    let (w, h) = c.pixels_in(r)
+    if w == 0 || h == 0 || width == 0 || height == 0 { return }
+    let (x0, y0) = ((c.left + r.x * c.scale).round(), (c.top + r.y * c.scale).round())
+    let s = Span { x0: within(x0, c.open.x0, c.open.x1), x1: within(x0 + w.to_f32(), c.open.x0, c.open.x1), y0: within(y0, c.open.y0, c.open.y1), y1: within(y0 + h.to_f32(), c.open.y0, c.open.y1) }
+    if s.x1 <= s.x0 { return }
+    let across = [between(x.to_f32() - x0, w, width) for x in s.x0..s.x1]
+    // The last two rows, stretched sideways: the one above and the one below never share a place.
+    let rows: Vec<Vec<u32>> = [[0 for _ in s.x0..s.x1], [0 for _ in s.x0..s.x1]]
+    let held: [u64; 2] = [std.u64.MAX, std.u64.MAX]
+    for y in s.y0..s.y1 {
+        let (top, bottom, down) = between(y.to_f32() - y0, h, height)
+        let to = c.pixels.items.slice_mut(y * c.width + s.x0, y * c.width + s.x1)
+        if w == width && h == height {
+            let from = pixels[top * width + across[0].0..top * width + across[0].0 + to.len()]
+            for i in 0..to.len() { to[i] = from[i] }
+            continue
+        }
+        for n in [top, bottom] {
+            if held[n % 2] != n { stretch(mut rows[n % 2], pixels[n * width..(n + 1) * width], across); held[n % 2] = n }
+        }
+        lay_between(mut to, rows[top % 2], rows[bottom % 2], down)
+    }
+}
+priv fn stretch(mut to: Vec<u32>, from: [u32], across: Vec<(u64, u64, u32)>) requires to.len() == across.len() {
+    for i in 0..to.len() {
+        let (left, right, part) = across[i]
+        to[i] = blended(from[left], from[right], part)
+    }
+}
+priv fn lay_between(mut to: [u32], above: [u32], below: [u32], part: u32) requires above.len() == to.len() && below.len() == to.len() {
+    for i in 0..to.len() { to[i] = blended(above[i], below[i], part) }
+}
+/// The two of `have` that pixel `i` of `want` lies between, and how close it is to the second, out of 256.
+priv fn between(i: f32, want: u64, have: u64) -> (u64, u64, u32) {
+    let at = ((i + 0.5) * have.to_f32() / want.to_f32() - 0.5).clamp(0.0, (have - 1).to_f32())
+    let low = at.to_u64()
+    (low, std.num.min(low + 1, have - 1), ((at - low.to_f32()) * 256.0).to_u32())
+}
+/// Red and blue at once, and green: there is room between them for what is carried over.
+@inline
+priv fn blended(a: u32, b: u32, part: u32) -> u32 {
+    let keep = 256 - part
+    let sides = (a & 0xFF_00FF).wrapping_mul(keep).wrapping_add((b & 0xFF_00FF).wrapping_mul(part)) >> 8
+    let green = (a & 0xFF00).wrapping_mul(keep).wrapping_add((b & 0xFF00).wrapping_mul(part)) >> 8
+    (sides & 0xFF_00FF) | (green & 0xFF00)
+}
+/// Eight pixels from eight reds, greens and blues between 0 and 255, for making a picture with `simd`.
+/// `simd`'s own `to_u32` takes the numbers one at a time, and this takes them all at once.
+@inline
+pub fn eight_pixels(red: simd<f32, 8>, green: simd<f32, 8>, blue: simd<f32, 8>) -> simd<u32, 8> { (whole(red) << 16) | (whole(green) << 8) | whole(blue) }
+/// A float this large has no room for a fraction, and its lowest bits are the nearest whole number.
+@inline
+priv fn whole(x: simd<f32, 8>) -> simd<u32, 8> {
+    let bytes = [0u8; 32]
+    std.simd.f32x8.store(x.max(std.simd.f32x8.splat(0.0)).min(std.simd.f32x8.splat(255.0)) + 8_388_608.0, mut bytes, 0)
+    std.simd.u32x8.load(bytes, 0) & std.simd.u32x8.splat(255)
 }
 
 // Text.

@@ -284,3 +284,90 @@ priv fn clips() -> bool {
 }
 /// Nothing is drawn outside of [[panel.Canvas.clip]], and what is inside looks the same.
 priv const CLIPS: Fact = Fact(clips())
+
+/// A menu over a background, which `draw` asks about before the menu and the knob that lie on it.
+priv struct Room { log: str }
+impl panel.Panel for Room {
+    fn size() -> panel.Size { panel.Size { width: 200, height: 140 } }
+    fn new() -> Self { Room { log: "" } }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        if ui.drag_behind("room", ui.area()) is .Some(d) {
+            face.log.push("${if d.started { "s" } else { "" }}${if d.twice { "2" } else { "" }}${d.at.x.to_u64()}${if d.ended { "e" } else { "" }} ")
+        }
+        ui.menu(panel.rect(0.0, 0.0, 60.0, 28.0), Params.Id.Length)
+        ui.knob(panel.rect(100.0, 0.0, 60.0, 70.0), Params.Id.Level)
+    }
+}
+test "what lies behind only gets what nothing else took" {
+    let w = panel.Rehearsal.new<Room, Quiet, Params>()
+    w.press(20.0, 120.0)
+    w.drag_to(50.0, 120.0)
+    w.drag_to(130.0, 30.0)
+    w.release()
+    assert w.face.log == "s50 130 130e " && w.edits.is_empty()
+    // A knob keeps its drag, also over the background.
+    w.face.log = ""
+    w.press(130.0, 30.0)
+    w.drag_to(130.0, 120.0)
+    w.release()
+    assert w.face.log == "" && w.value(Params.Id.Level) < 0.5
+    // So does a menu, and the press beside its list that closes it.
+    w.click(30.0, 14.0)
+    w.click(190.0, 130.0)
+    w.draw()
+    assert w.face.log == ""
+    w.click(20.0, 120.0)
+    assert w.face.log == "s20e "
+    w.face.log = ""
+    w.double_click(20.0, 120.0)
+    assert w.face.log == "s20e s220e "
+}
+test "a panel knows where the mouse is" {
+    let w = panel.Rehearsal.new<Room, Quiet, Params>()
+    assert w.ui.mouse() is .None
+    w.drag_to(20.0, 120.0)
+    assert (w.ui.mouse() is .Some(p) && p.x == 20.0 && p.y == 120.0)
+    // Not while a list has the mouse to itself.
+    w.click(30.0, 14.0)
+    assert w.ui.mouse() is .None
+}
+test "a picture is copied where it fits, and blended where it is stretched" {
+    let c = panel.Canvas.new(40, 40, panel.Size { width: 20, height: 20 })
+    let r = panel.rect(5.0, 5.0, 4.0, 2.0)
+    assert c.scale() == 2.0
+    let (width, height) = c.pixels_in(r)
+    assert width == 8 && height == 4
+    let own = [(i * 0x01_0305).to_u32() for i in 0..32]
+    c.image(r, own, 8, 4)
+    for y in 0..40 { for x in 0..40 {
+        let inside = x >= 10 && x < 18 && y >= 10 && y < 14
+        assert c.pixels[y * 40 + x] == if inside { own[(y - 10) * 8 + x - 10] } else { 0 }
+    } }
+    // From black to white over the whole canvas: nothing darker follows, and no color appears.
+    c.image(panel.rect(0.0, 0.0, 20.0, 20.0), [0, 0xFFFFFF], 2, 1)
+    let last: u32 = 0
+    for x in 0..40 {
+        let p = c.pixels[20 * 40 + x]
+        assert p & 0xFF >= last && p == (p & 0xFF) * 0x01_0101
+        last = p & 0xFF
+    }
+    assert c.pixels[0] == 0 && last == 0xFF
+    // Four corners: each stays itself, and the middle has something of all of them.
+    c.image(panel.rect(0.0, 0.0, 20.0, 20.0), [0xFF0000, 0x00FF00, 0x0000FF, 0xFFFFFF], 2, 2)
+    assert c.pixels[0] == 0xFF0000 && c.pixels[39] == 0x00FF00 && c.pixels[39 * 40] == 0x0000FF && c.pixels[39 * 40 + 39] == 0xFFFFFF
+    let middle = c.pixels[20 * 40 + 20]
+    for shift in [0u32, 8, 16] { let part = (middle >> shift) & 0xFF; assert part > 110 && part < 145 }
+    // Larger than the canvas, and clipped.
+    c.clear(panel.hex(0))
+    c.clip(panel.rect(1.0, 1.0, 1.0, 1.0))
+    c.image(panel.rect(-30.0, -30.0, 100.0, 100.0), [0xFF8000], 1, 1)
+    let lit: u64 = 0
+    for p in c.pixels { if p == 0xFF8000 { lit += 1 } else { assert p == 0 } }
+    assert lit == 4
+}
+test "eight pixels are the nearest there are" {
+    let x = std.simd.f32x8.from_array([-3.0, 0.0, 0.4, 0.6, 127.7, 254.4, 255.0, 900.0])
+    let wanted = [0u32, 0, 0, 1, 128, 254, 255, 255]
+    let p = panel.eight_pixels(x, std.simd.f32x8.splat(0.0), x).to_array()
+    for i in 0..8 { assert p[i] == (wanted[i] << 16) | wanted[i] }
+}
