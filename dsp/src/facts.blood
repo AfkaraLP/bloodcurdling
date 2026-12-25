@@ -353,11 +353,12 @@ priv const LANES_ARE_THEIR_OWN: Fact = Fact(lanes_are_their_own())
 @budget(max_steps: 50000000)
 priv fn analyzers_find_sines() -> bool {
     let rate: f32 = 16000.0
-    let (a, o) = (Analyzer.new(rate, 40, 60.0, 1200), Osc.new(0.0))
+    // Nothing stays from the looks before, which began in silence.
+    let (a, o) = (Analyzer.new(rate, 40, 100_000.0, 0), Osc.new(0.0))
     let looks: u64 = 0
-    for _ in 0..1201 { if a.push(0.5 * o.next(.Sine, 1000.0, rate)) { looks += 1 } }
+    for _ in 0..1320 { if a.push(0.5 * o.next(.Sine, 1000.0, rate)) { looks += 1 } }
     let here = (place_of_hz(1000.0) * 40.0).to_u64()
-    looks == 1 && near(a.levels[here], -6.0, 1.0) && a.levels[here + 8] < -50.0 && a.levels[here - 12] < -50.0 && near(hz_at(place_of_hz(440.0)), 440.0, 0.5)
+    looks == 5 && near(a.levels[here], -6.0, 1.0) && a.levels[here + 8] < -50.0 && a.levels[here - 12] < -50.0 && near(hz_at(place_of_hz(440.0)), 440.0, 0.5)
 }
 /// An [[Analyzer]] shows a sine where it is, as loud as it is, and nothing elsewhere.
 priv const ANALYZERS_FIND_SINES: Fact = Fact(analyzers_find_sines())

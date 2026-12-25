@@ -398,40 +398,65 @@ pub struct Analyzer {
     /// Between which bins each place lies.
     priv edges: Vec<f32>
     priv at: u64
+    /// Where the sound begins that it's working on, which step of that comes next, and how many frames there are to each.
+    priv from: u64
+    priv step: u64
     priv every: Every
-    priv hop: u64
+    priv gap: u64
     priv fall: f32
 }
+/// In how many pieces the sound is taken over, and the levels are read.
+priv const PIECES: u64 = 8
+priv const READS: u64 = 4
 /// `places` is how many levels there are. A louder one shows at once, and falls by `fall` decibels a
-/// second. `start` is the frame of the first one, so that two of them can take turns: 0, and
-/// `rate / 120`.
+/// second. It begins after `start` frames: 0, unless two of them should do their steps in different frames.
 pub fn Analyzer.new(rate: f32, places: u64, fall: f32, start: u64) -> Analyzer requires places > 0 {
     // About a twelfth of a second.
     let size: u64 = 1024
     while size.to_f32() < rate * 0.06 { size *= 2 }
     let turn = std.f64.TAU / size.to_f64()
-    let hop = (rate / 60.0).max(1.0).to_u64()
+    let fft = RealFft.new(size)
+    let steps = PIECES + fft.steps() + READS
+    let gap = std.num.max((rate / 60.0).to_u64() / steps, 1)
     Analyzer {
-        levels: Vec.filled(places, -120.0), fft: RealFft.new(size), window: [((0.5 - 0.5 * (i.to_f64() * turn).cos()) * 4.0 / size.to_f64()).to_f32() for i in 0..size]
+        levels: Vec.filled(places, -120.0), fft: move fft, window: [((0.5 - 0.5 * (i.to_f64() * turn).cos()) * 4.0 / size.to_f64()).to_f32() for i in 0..size]
         heard: Vec.filled(size, 0.0), piece: Vec.filled(size, 0.0), bins: Bins.new(size)
         edges: [(hz_at(i.to_f32() / places.to_f32()) * size.to_f32() / rate).min((size / 2 - 1).to_f32()) for i in 0..=places]
-        at: 0, every: Every.after(start), hop, fall: fall * hop.to_f32() / rate
+        at: 0, from: 0, step: 0, every: Every.after(start), gap, fall: fall * (gap * steps).to_f32() / rate
     }
 }
-/// Takes a sample, and says whether the levels are new: 60 times a second.
+/// Takes a sample, and says whether the levels are new: 60 times a second. The work is spread over the time in between.
 @inline
 pub fn Analyzer.push(mut a: Analyzer, x: f32) -> bool {
     a.heard[a.at] = x
     a.at = (a.at + 1) & (a.heard.len() - 1)
-    if !a.every.due(a.hop) { return false }
-    a.look()
-    true
+    a.every.due(a.gap) && a.work()
 }
-priv fn Analyzer.look(mut a: Analyzer) {
+/// Does the next step, and says whether it was the last one.
+priv fn Analyzer.work(mut a: Analyzer) -> bool {
+    let turns = a.fft.steps()
+    if a.step == 0 { a.from = a.at }
+    if a.step < PIECES { a.take(a.step) }
+    else if a.step < PIECES + turns { a.fft.forward_step(a.step - PIECES, a.piece, mut a.bins) }
+    else { a.read(a.step - PIECES - turns) }
+    a.step = (a.step + 1) % (PIECES + turns + READS)
+    a.step == 0
+}
+/// Takes over a piece of the sound, the oldest first. New samples replace that one too, but not as quickly.
+priv fn Analyzer.take(mut a: Analyzer, n: u64) requires n < PIECES {
     let size = a.heard.len()
-    for i in 0..size { a.piece[i] = a.heard[(a.at + i) & (size - 1)] * a.window[i] }
-    a.fft.forward(a.piece, mut a.bins)
-    for i in 0..a.levels.len() {
+    let i = n * size / PIECES
+    let end = i + size / PIECES
+    while i < end {
+        let k = (a.from + i) & (size - 1)
+        if k + 8 <= size { store(load(a.heard, k) * load(a.window, i), mut a.piece, i) }
+        else { for j in i..i + 8 { a.piece[j] = a.heard[(a.from + j) & (size - 1)] * a.window[j] } }
+        i += 8
+    }
+}
+priv fn Analyzer.read(mut a: Analyzer, n: u64) requires n < READS {
+    let count = a.levels.len()
+    for i in n * count / READS..(n + 1) * count / READS {
         let (low, high) = (a.edges[i], a.edges[i + 1])
         let from = low.to_u64()
         // The loudest there is in it, and between two bins where the places are narrower than those.
