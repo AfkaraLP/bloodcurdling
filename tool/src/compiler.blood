@@ -84,6 +84,15 @@ pub fn Desk.copy_of(d: Desk, name: str, kind: Copied) -> str needs { std.sys.Fs 
     if !exists("$at/workspace.blood") || read("$at/workspace.blood")? != manifest { write("$at/workspace.blood", manifest)? }
     at
 }
+/// Forgets the copies of plugins that are gone. Each has a compiler's store of a hundred megabytes and more.
+pub fn Desk.tidy(d: Desk) needs { std.sys.Fs } {
+    let there = d.plugins()
+    for kind in ["proof", "draft"] {
+        for name in folders("${d.work}/.cache/$kind") {
+            if name != "framework" && !there.contains(name) { let _ = try std.sys.Fs.remove_tree("${d.work}/.cache/$kind/$name") }
+        }
+    }
+}
 /// Waits until nobody else works in a copy, also in another of these programs. Closing the file lets the next one in.
 pub fn lock(at: str) -> std.os.Fd needs { std.sys.Fs } fails { Stop } {
     try {

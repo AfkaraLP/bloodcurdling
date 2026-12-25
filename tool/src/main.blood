@@ -19,6 +19,7 @@ priv fn obey(all: Vec<str>) needs { World, std.sys.Env, std.sys.Random, std.task
     let d = Desk.open()?
     if command == "start" { return d.start()? }
     d.compare()
+    d.tidy()
     match command {
         "new" => d.new_plugin(args)?
         "api" => d.api(args)?
