@@ -22,7 +22,7 @@ pub struct Params {
 @derive(Copy, vst.Choice)
 pub enum Meter { Left, Right }
 
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 pub struct Tremolo { params: Params, sways: [dsp.Lfo; 2], gains: [dsp.Smooth; 2] }
 
 impl vst.Plugin<Params> for Tremolo {

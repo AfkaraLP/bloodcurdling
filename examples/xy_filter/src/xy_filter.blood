@@ -16,7 +16,7 @@ pub struct Params {
 }
 priv fn tone(cutoff: f32, resonance: f32, rate: f32) -> dsp.Tone { dsp.low_pass(cutoff, 0.7 + 7.0 * resonance * resonance, rate) }
 
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 pub struct XyFilter { params: Params, filters: [dsp.Filter; 2], cutoff: dsp.Smooth, resonance: dsp.Smooth }
 
 impl vst.Plugin<Params> for XyFilter {

@@ -14,9 +14,9 @@ pub fn Desk.code_of(d: Desk, name: str) -> str needs { std.sys.Fs } fails { Stop
     for (path, text) in d.sources(name)? { if !leaf(path).contains("_tests") { out.push(swap("//[^\n]*", text, "")) } }
     std.text.join(out, "\n")
 }
-/// Whether it asks for this in `@vst.Prove(..)`.
+/// Whether it asks for this in `@vst.Fuzz(..)`.
 pub fn Desk.says(d: Desk, name: str, what: str) -> bool needs { std.sys.Fs } fails { Stop } {
-    has(r"@vst\.Prove\([^)]*\bWHAT:\s*true".replace("WHAT", what), d.code_of(name)?)
+    has(r"@vst\.Fuzz\([^)]*\bWHAT:\s*true".replace("WHAT", what), d.code_of(name)?)
 }
 pub fn Desk.id_of(d: Desk, name: str) -> str needs { std.sys.Fs } fails { Stop } {
     if find(r#"\bvst\.Info\s*\{[^}]*?\bid:\s*"([^"]+)""#, d.code_of(name)?) is .Some(m) { m.groups[1].clone() } else { "" }

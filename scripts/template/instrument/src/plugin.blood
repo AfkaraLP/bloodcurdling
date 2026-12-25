@@ -38,7 +38,7 @@ impl vst.Voice for Notes {
     fn is_idle(voice: Self, lane: u64) -> bool { voice.env.is_idle(lane) }
 }
 
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 pub struct MyPlugin {
     /// The framework keeps this up to date.
     params: Params

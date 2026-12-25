@@ -5,7 +5,7 @@ namespace xy_filter
 @export("vst_plugin")
 pub fn plugin(call: vst.Call) -> u64 {
     if call.editor() is .Some(ask) { return provide { std.Unsafe } { provide { surface.System } { panel.answer<Face>(ask) } } }
-    vst.answer(XyFilter_PROVEN, call)
+    vst.answer(XyFilter_FUZZED, call)
 }
 pub fn main() -> u8 { provide { vst.vst3.Floats } { provide { std.sys.Host } { studio.run<XyFilter, Params, Face>() } } }
 

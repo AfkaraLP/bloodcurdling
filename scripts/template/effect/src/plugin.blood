@@ -15,7 +15,7 @@ pub struct Params {
     mix: Percent
 }
 
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 pub struct MyPlugin {
     /// The framework keeps this up to date.
     params: Params

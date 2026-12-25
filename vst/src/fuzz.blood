@@ -23,7 +23,7 @@
 /// stretches of noise and then silence. See [[Trial]].
 ///
 /// Each constant is a [[Known]], so none of them claims what nobody looked at. A plugin that was built
-/// without the long run says so in the name that hosts show: see [[Proven.caveat]].
+/// without the long run says so in the name that hosts show: see [[Fuzzed.caveat]].
 namespace vst
 
 pub type True = bool where self
@@ -45,52 +45,52 @@ priv fn held(so: bool) -> Known {
 }
 
 /// Evidence for `T`: its types and effects are proved, and this is what is [[Known]] of the rest. Only
-/// `@derive(vst.Prove)` makes one, and a plugin can't be exported without it.
-pub struct Proven<T, P> { priv sound: [Known; 3], priv knobs: Known, priv presets: Known }
+/// `@derive(vst.Fuzz)` makes one, and a plugin can't be exported without it.
+pub struct Fuzzed<T, P> { priv sound: [Known; 3], priv knobs: Known, priv presets: Known }
 /// Whether the compiler played it.
-pub fn Proven.is_played<T, P>(p: Proven<T, P>) -> bool { p.sound[0] == .Holds }
+pub fn Fuzzed.is_played<T, P>(p: Fuzzed<T, P>) -> bool { p.sound[0] == .Holds }
 /// What hosts show behind the plugin's name, so that one nobody played for long can't pass for one that
 /// was. Empty for what `mise run build` and `install` make.
-pub fn Proven.caveat<T, P>(p: Proven<T, P>) -> str { if LONG_RUN { "" } else if p.is_played() { " (not fully checked)" } else { " (never played)" } }
+pub fn Fuzzed.caveat<T, P>(p: Fuzzed<T, P>) -> str { if LONG_RUN { "" } else if p.is_played() { " (not fully checked)" } else { " (never played)" } }
 
-/// `@derive(vst.Prove)` on a plugin with a `params` field. It writes `Gain_PROVEN`, which
+/// `@derive(vst.Fuzz)` on a plugin with a `params` field. It writes `Gain_FUZZED`, which
 /// [[export]] asks for, and the constants listed at the top of this file.
 @deriver(
-    vst.derive_prove
-    attrs: vst.ProveAttrs
+    vst.derive_fuzz
+    attrs: vst.FuzzAttrs
     outputs: [
         "default", "const {T}_PLAYS_IN_STEREO", "const {T}_PLAYS_IN_MONO", "const {T}_SOUND_IS_FINITE"
-        "const {T}_SOUND_STAYS_SANE", "const {T}_BLOCK_SIZE_IS_INAUDIBLE", "const {T}_KNOBS_ROUND_TRIP", "const {T}_PRESETS_CAN_BE_READ", "const {T}_PROVEN"
+        "const {T}_SOUND_STAYS_SANE", "const {T}_BLOCK_SIZE_IS_INAUDIBLE", "const {T}_KNOBS_ROUND_TRIP", "const {T}_PRESETS_CAN_BE_READ", "const {T}_FUZZED"
     ]
     uses: [
         vst.Params,         vst.internal.play_stereo, vst.internal.play_mono, vst.internal.finite, vst.internal.sane, vst.internal.seamless
-        vst.internal.round_trip, vst.internal.presets_read, vst.Proven.from_facts, vst.Known, vst.Played, vst.Proven
+        vst.internal.round_trip, vst.internal.presets_read, vst.Fuzzed.from_facts, vst.Known, vst.Played, vst.Fuzzed
     ]
 )
-pub trait Prove {
+pub trait Fuzz {
     /// Hands the plugin new parameter values.
     fn load(mut plugin: Self, plain: [f32])
-    /// Whether it has to sound the same however blocks are cut: see [[ProveAttrs]].
+    /// Whether it has to sound the same however blocks are cut: see [[FuzzAttrs]].
     fn is_seamless() -> bool
     /// Whether more than +80 dB can be right for it.
     fn is_loud() -> bool
     /// Whether the compiler leaves playing it to the native run.
     fn is_huge() -> bool
 }
-pub struct ProveAttrs {
-    /// `@vst.Prove(block_size_matters: true)` waives `BLOCK_SIZE_IS_INAUDIBLE`, for a plugin that
+pub struct FuzzAttrs {
+    /// `@vst.Fuzz(block_size_matters: true)` waives `BLOCK_SIZE_IS_INAUDIBLE`, for a plugin that
     /// works in chunks of whatever length it's given. The constant is `.Waived` then.
     pub block_size_matters: bool = false
-    /// `@vst.Prove(heavy: true)` has the compiler play only the starting values, for a plugin that
+    /// `@vst.Fuzz(heavy: true)` has the compiler play only the starting values, for a plugin that
     /// does more per sample than it has the patience for. The native run still plays everything.
     pub heavy: bool = false
-    /// `@vst.Prove(huge: true)` has the compiler not play it at all, for a plugin with buffers of
+    /// `@vst.Fuzz(huge: true)` has the compiler not play it at all, for a plugin with buffers of
     /// many seconds or a lot to work out in `new`: a looper, a sampler, a long reverb. Its types and
     /// effects are still proved, and what the compiler would have played is `.NotPlayed`. That is up to
     /// the native run, which `mise run check`, `build` and `install` never skip. `blood build` on its own
     /// does, and hosts then show the plugin as "(never played)".
     pub huge: bool = false
-    /// `@vst.Prove(loud: true)` moves the limit of `SOUND_STAYS_SANE` from +80 to +160 dB, for a
+    /// `@vst.Fuzz(loud: true)` moves the limit of `SOUND_STAYS_SANE` from +80 to +160 dB, for a
     /// plugin that can really be turned up that far, such as an equalizer with many bands at once.
     pub loud: bool = false
 }
@@ -219,7 +219,7 @@ priv fn test_event(index: u64, part: u64) -> Option<Event> {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn play_quietly<T: Plugin<P> + Prove, P: Params>(mut e: Engine<T, P>, mut s: Stage, frames: u64) { e.run(mut s, frames) }
+priv fn play_quietly<T: Plugin<P> + Fuzz, P: Params>(mut e: Engine<T, P>, mut s: Stage, frames: u64) { e.run(mut s, frames) }
 
 /// A sample as it came out of both ways of cutting blocks.
 @derive(Copy)
@@ -259,7 +259,7 @@ pub struct Trial<T, P> {
     priv next: u64
     priv beat: f64
 }
-pub fn Trial.new<T: Plugin<P> + Prove, P: Params>(plan: Plan) -> Trial<T, P> {
+pub fn Trial.new<T: Plugin<P> + Fuzz, P: Params>(plan: Plan) -> Trial<T, P> {
     let specs = Params.specs<P>()
     let starts = [specs[i].normal(specs[i].default) for i in 0..specs.len()]
     let setup = plan.setup
@@ -272,17 +272,17 @@ pub fn Trial.new<T: Plugin<P> + Prove, P: Params>(plan: Plan) -> Trial<T, P> {
     Trial { plan: own, specs, starts, presets: ready_presets<T, P>(), a, b, whole, part, first, notes: ([], []), stray: .None, next: 0, beat: 0.0 }
 }
 /// Which case is next, from 0.
-pub fn Trial.case<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>) -> u64 { t.next }
-priv fn Trial.mixes<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>) -> u64 {
+pub fn Trial.case<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>) -> u64 { t.next }
+priv fn Trial.mixes<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>) -> u64 {
     let all = mix_count(t.specs.len())
     if t.plan.mixes == 0 { all } else { std.num.min(all, t.plan.mixes) }
 }
 /// For how many cases one parameter stays turned: longer if there are few, for what takes a while.
-priv fn Trial.stay<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>) -> u64 {
+priv fn Trial.stay<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>) -> u64 {
     let ends = 2 * t.specs.len()
     if ends == 0 || t.plan.alone == 0 { 0 } else { std.num.clamp(t.plan.alone / ends, 1, 20) }
 }
-priv fn Trial.kind<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, index: u64) -> Case {
+priv fn Trial.kind<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64) -> Case {
     let at = index
     if at < t.mixes() { return .Mix { mix: at } }
     at -= t.mixes()
@@ -296,17 +296,17 @@ priv fn Trial.kind<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, index: u64) 
     at -= t.own()
     .Steady { high: at >= t.plan.steady, at: at % t.plan.steady }
 }
-priv fn Trial.cases<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>) -> u64 { t.mixes() + 2 * t.specs.len() * t.stay() + t.plan.wander + t.own() + 2 * t.plan.steady }
+priv fn Trial.cases<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>) -> u64 { t.mixes() + 2 * t.specs.len() * t.stay() + t.plan.wander + t.own() + 2 * t.plan.steady }
 /// How many cases there are for the plugin's presets: two for each, if there's time.
-priv fn Trial.own<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>) -> u64 { if t.plan.steady == 0 { 0 } else { 2 * t.presets.len().saturating_sub(1) } }
+priv fn Trial.own<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>) -> u64 { if t.plan.steady == 0 { 0 } else { 2 * t.presets.len().saturating_sub(1) } }
 /// The values a case starts from.
-priv fn Trial.from<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, kind: Case) -> Vec<f64> { if kind is .Preset { index } { t.presets[index].normal.clone() } else { t.starts.clone() } }
-priv fn Trial.own_kept<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, kind: Case) -> Vec<f32> { if kind is .Preset { index } { t.presets[index].kept.clone() } else { [] } }
+priv fn Trial.from<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, kind: Case) -> Vec<f64> { if kind is .Preset { index } { t.presets[index].normal.clone() } else { t.starts.clone() } }
+priv fn Trial.own_kept<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, kind: Case) -> Vec<f32> { if kind is .Preset { index } { t.presets[index].kept.clone() } else { [] } }
 /// How far case `index` is into a stretch of steady noise.
-pub fn Trial.steady<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, index: u64) -> Option<u64> { if t.kind(index) is .Steady { at, .. } { .Some(at) } else { .None } }
+pub fn Trial.steady<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64) -> Option<u64> { if t.kind(index) is .Steady { at, .. } { .Some(at) } else { .None } }
 /// A note that the last case sent with one way of cutting blocks and not with the other, and whether
 /// the large blocks sent it. Its frame counts from the start of the case.
-pub fn Trial.stray<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>) -> Option<(Sent, bool)> { t.stray }
+pub fn Trial.stray<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>) -> Option<(Sent, bool)> { t.stray }
 /// The first of `these` that isn't in `those`. One frame off is rounding, and at the ends of a case
 /// that can put a note in the next one.
 priv fn find_stray(these: Vec<Sent>, those: Vec<Sent>, hold: u64) -> Option<Sent> {
@@ -325,7 +325,7 @@ priv fn same(a: Event, b: Event) -> bool {
     }
 }
 /// Where the parameters are in case `index`, in words.
-pub fn Trial.settings<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, index: u64) -> str {
+pub fn Trial.settings<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64) -> str {
     if t.specs.len() == 0 { return "no parameters" }
     let kind = t.kind(index)
     let mix = match kind {
@@ -354,7 +354,7 @@ pub fn Trial.settings<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, index: u6
 /// The settings that case `index` needs to go wrong, in words. It's played again on its own, with one
 /// parameter after the other back where it starts. `None` if it doesn't fail alone, or if
 /// [[Trial.settings]] says it already.
-pub fn Trial.culprits<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, index: u64) -> Option<str> {
+pub fn Trial.culprits<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64) -> Option<str> {
     let kind = t.kind(index)
     if kind is .Preset { .. } | .Alone { .. } | .Mix { mix: 0 } | .Steady { high: false, .. } { return .None }
     let normal = [kind.place(i, t.starts[i]) for i in 0..t.starts.len()]
@@ -369,7 +369,7 @@ pub fn Trial.culprits<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, index: u6
     .Some(if left.is_empty() { "everything where it starts" } else { std.text.join(left, ", ") })
 }
 /// Whether case `index` makes something too loud, or no number at all, in a plugin that just started.
-priv fn Trial.fails_alone<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, index: u64, normal: Vec<f64>) -> bool {
+priv fn Trial.fails_alone<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64, normal: Vec<f64>) -> bool {
     let (setup, kind) = (t.plan.setup, t.kind(index))
     let e = Engine.start<T, P>(setup, normal)
     let s = Stage.new(setup, e.latency().to_u64(), false).keeping(Plugin.info<T>().keeps, first_kept<T, P>()).sounding(first_sounds<T, P>(setup, normal))
@@ -377,7 +377,7 @@ priv fn Trial.fails_alone<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, index
     for n in t.plan.whole {
         cue(mut s, normal, t.own_kept(kind), t.plan, index, kind, 0.0, at, n)
         e.run(mut s, n)
-        for ch in 0..setup.channels { for x in s.whole(ch, n) { if !x.is_finite() || !is_sane(x, Prove.is_loud<T>()) { return true } } }
+        for ch in 0..setup.channels { for x in s.whole(ch, n) { if !x.is_finite() || !is_sane(x, Fuzz.is_loud<T>()) { return true } } }
         at += n
     }
     false
@@ -424,7 +424,7 @@ priv fn tempo_in(index: u64) -> f64 { if index % 3 == 0 { 120.0 } else if index 
 
 /// What happened last before frame `frame` of the case that was just played, how many frames earlier,
 /// and how far into one of the small blocks the frame is.
-pub fn Trial.before<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, frame: u64) -> (Option<(Event, u64)>, u64) {
+pub fn Trial.before<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, frame: u64) -> (Option<(Event, u64)>, u64) {
     let index = t.next.saturating_sub(1)
     let kind = t.kind(index)
     let part = t.plan.hold / 96
@@ -443,7 +443,7 @@ pub fn Trial.before<T: Plugin<P> + Prove, P: Params>(t: Trial<T, P>, frame: u64)
 
 /// Makes the sounds the plugin asked for, and picks files now and then: half a second of noise, or
 /// one with nothing in it. Between two cases, so that both ways of cutting blocks get them at once.
-priv fn Trial.prepare<T: Plugin<P> + Prove, P: Params>(mut t: Trial<T, P>, kind: Case) {
+priv fn Trial.prepare<T: Plugin<P> + Fuzz, P: Params>(mut t: Trial<T, P>, kind: Case) {
     if t.whole.sounds() == 0 { return }
     let wanted = t.whole.take_wanted() | t.part.take_wanted()
     let starts = t.from(kind)
@@ -467,7 +467,7 @@ priv fn Trial.prepare<T: Plugin<P> + Prove, P: Params>(mut t: Trial<T, P>, kind:
 }
 
 /// Plays the next case and hands `each` every sample. Returns false once every case is played.
-pub fn Trial.step<T: Plugin<P> + Prove, P: Params>(mut t: Trial<T, P>, each: (Heard) -> ()) -> bool {
+pub fn Trial.step<T: Plugin<P> + Fuzz, P: Params>(mut t: Trial<T, P>, each: (Heard) -> ()) -> bool {
     if t.next >= t.cases() { return false }
     let index = t.next
     let kind = t.kind(index)
@@ -478,7 +478,7 @@ pub fn Trial.step<T: Plugin<P> + Prove, P: Params>(mut t: Trial<T, P>, each: (He
     let hold = t.plan.hold
     // The compiler copies a cloned buffer when it's first written to, which would count as allocating.
     // The native run doesn't, so it watches from the first frame.
-    let loud = Prove.is_loud<T>()
+    let loud = Fuzz.is_loud<T>()
     let settling = index == 0 && t.plan.steady == 0
     t.notes.0.clear()
     t.notes.1.clear()
@@ -520,8 +520,8 @@ pub fn Trial.step<T: Plugin<P> + Prove, P: Params>(mut t: Trial<T, P>, each: (He
 priv const STEREO: Setup = Setup { rate: 48000.0, max_frames: 64, channels: 2 }
 priv const MONO: Setup = Setup { rate: 192000.0, max_frames: 64, channels: 1 }
 
-priv fn played<T: Plugin<P> + Prove, P: Params>(setup: Setup, mixes: u64) -> Played {
-    if !PLAY || Prove.is_huge<T>() { return Played { played: false, finite: false, sane: false, seamless: false } }
+priv fn played<T: Plugin<P> + Fuzz, P: Params>(setup: Setup, mixes: u64) -> Played {
+    if !PLAY || Fuzz.is_huge<T>() { return Played { played: false, finite: false, sane: false, seamless: false } }
     let out = Played { played: true, finite: true, sane: true, seamless: true }
     let t = Trial.new<T, P>(quick(setup, mixes))
     while t.step({ h =>
@@ -547,9 +547,9 @@ pub fn round_trips(spec: ParamSpec) -> bool {
 }
 
 @budget(max_steps: 500000000, max_heap_allocs: 1000000)
-pub fn vst.internal.play_stereo<T: Plugin<P> + Prove, P: Params>(mixes: u64) -> Played { played<T, P>(STEREO, mixes) }
+pub fn vst.internal.play_stereo<T: Plugin<P> + Fuzz, P: Params>(mixes: u64) -> Played { played<T, P>(STEREO, mixes) }
 @budget(max_steps: 500000000, max_heap_allocs: 1000000)
-pub fn vst.internal.play_mono<T: Plugin<P> + Prove, P: Params>(mixes: u64) -> Played { played<T, P>(MONO, mixes) }
+pub fn vst.internal.play_mono<T: Plugin<P> + Fuzz, P: Params>(mixes: u64) -> Played { played<T, P>(MONO, mixes) }
 pub fn vst.internal.finite(a: Played, b: Played) -> Known { if a.played && b.played { held(a.finite && b.finite) } else { .NotPlayed } }
 pub fn vst.internal.sane(a: Played, b: Played) -> Known { if a.played && b.played { held(a.sane && b.sane) } else { .NotPlayed } }
 pub fn vst.internal.seamless(a: Played, b: Played) -> Known { if a.played && b.played { held(a.seamless && b.seamless) } else { .NotPlayed } }
@@ -561,19 +561,19 @@ pub fn vst.internal.round_trip<P: Params>() -> Known {
     held(ok)
 }
 @budget(max_steps: 50000000, max_heap_allocs: 1000000)
-pub fn vst.internal.presets_read<T: Plugin<P> + Prove, P: Params>() -> Known { if PLAY { held(wrong_preset<T, P>() is .None) } else { .NotPlayed } }
+pub fn vst.internal.presets_read<T: Plugin<P> + Fuzz, P: Params>() -> Known { if PLAY { held(wrong_preset<T, P>() is .None) } else { .NotPlayed } }
 /// For derived code.
-pub fn Proven.from_facts<T, P>(finite: Known, sane: Known, seamless: Known, knobs: Known, presets: Known) -> Proven<T, P> {
-    Proven { sound: [finite, sane, seamless], knobs, presets }
+pub fn Fuzzed.from_facts<T, P>(finite: Known, sane: Known, seamless: Known, knobs: Known, presets: Known) -> Fuzzed<T, P> {
+    Fuzzed { sound: [finite, sane, seamless], knobs, presets }
 }
 
 priv fn emitted(mut b: std.meta.Builder, item: u64) -> std.meta.Expr {
     std.meta.push_expr(mut b, .Def { target: std.meta.emitted_def(item) })
 }
 
-priv fn prove_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+priv fn fuzz_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
     let info = std.meta.def_info(s, s.target)
-    let .Struct { linear: false, fields } = info.shape else { fail no("", "`vst.Prove` goes on the struct that implements `vst.Plugin`") }
+    let .Struct { linear: false, fields } = info.shape else { fail no("", "`vst.Fuzz` goes on the struct that implements `vst.Plugin`") }
     let found: Option<std.meta.Ty> = .None
     for f in fields { if f.name == "params" { found = .Some(f.ty) } }
     let .Some(own) = found else { fail no("", "`${info.name}` needs a field for its parameters: `params: Params`") }
@@ -589,7 +589,7 @@ priv fn prove_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let truth = std.meta.named_ty(mut b, known)
     let waived = std.meta.enum_unit(mut b, known, "Waived")
     let run = std.meta.named_ty(mut b, std.meta.declared_use(s, "vst.Played")?)
-    let token = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "vst.Proven")?, args: [me, own] })
+    let token = std.meta.push_ty(mut b, .Named { def: std.meta.declared_use(s, "vst.Fuzzed")?, args: [me, own] })
 
     let stereo = std.meta.declared_use(s, "vst.internal.play_stereo")?
     let mono = std.meta.declared_use(s, "vst.internal.play_mono")?
@@ -597,7 +597,7 @@ priv fn prove_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
     let sane = std.meta.declared_use(s, "vst.internal.sane")?
     let seamless = std.meta.declared_use(s, "vst.internal.seamless")?
     let round_trip = std.meta.declared_use(s, "vst.internal.round_trip")?
-    let proven = std.meta.declared_use(s, "vst.Proven.from_facts")?
+    let fuzzed = std.meta.declared_use(s, "vst.Fuzzed.from_facts")?
     let presets_read = std.meta.declared_use(s, "vst.internal.presets_read")?
     // The constants written below, by their place in the list.
     let a = emitted(mut b, 1)
@@ -625,10 +625,10 @@ priv fn prove_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.R
         .Const { name: "${name}_BLOCK_SIZE_IS_INAUDIBLE", ty: truth, value: if free { waived } else { quote { $seamless($a, $z) } } },
         .Const { name: "${name}_KNOBS_ROUND_TRIP", ty: truth, value: quote { $round_trip::<$own>() } },
         .Const { name: "${name}_PRESETS_CAN_BE_READ", ty: truth, value: quote { $presets_read::<$me, $own>() } },
-        .Const { name: "${name}_PROVEN", ty: token, value: quote { $proven::<$me, $own>($c, $d, $e, $k, $r) } },
+        .Const { name: "${name}_FUZZED", ty: token, value: quote { $fuzzed::<$me, $own>($c, $d, $e, $k, $r) } },
     ])
 }
 @budget(max_steps: 5000000)
-pub fn derive_prove(s: std.meta.Schema) -> std.meta.DerivePlan {
-    try { prove_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+pub fn derive_fuzz(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { fuzz_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
 }

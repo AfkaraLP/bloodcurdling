@@ -7,7 +7,7 @@
 /// @export("vst_plugin")
 /// pub fn plugin(call: vst.Call) -> u64 {
 ///     if call.editor() is .Some(ask) { return provide { MyToolkit } { my_editor(ask) } }
-///     vst.answer(Drive_PROVEN, call)
+///     vst.answer(Drive_FUZZED, call)
 /// }
 ///
 /// fn my_editor(ask: vst.Ask) -> u64 needs { MyToolkit } {

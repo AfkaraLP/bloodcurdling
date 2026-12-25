@@ -22,8 +22,8 @@ pub struct Params {
 /// How much sound there's room for, in seconds. A slow song can ask for more, and gets this.
 priv const LONGEST: f32 = 2.0
 
-@derive(vst.Prove)
-@vst.Prove(heavy: true)
+@derive(vst.Fuzz)
+@vst.Fuzz(heavy: true)
 pub struct Echo {
     params: Params
     past: [dsp.Delay; 2]

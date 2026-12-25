@@ -66,7 +66,7 @@
 | 🩸 | WHAT YOU GET | FOR THE LOW, LOW PRICE OF |
 |:-:|---|---|
 | 🎛️ | **A parameter is a type.** `f32 where self >= -60.0 && self <= 12.0`. Out of range doesn't compile, or doesn't get in. | one line |
-| 🧛 | **The compiler plays your plugin.** If it traps, allocates, makes a NaN or cares how blocks are cut, there is no build. | `@derive(vst.Prove)` |
+| 🧛 | **The compiler plays your plugin.** If it traps, allocates, makes a NaN or cares how blocks are cut, there is no build. | `@derive(vst.Fuzz)` |
 | 🔬 | **Then it gets tortured natively**, for about a minute of sound: knobs at their extremes, 24 keys at once, blocks from 1 to 4096 frames. | `mise run check` |
 | 🪟 | **A window for free**, with a control for every parameter. Draw your own when you feel fancy. | `Face {}` |
 | 🎹 | **Voices, MPE, sidechain, presets, tempo, samples in the background**, all handled. | reading [the guide](GUIDE.md) |
@@ -114,7 +114,7 @@ No DAW needed: `listen` plays through whatever your system has (on Linux, PipeWi
 
 ```sh
 mise run new tape_echo             # or: mise run new my_synth instrument
-mise run check tape_echo           # types, proofs, torture
+mise run check tape_echo           # types, fuzzing, torture
 mise run listen tape_echo song.wav # hear it scream
 mise run install tape_echo         # bury it where hosts dig
 ```
@@ -133,7 +133,7 @@ pub struct Params {
     level: Level
 }
 
-@derive(vst.Prove)   // 🧛 "I vant to play your plugin"
+@derive(vst.Fuzz)   // 🧛 "I vant to play your plugin"
 pub struct Gain { params: Params, gains: [dsp.Smooth; 2] }
 
 impl vst.Plugin<Params> for Gain {
@@ -193,7 +193,7 @@ mise run params echo                                       # list its organs
 mise run api Note                                          # consult the grimoire
 ```
 
-`mise tasks` lists the rest. Everything else, from presets to proofs to windows, is in **[📖 GUIDE.md](GUIDE.md)**, which is written by someone with much better taste.
+`mise tasks` lists the rest. Everything else, from presets to fuzzing to windows, is in **[📖 GUIDE.md](GUIDE.md)**, which is written by someone with much better taste.
 
 ## ☠️ THE FINE PRINT (WRITTEN IN BLOOD)
 

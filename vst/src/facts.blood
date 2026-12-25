@@ -59,7 +59,7 @@ priv struct Params {
 }
 @derive(Copy, vst.Choice)
 priv enum Meter { Peak, Dip }
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 priv struct Octave { params: Params, waiting: Option<vst.Event> }
 impl vst.Plugin<Params> for Octave {
     fn info() -> vst.Info { vst.Info { name: "Octave", vendor: "", takes_notes: true, sends_notes: true } }
@@ -120,7 +120,7 @@ priv struct Walking {
     @vst.Params(default: "0 %")
     swing: Amount
 }
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 priv struct Walker { params: Walking }
 impl vst.Plugin<Walking> for Walker {
     fn info() -> vst.Info { vst.Info { name: "Walker", vendor: "", role: .Instrument, sends_notes: true } }
@@ -206,7 +206,7 @@ priv fn notes_are_in_order() -> bool {
 priv const NOTES_ARE_IN_ORDER: Fact = Fact(notes_are_in_order())
 
 /// Remembers the loudest sample since it was made, and plays the curve it keeps.
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 priv struct Keeper { params: Params, news: u64 }
 impl vst.Plugin<Params> for Keeper {
     fn info() -> vst.Info { vst.Info { name: "Keeper", vendor: "", keeps: vst.Kept { count: 130, low: 0.0, high: 2.0 } } }
@@ -282,7 +282,7 @@ test "what a plugin keeps goes through a session, from one audio thread to anoth
 }
 
 /// Two rows of steps, three against four, and a note that waits half a second.
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 priv struct Rows { params: Params }
 impl vst.Plugin<Params> for Rows {
     fn info() -> vst.Info { vst.Info { name: "Rows", vendor: "", role: .Instrument, sends_notes: true } }
@@ -317,7 +317,7 @@ priv fn keys_have_names() -> bool {
 priv const KEYS_HAVE_NAMES: Fact = Fact(keys_have_names())
 
 /// Plays what is in its slot, which is the file twice as loud or else a ramp as long as the amount says.
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 priv struct Player { params: Params, at: u64 }
 impl vst.Plugin<Params> for Player {
     fn info() -> vst.Info { vst.Info { name: "Player", vendor: "", role: .Instrument, sounds: 1 } }
@@ -350,7 +350,7 @@ priv fn sounds_arrive() -> bool {
 priv const SOUNDS_ARRIVE: Fact = Fact(sounds_arrive())
 
 /// Sends a note on every beat, and says in its velocity which beat of the bar it is.
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 priv struct Counter { params: Params }
 impl vst.Plugin<Params> for Counter {
     fn info() -> vst.Info { vst.Info { name: "Counter", vendor: "", sends_notes: true } }
@@ -399,7 +399,7 @@ priv fn presets_are_read() -> bool {
 priv const PRESETS_ARE_READ: Fact = Fact(presets_are_read())
 
 /// On its one step it plays three notes on one key, late and out of order, and lets them overlap.
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 priv struct Pile { params: Params }
 impl vst.Plugin<Params> for Pile {
     fn info() -> vst.Info { vst.Info { name: "Pile", vendor: "", sends_notes: true } }
@@ -431,7 +431,7 @@ priv fn late_notes_are_in_order() -> bool {
 priv const LATE_NOTES_ARE_IN_ORDER: Fact = Fact(late_notes_are_in_order())
 
 /// Its slot holds the parameter, and it plays what the slot has and what it had.
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 priv struct Copycat { params: Params }
 impl vst.Plugin<Params> for Copycat {
     fn info() -> vst.Info { vst.Info { name: "Copycat", vendor: "", sounds: 1 } }

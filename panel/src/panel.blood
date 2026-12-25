@@ -17,7 +17,7 @@
 /// @export("vst_plugin")
 /// pub fn plugin(call: vst.Call) -> u64 {
 ///     if call.editor() is .Some(ask) { return provide { std.Unsafe } { provide { surface.System } { panel.answer<Face>(ask) } } }
-///     vst.answer(Drive_PROVEN, call)
+///     vst.answer(Drive_FUZZED, call)
 /// }
 /// ```
 namespace panel

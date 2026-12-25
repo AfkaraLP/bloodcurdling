@@ -26,7 +26,7 @@ description = "List every function of dsp, panel or vst, or show one part: mise 
 run = [{ task = "tool" }, "bloodcurdling api"]
 
 [check]
-description = "Typecheck and prove everything, or the plugins you name"
+description = "Typecheck and fuzz everything, or the plugins you name"
 run = [{ task = "tool" }, "bloodcurdling check"]
 
 [test]
@@ -48,7 +48,7 @@ description = "Build, then copy to where hosts look for plugins"
 run = [{ task = "tool" }, "bloodcurdling install"]
 
 [why]
-description = "Show where a proof fails, and with which settings"
+description = "Show where a plugin fails, and with which settings"
 run = [{ task = "tool" }, "bloodcurdling why"]
 
 [params]

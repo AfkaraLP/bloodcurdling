@@ -158,7 +158,7 @@ priv fn panels_know_the_plugin() -> bool {
 priv const PANELS_KNOW_THE_PLUGIN: Fact = Fact(panels_know_the_plugin())
 
 /// A plugin for [[Dials]].
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 priv struct Quiet { params: Params }
 impl vst.Plugin<Params> for Quiet {
     fn info() -> vst.Info { vst.Info { name: "Quiet", vendor: "" } }
@@ -223,7 +223,7 @@ test "the arrows go through the presets" {
 }
 
 /// Shows its sound above a stepped curve.
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 priv struct Holder { params: Params }
 impl vst.Plugin<Params> for Holder {
     fn info() -> vst.Info { vst.Info { name: "Holder", vendor: "", sounds: 1 } }

@@ -14,7 +14,7 @@ priv fn say(line: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.wri
 
 /// Does what the command line asks with the plugin `T`, whose panel is `F`. Plugins without a panel
 /// of their own use [[panel.Auto]].
-pub fn run<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, vst.vst3.Floats } {
+pub fn run<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, vst.vst3.Floats } {
     let _ = vst.vst3.skip_tiny_numbers()
     let args = std.os.args()
     if args.len() == 0 { say("What should it do? why, params, speed, render or look"); return 2 }
@@ -71,7 +71,7 @@ priv fn number(name: str, text: str, low: f64, high: f64) -> f64 fails { Stop } 
     if !(x >= low && x <= high) { fail stop("`$name` goes from $low to $high, not $text") }
     x
 }
-priv fn read_args<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(args: Vec<str>, instrument: bool) -> Asked fails { Stop } {
+priv fn read_args<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>, instrument: bool) -> Asked fails { Stop } {
     let specs = vst.Params.specs<P>()
     let out = Asked { files: [], normal: [s.normal(s.default) for s in specs], notes: [], quiet: false, tempo: 120.0, velocity: 0.8, wheel: 0.0, bend: 0.0, rate: 48000, seconds: 0.0, moves: [], midi: "", sent: "", loads: [], keep: "", side: "", mouse: [], preset: 0 }
     let sidechain = vst.Plugin.info<T>().sidechain
@@ -138,7 +138,7 @@ priv fn slot_in(name: str) -> Option<u64> {
 }
 /// What the plugin has besides parameters: the numbers it keeps, and the files in its slots.
 priv struct World { kept: Vec<f32>, files: Vec<Option<vst.Sound>>, paths: Vec<str> }
-priv fn plain_world<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() -> World {
+priv fn plain_world<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>() -> World {
     let count = std.num.min(vst.Plugin.info<T>().sounds, vst.MOST_SOUNDS)
     let files: Vec<Option<vst.Sound>> = [.None for _ in 0..count]
     World { kept: vst.first_kept<T, P>(), files, paths: ["" for _ in 0..count] }
@@ -148,7 +148,7 @@ priv fn World.slots(w: World) -> Vec<panel.Slot> {
     [panel.Slot { path: w.paths[i].clone(), state: if w.files[i] is .Some(_) { .Ready } else { .None }, picture: if w.files[i] is .Some(f) { f.overview() } else { [] } } for i in 0..w.files.len()]
 }
 priv fn World.clone_file(w: World, slot: u64) -> Option<vst.Sound> { if w.files[slot] is .Some(f) { .Some(f.clone()) } else { .None } }
-priv fn world_of<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(asked: Asked) -> World needs { std.sys.Fs } fails { Stop } {
+priv fn world_of<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(asked: Asked) -> World needs { std.sys.Fs } fails { Stop } {
     let w = plain_world<T, P>()
     if asked.preset > 0 { w.kept = vst.ready_presets<T, P>()[asked.preset].kept.clone() }
     for (slot, path) in asked.loads {
@@ -177,7 +177,7 @@ priv fn world_of<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(asked: Asked) -> W
     w
 }
 
-priv fn params<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() needs { std.sys.Stdio } {
+priv fn params<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>() needs { std.sys.Stdio } {
     let presets = [r.name.clone() for r in vst.ready_presets<T, P>()]
     for s in vst.Params.specs<P>() {
         let range = if s.labels.len() > 0 { std.text.join(s.labels, ", ") } else { "${s.show(s.min)} to ${s.show(s.max)}" }
@@ -193,7 +193,7 @@ priv fn pad(text: str, width: u64) -> str {
 
 // Listening for trouble.
 
-priv fn why<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() -> u8 needs { std.sys.Stdio } {
+priv fn why<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>() -> u8 needs { std.sys.Stdio } {
     let seen: Vec<vst.Verdict> = []
     let wrong = false
     for (rate, channels, name) in [(48000.0f32, 2u64, "stereo, 48 kHz"), (192000.0, 1, "mono, 192 kHz")] {
@@ -215,7 +215,7 @@ priv fn why<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() -> u8 needs { std.sys
 
 /// Plays up to case `index` again, and has the processor stop at the first thing in it that makes no
 /// number. `scripts/first_nan.c` says where.
-priv fn hunt<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mono: bool, index: u64) needs { vst.vst3.Floats } {
+priv fn hunt<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(mono: bool, index: u64) needs { vst.vst3.Floats } {
     let t = vst.Trial.new<T, P>(if mono { vst.thorough(192000.0, 1) } else { vst.thorough(48000.0, 2) })
     while t.case() <= index {
         if t.case() == index { vst.vst3.stop_at_nonsense() }
@@ -224,11 +224,11 @@ priv fn hunt<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mono: bool, index: u64
 }
 
 /// Plays [[vst.thorough]]. Returns whether the sound ran away.
-priv fn listen<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(rate: f32, channels: u64, name: str, mut seen: Vec<vst.Verdict>) -> bool needs { std.sys.Stdio } {
+priv fn listen<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(rate: f32, channels: u64, name: str, mut seen: Vec<vst.Verdict>) -> bool needs { std.sys.Stdio } {
     let plan = vst.thorough(rate, channels)
     let t = vst.Trial.new<T, P>(plan)
     let peaks: Vec<f32> = []
-    let seamless = vst.Prove.is_seamless<T>()
+    let seamless = vst.Fuzz.is_seamless<T>()
     loop {
         // A trap ends the program, and its message can't name the values. So say them first.
         let index = t.case()
@@ -245,7 +245,7 @@ priv fn listen<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(rate: f32, channels:
             let where_ = "frame ${h.frame}, ${if h.channel == 0 { "left" } else { "right" }}"
             say(match v {
                 .NotFinite => "SOUND_IS_FINITE: $where_ is ${std.text.show(h.whole)}"
-                .Insane => "SOUND_STAYS_SANE: $where_ is ${std.text.show(h.whole)}, over ${if vst.Prove.is_loud<T>() { "160 dB" } else { "80 dB" }} too loud${if vst.Prove.is_loud<T>() { "" } else { ". If it can really be turned up that far, `@vst.Prove(loud: true)` allows 160 dB" }}"
+                .Insane => "SOUND_STAYS_SANE: $where_ is ${std.text.show(h.whole)}, over ${if vst.Fuzz.is_loud<T>() { "160 dB" } else { "80 dB" }} too loud${if vst.Fuzz.is_loud<T>() { "" } else { ". If it can really be turned up that far, `@vst.Fuzz(loud: true)` allows 160 dB" }}"
                 .Seam => "BLOCK_SIZE_IS_INAUDIBLE: $where_ is ${std.text.show(h.whole)} in large blocks, and ${std.text.show(h.pieces)} in small ones"
                 .Fine => ""
             })
@@ -302,7 +302,7 @@ priv fn db(x: f32) -> str { "${vst.fixed((20.0 * std.f32.log10(x.max(0.000001)))
 
 /// Compares what [[vst.Plugin.latency]] says with where the input turns up in the output. Plenty of
 /// plugins don't repeat their input at all, so this can only be a hint.
-priv fn warn_late<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() needs { std.sys.Stdio } {
+priv fn warn_late<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>() needs { std.sys.Stdio } {
     if vst.Plugin.info<T>().role == .Instrument { return }
     let specs = vst.Params.specs<P>()
     let setup = vst.Setup { rate: 48000.0, max_frames: 512, channels: 2 }
@@ -340,7 +340,7 @@ priv fn warn_late<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() needs { std.sys
     }
 }
 /// Compares [[vst.Plugin.tail]] with how long an effect goes on after its input.
-priv fn warn_tail<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() needs { std.sys.Stdio } {
+priv fn warn_tail<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>() needs { std.sys.Stdio } {
     if vst.Plugin.info<T>().role == .Instrument { return }
     let d = deck<T, P>(vst.Setup { rate: 48000.0, max_frames: 480, channels: 2 }, [s.normal(s.default) for s in vst.Params.specs<P>()], 120.0)
     let loudest: f32 = 0.0
@@ -368,7 +368,7 @@ priv fn warn_tail<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() needs { std.sys
     }
 }
 /// Looks for notes that nobody will ever end: the keys are up and the song has stopped.
-priv fn warn_hung<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() needs { std.sys.Stdio } {
+priv fn warn_hung<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>() needs { std.sys.Stdio } {
     let info = vst.Plugin.info<T>()
     if !info.sends_notes { return }
     let d = deck<T, P>(vst.Setup { rate: 48000.0, max_frames: 480, channels: 2 }, [s.normal(s.default) for s in vst.Params.specs<P>()], 120.0)
@@ -398,16 +398,16 @@ priv fn warn_hung<T: vst.Plugin<P> + vst.Prove, P: vst.Params>() needs { std.sys
 
 /// The plugin with everything around it, as a host would run it.
 priv struct Deck<T, P> { engine: vst.Engine<T, P>, stage: vst.Stage, setup: vst.Setup, beat: f64, tempo: f64, stopped: bool, world: World, normal: Vec<f64>, marks: Vec<[f32; 8]> }
-priv fn deck<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(setup: vst.Setup, normal: Vec<f64>, tempo: f64) -> Deck<T, P> {
+priv fn deck<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(setup: vst.Setup, normal: Vec<f64>, tempo: f64) -> Deck<T, P> {
     deck_in<T, P>(setup, normal, tempo, plain_world<T, P>())
 }
-priv fn deck_in<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(setup: vst.Setup, normal: Vec<f64>, tempo: f64, move world: World) -> Deck<T, P> {
+priv fn deck_in<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(setup: vst.Setup, normal: Vec<f64>, tempo: f64, move world: World) -> Deck<T, P> {
     let engine = vst.Engine.start<T, P>(setup, normal)
     let sounds = [vst.prepared<T, P>(setup, slot, normal, world.kept, world.clone_file(slot)) for slot in 0..world.files.len()]
     let stage = vst.Stage.new(setup, engine.latency().to_u64(), false).keeping(vst.Plugin.info<T>().keeps, world.kept).sounding(move sounds)
     Deck { engine, stage, setup, beat: 0.0, tempo, stopped: false, world: move world, normal: normal.clone(), marks: [] }
 }
-priv fn Deck.play<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut d: Deck<T, P>, frames: u64) {
+priv fn Deck.play<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(mut d: Deck<T, P>, frames: u64) {
     let per_beat = 60.0 * d.setup.rate.to_f64() / d.tempo
     d.stage.set_transport(vst.Transport { playing: !d.stopped, tempo: d.tempo, beat: d.beat, bar: (d.beat / 4.0).floor() * 4.0, frame: (d.beat * per_beat).to_i64() })
     d.engine.run(mut d.stage, frames)
@@ -421,7 +421,7 @@ priv fn Deck.play<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut d: Deck<T, P>
 }
 /// What the next `n` frames bring: sound, a sidechain, parameters that move, and notes. Returns how
 /// many of the `score` have been played.
-priv fn Deck.feed<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut d: Deck<T, P>, at: u64, n: u64, sound: Sound, side: Sound, asked: Asked, score: Vec<Moment>, played: u64) -> u64 {
+priv fn Deck.feed<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(mut d: Deck<T, P>, at: u64, n: u64, sound: Sound, side: Sound, asked: Asked, score: Vec<Moment>, played: u64) -> u64 {
     let rate = d.setup.rate.to_f64()
     for ch in 0..d.setup.channels {
         let xs = d.stage.whole(ch, n)
@@ -453,7 +453,7 @@ priv fn read_sound(path: str) -> Sound needs { std.sys.Fs } fails { Stop } {
 
 /// `render song.wav out.wav Drive="12 dB"` for an effect, and `render out.wav notes=60,64,67` for
 /// an instrument. Both play on for a while, so that echoes are heard.
-priv fn render<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+priv fn render<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
     let info = vst.Plugin.info<T>()
     let instrument = info.role == .Instrument
     let plays = instrument || info.takes_notes
@@ -545,7 +545,7 @@ priv fn sent_text(frame: u64, e: vst.Event) -> str {
 priv fn sample(s: Sound, frame: u64, channel: u64) -> f32 { if frame < s.frames() { s.samples[frame * s.channels + channel] } else { 0.0 } }
 
 /// How much of a core the plugin takes, with every control where it starts unless told otherwise.
-priv fn speed<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>(args: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+priv fn speed<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stop } {
     let instrument = vst.Plugin.info<T>().role == .Instrument
     let plays = instrument || vst.Plugin.info<T>().takes_notes
     let asked = read_args<T, P>(args, plays)?
@@ -566,7 +566,7 @@ priv fn speed<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>(args:
 }
 /// The average and the slowest of 100 drawings in milliseconds, a sixtieth of a second of sound apart, so
 /// that the meters move as they do in a host.
-priv fn drawing<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>(asked: Asked, world: World) -> (str, str) needs { std.sys.Clock } {
+priv fn drawing<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(asked: Asked, world: World) -> (str, str) needs { std.sys.Clock } {
     let info = vst.Plugin.info<T>()
     let instrument = info.role == .Instrument
     let slots = world.slots()
@@ -594,7 +594,7 @@ priv fn drawing<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>(ask
 }
 /// The average and the slowest block over ten seconds, after a second of sound if it's silence
 /// that is being measured.
-priv fn timed<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(size: u64, asked: Asked, world: World, instrument: bool, notes: Vec<u8>, loud: bool, open: bool) -> (str, str) needs { std.sys.Clock } {
+priv fn timed<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(size: u64, asked: Asked, world: World, instrument: bool, notes: Vec<u8>, loud: bool, open: bool) -> (str, str) needs { std.sys.Clock } {
     let d = deck_in<T, P>(vst.Setup { rate: asked.rate.to_f32(), max_frames: size, channels: 2 }, asked.normal, asked.tempo, world.clone())
     d.stage.watch(open)
     let blocks = asked.rate.to_u64() * 10 / size
@@ -621,7 +621,7 @@ priv fn timed<T: vst.Plugin<P> + vst.Prove, P: vst.Params>(size: u64, asked: Ask
 /// `look out.png Drive="12 dB"` draws the panel to a file, twice as large as it opens, after a
 /// second of noise or a chord so that the meters show something. `look out.png song.wav` plays that
 /// instead, and `seconds=3.5` stops elsewhere.
-priv fn look<T: vst.Plugin<P> + vst.Prove, P: vst.Params, F: panel.Panel>(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+priv fn look<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
     let info = vst.Plugin.info<T>()
     let instrument = info.role == .Instrument
     let plays = instrument || info.takes_notes

@@ -20,7 +20,7 @@ pub struct Rehearsal<F, T, P> {
     pub edits: Vec<Edit>
 }
 /// The panel as it opens, with every parameter where it starts.
-pub fn Rehearsal.new<F: Panel, T: vst.Plugin<P> + vst.Prove, P: vst.Params>() -> Rehearsal<F, T, P> {
+pub fn Rehearsal.new<F: Panel, T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>() -> Rehearsal<F, T, P> {
     // Few pixels, because nobody looks at them. `mise run look` is for that.
     let ui = Ui.new(vst.Params.specs<P>(), Panel.size<F>(), 32, 24)
     ui.sync_kept(vst.Plugin.info<T>().keeps, vst.first_kept<T, P>())
@@ -34,7 +34,7 @@ pub fn Rehearsal.new<F: Panel, T: vst.Plugin<P> + vst.Prove, P: vst.Params>() ->
     r
 }
 /// Draws once more, as a sixtieth of a second later. Everything below does it by itself.
-pub fn Rehearsal.draw<F: Panel, T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut r: Rehearsal<F, T, P>) {
+pub fn Rehearsal.draw<F: Panel, T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(mut r: Rehearsal<F, T, P>) {
     r.ui.beat()
     r.ui.begin_frame()
     Panel.draw(mut r.face, mut r.ui)
@@ -47,57 +47,57 @@ pub fn Rehearsal.draw<F: Panel, T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut
     }
 }
 /// The mouse goes there, and drags along whatever it holds.
-pub fn Rehearsal.drag_to<F: Panel, T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut r: Rehearsal<F, T, P>, x: f32, y: f32) {
+pub fn Rehearsal.drag_to<F: Panel, T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(mut r: Rehearsal<F, T, P>, x: f32, y: f32) {
     r.ui.mouse.at = Point { x, y }
     r.draw()
 }
-pub fn Rehearsal.press<F: Panel, T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut r: Rehearsal<F, T, P>, x: f32, y: f32) {
+pub fn Rehearsal.press<F: Panel, T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(mut r: Rehearsal<F, T, P>, x: f32, y: f32) {
     // Long after the last one, so that it isn't a double click.
     for _ in 0..30 { r.ui.beat() }
     r.press_again(x, y)
 }
-priv fn Rehearsal.press_again<F: Panel, T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut r: Rehearsal<F, T, P>, x: f32, y: f32) {
+priv fn Rehearsal.press_again<F: Panel, T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(mut r: Rehearsal<F, T, P>, x: f32, y: f32) {
     r.ui.mouse.at = Point { x, y }
     r.ui.press(false)
     r.draw()
 }
-pub fn Rehearsal.release<F: Panel, T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut r: Rehearsal<F, T, P>) {
+pub fn Rehearsal.release<F: Panel, T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(mut r: Rehearsal<F, T, P>) {
     r.ui.release()
     r.draw()
 }
-pub fn Rehearsal.click<F: Panel, T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut r: Rehearsal<F, T, P>, x: f32, y: f32) {
+pub fn Rehearsal.click<F: Panel, T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(mut r: Rehearsal<F, T, P>, x: f32, y: f32) {
     r.press(x, y)
     r.release()
 }
 /// Puts a knob back to where it starts.
-pub fn Rehearsal.double_click<F: Panel, T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut r: Rehearsal<F, T, P>, x: f32, y: f32) {
+pub fn Rehearsal.double_click<F: Panel, T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(mut r: Rehearsal<F, T, P>, x: f32, y: f32) {
     r.click(x, y)
     r.press_again(x, y)
     r.release()
 }
 /// Turns the wheel over a place. One step is 1.0, and away from you is up.
-pub fn Rehearsal.wheel<F: Panel, T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut r: Rehearsal<F, T, P>, x: f32, y: f32, steps: f32) {
+pub fn Rehearsal.wheel<F: Panel, T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(mut r: Rehearsal<F, T, P>, x: f32, y: f32, steps: f32) {
     r.ui.mouse.at = Point { x, y }
     r.ui.wheel(steps)
     r.draw()
 }
 /// Types into the value that was clicked, and presses Enter.
-pub fn Rehearsal.write<F: Panel, T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut r: Rehearsal<F, T, P>, text: str) requires r.ui.is_typing() {
+pub fn Rehearsal.write<F: Panel, T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(mut r: Rehearsal<F, T, P>, text: str) requires r.ui.is_typing() {
     for letter in text.chars() { r.ui.key(.Text { letter }) }
     r.ui.key(.Enter)
     r.draw()
 }
 /// Moves a parameter as the host would, in its own unit.
-pub fn Rehearsal.set<F: Panel, T: vst.Plugin<P> + vst.Prove, P: vst.Params, I: vst.ParamId>(mut r: Rehearsal<F, T, P>, id: I, plain: f32) {
+pub fn Rehearsal.set<F: Panel, T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, I: vst.ParamId>(mut r: Rehearsal<F, T, P>, id: I, plain: f32) {
     let i = vst.ParamId.index(id)
     r.ui.sync(i, r.ui.specs[i].normal(plain))
     r.draw()
 }
 /// Where the panel has a parameter now, in its own unit.
-pub fn Rehearsal.value<F: Panel, T: vst.Plugin<P> + vst.Prove, P: vst.Params, I: vst.ParamId>(r: Rehearsal<F, T, P>, id: I) -> f32 { r.ui.value(id) }
+pub fn Rehearsal.value<F: Panel, T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, I: vst.ParamId>(r: Rehearsal<F, T, P>, id: I) -> f32 { r.ui.value(id) }
 /// Picks a file for a slot, as if from the list. The panel then shows its name, and what the plugin
 /// makes of `sound`.
-pub fn Rehearsal.load<F: Panel, T: vst.Plugin<P> + vst.Prove, P: vst.Params>(mut r: Rehearsal<F, T, P>, slot: u64, path: str, sound: vst.Sound) requires slot < r.ui.slots.len() {
+pub fn Rehearsal.load<F: Panel, T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(mut r: Rehearsal<F, T, P>, slot: u64, path: str, sound: vst.Sound) requires slot < r.ui.slots.len() {
     let setup = vst.Setup { rate: 48000.0, max_frames: 512, channels: 2 }
     let made = vst.prepared<T, P>(setup, slot, [x for x in r.ui.normal], r.ui.kept, .Some(sound.clone()))
     r.ui.sync_sound(slot, path, .Ready, vst.Plugin.picture<T>(slot, made))

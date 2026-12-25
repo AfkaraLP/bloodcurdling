@@ -5,7 +5,7 @@ VST3 plugins in Blood. A plugin is a struct, its parameters are a struct, and th
 ```sh
 mise install
 mise run new tape_echo             # or: mise run new my_synth instrument
-mise run check tape_echo           # types, proofs and a minute of hard playing
+mise run check tape_echo           # types, and a minute of fuzzing
 mise run listen tape_echo song.wav # hear it, no host needed
 mise run install tape_echo         # to where hosts look for plugins
 ```
@@ -25,7 +25,7 @@ pub struct Params {
     level: Level
 }
 
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 pub struct Gain { params: Params, gains: [dsp.Smooth; 2] }
 
 impl vst.Plugin<Params> for Gain {
@@ -179,7 +179,7 @@ What made the difference, most important first:
 
 `mise run speed NAME` measures, also in silence, and the window while it plays. `mise run profile NAME` shows which of your lines the time goes to. Measure first: in that FM synth 61 % was one line.
 
-## What is proved
+## Fuzzing
 
 **By types and effects, for every input:** a plugin does no I/O, takes no lock, reads no clock, and never sees a parameter out of range.
 
@@ -194,10 +194,10 @@ When something fails, you get the fact, your line, the frame and the settings. W
 
 **It is evidence, not a proof for every sound.** A trap that needs a rare combination can slip through. Nothing here knows what your plugin should sound like: clicks, wrong pitches and bad sound pass, so listen, and [test](#testing-your-own-plugin) what matters. `check` also warns, without refusing, about a `tail` or `latency` that doesn't match the sound, notes that are never ended, and notes or a sidechain that `Info` forgot to ask for.
 
-- `@vst.Prove(heavy: true)`: the compiler plays a third as much, for a plugin that does more than it has the patience or the memory for. `check` says when you need it.
-- `@vst.Prove(huge: true)`: the compiler doesn't play it, and the native run does it all. The compiler has 64 MB for everything it copies and patience for some 400,000 simple steps in `new`. A stereo delay of 5 seconds fits, and one of 10 doesn't. Loopers, samplers and long reverbs need this.
-- `@vst.Prove(loud: true)`: the limit for "blows up" is +160 dB rather than +80, for an equalizer that can stack that much gain.
-- `@vst.Prove(block_size_matters: true)` waives the block-size fact for a plugin that needs to. A synthesizer usually fails it because a voice didn't start over. When `key.fresh`, restart what belongs to the lane: oscillator, filter. When `key.first`, restart what the eight lanes of a group share: noise, a `dsp.Every`, a `dsp.Smooth`. It ran on, or stood still, while all were silent.
+- `@vst.Fuzz(heavy: true)`: the compiler plays a third as much, for a plugin that does more than it has the patience or the memory for. `check` says when you need it.
+- `@vst.Fuzz(huge: true)`: the compiler doesn't play it, and the native run does it all. The compiler has 64 MB for everything it copies and patience for some 400,000 simple steps in `new`. A stereo delay of 5 seconds fits, and one of 10 doesn't. Loopers, samplers and long reverbs need this.
+- `@vst.Fuzz(loud: true)`: the limit for "blows up" is +160 dB rather than +80, for an equalizer that can stack that much gain.
+- `@vst.Fuzz(block_size_matters: true)` waives the block-size fact for a plugin that needs to. A synthesizer usually fails it because a voice didn't start over. When `key.fresh`, restart what belongs to the lane: oscillator, filter. When `key.first`, restart what the eight lanes of a group share: noise, a `dsp.Every`, a `dsp.Smooth`. It ran on, or stood still, while all were silent.
 
 If a plugin traps in a host anyway, the host survives: the plugin passes sound through until restarted, and the reason is printed to stderr. If the framework itself does, the host hears that the call failed, never that it worked.
 

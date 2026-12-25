@@ -1,16 +1,16 @@
 /// Runs the compiler, on a copy with only the framework and one plugin, so a broken neighbour can't get in the way:
-/// .cache/proof has the real thing, and .cache/draft one where the framework skips the proofs. The tools that run a plugin
+/// .cache/fuzz has the real thing, and .cache/draft one where the framework skips the fuzzing. The tools that run a plugin
 /// natively (why, params, speed, render, listen, look) use that. They can show what is wrong with a plugin the compiler
 /// refuses, and a change takes a few seconds.
 namespace tool
 
 @derive(Copy, Eq)
-pub enum Copied { Proof, Draft }
+pub enum Copied { Fuzz, Draft }
 
 /// A forgotten derive breaks everything that relies on it, so only the cause is worth reading.
 pub fn missing(text: str) -> Option<str> {
     for (pattern, hint) in [
-        (r"unbound_name: (\w+)_PROVEN", "`{}` needs `@derive(vst.Prove)` above it: that's what has the compiler prove it.")
+        (r"unbound_name: (\w+)_FUZZED", "`{}` needs `@derive(vst.Fuzz)` above it: that's what has the compiler prove it.")
         (r"no impl of `vst\.Params` for `([\w.]+)`", "`{}` needs `@derive(Copy, vst.Params)` above it.")
         (r"no impl of `vst\.Choice` for `([\w.]+)`", "`{}` needs `@derive(Copy, vst.Choice)` above it, as every enum does that is a parameter or a list of meters.")
         (r"no impl of `vst\.Plugin<[^`]*>` for `([\w.]+)`", "`{}` needs an `impl vst.Plugin<Params> for` it.")
@@ -35,6 +35,9 @@ pub fn hints(text: str) -> str {
     if text.contains("cannot prove this literal satisfies the field's refinement") {
         out.push("\n\nHint: the compiler can't check where a range of `f32` starts when it's written `x: Place = Place(0.0)`, as it can for whole numbers. Write it above the field, with its unit if it has one:\n    @vst.Params(default: \"0\")\n    x: Place")
     }
+    if has(r"\bvst\.Prove\b|_PROVEN\b", text) {
+        out.push("\n\nHint: `vst.Prove` is called `vst.Fuzz` now, and `Gain_PROVEN` in `entry.blood` is `Gain_FUZZED`.")
+    }
     if text.contains("LenderKilled") {
         out.push("\n\nHint: a method that returns a view, `-> [f32]` or `-> view T`, holds on to everything it was given. Make it a function of only what it reads, or read what you need into a `let` first.")
     }
@@ -55,9 +58,9 @@ pub fn Desk.blood(d: Desk, args: Vec<str>, cwd: str) -> Ran needs { World } fail
     d.compilers.with_permit(1) { => d.run("blood", args, cwd, .Nothing, more)? }
 }
 
-/// The framework's `how_built.blood` for a copy. `Proven` keeps what is built in the one with proofs until the long run is done.
+/// The framework's `how_built.blood` for a copy. `Fuzzed` keeps what is built in the one that fuzzes until the long run is done.
 priv fn how_built(kind: Copied) -> str {
-    let yes = kind == .Proof
+    let yes = kind == .Fuzz
     "/// Written by the tool that `mise run` runs.\nnamespace vst\n\npub const PLAY: bool = $yes\npub const LONG_RUN: bool = $yes\n"
 }
 /// Copies what changed, and removes what's gone, so the compiler only redoes what it has to.
@@ -72,7 +75,7 @@ priv fn copy_tree(from: str, to: str, told: str) needs { std.sys.Fs } fails { St
 }
 /// The folder of a plugin's copy, brought up to date.
 pub fn Desk.copy_of(d: Desk, name: str, kind: Copied) -> str needs { std.sys.Fs } fails { Stop } {
-    let at = "${d.work}/.cache/${if kind == .Proof { "proof" } else { "draft" }}/$name"
+    let at = "${d.work}/.cache/${if kind == .Fuzz { "fuzz" } else { "draft" }}/$name"
     make_folder(at)?
     let manifest = read("${d.root}/workspace.blood")?
     let copied: Vec<(str, str)> = []
@@ -93,7 +96,7 @@ pub fn Desk.copy_of(d: Desk, name: str, kind: Copied) -> str needs { std.sys.Fs 
 /// Forgets the copies of plugins that are gone. Each has a compiler's store of a hundred megabytes and more.
 pub fn Desk.tidy(d: Desk) needs { std.sys.Fs } {
     let there = d.plugins()
-    for kind in ["proof", "draft"] {
+    for kind in ["fuzz", "draft"] {
         for name in folders("${d.work}/.cache/$kind") {
             if name != "framework" && !there.contains(name) { let _ = try std.sys.Fs.remove_tree("${d.work}/.cache/$kind/$name") }
         }
@@ -120,7 +123,7 @@ pub fn Desk.compile_tool(d: Desk, at: str, name: str, slow: bool) -> (str, Ran) 
 }
 
 test "a forgotten derive is named" {
-    assert missing("x unbound_name: Gain_PROVEN y") == .Some("`Gain` needs `@derive(vst.Prove)` above it: that's what has the compiler prove it.")
+    assert missing("x unbound_name: Gain_FUZZED y") == .Some("`Gain` needs `@derive(vst.Fuzz)` above it: that's what has the compiler prove it.")
     assert (missing("no impl of `vst.Params` for `gain.Params`") is .Some(t) && t.starts_with("`Params` needs"))
     assert missing("something else") is .None
     assert hints("`mut` parameter `s` is left moved-out").contains("`s.past[i] = x`") && hints("fine") == ""

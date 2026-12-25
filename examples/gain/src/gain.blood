@@ -10,7 +10,7 @@ pub struct Params {
     level: Level
 }
 
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 pub struct Gain {
     params: Params
     /// One for each channel. Without them, every turn of the knob would click.

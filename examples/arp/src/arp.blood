@@ -22,7 +22,7 @@ pub struct Params {
 }
 
 /// How hard each of the 128 keys is held, and 0 for one that isn't.
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 pub struct Arp { params: Params, held: [f32; 128] }
 
 priv fn Arp.count(a: Arp) -> u64 {

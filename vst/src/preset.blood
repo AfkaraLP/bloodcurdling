@@ -35,7 +35,7 @@ pub fn Preset.values(p: Preset, specs: [ParamSpec]) -> Result<Vec<f64>, str> {
     .Ok(out)
 }
 /// The first thing that's wrong with a plugin's presets.
-pub fn wrong_preset<T: Plugin<P> + Prove, P: Params>() -> Option<str> {
+pub fn wrong_preset<T: Plugin<P> + Fuzz, P: Params>() -> Option<str> {
     let specs = Params.specs<P>()
     for p in Plugin.presets<T>() {
         if p.values(specs) is .Err(why) { return .Some(why) }
@@ -48,7 +48,7 @@ pub fn wrong_preset<T: Plugin<P> + Prove, P: Params>() -> Option<str> {
 pub struct Ready { pub name: str, pub normal: Vec<f64>, pub kept: Vec<f32> }
 
 /// What a host and a window offer: "Default", and then the plugin's own. None if it has none.
-pub fn ready_presets<T: Plugin<P> + Prove, P: Params>() -> Vec<Ready> {
+pub fn ready_presets<T: Plugin<P> + Fuzz, P: Params>() -> Vec<Ready> {
     let own = Plugin.presets<T>()
     if own.is_empty() { return [] }
     let specs = Params.specs<P>()

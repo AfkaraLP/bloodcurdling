@@ -4,8 +4,8 @@ namespace tool
 /// The packages a plugin is written with.
 priv const API: [str; 4] = ["vst", "dsp", "panel", "surface"]
 /// The host layer's side of things, which no plugin touches.
-priv const INNER_FILES: [str; 10] = ["how_built", "answer", "board", "depot", "engine", "session", "internal", "facts", "prove", "derive_params"]
-priv const INNER: [str; 13] = ["Board", "Depot", "Stage", "Engine", "Trial", "Call", "Desk", "Described", "Started", "Proven", "Ready", "Slot", "Entry"]
+priv const INNER_FILES: [str; 10] = ["how_built", "answer", "board", "depot", "engine", "session", "internal", "facts", "fuzz", "derive_params"]
+priv const INNER: [str; 13] = ["Board", "Depot", "Stage", "Engine", "Trial", "Call", "Desk", "Described", "Started", "Fuzzed", "Ready", "Slot", "Entry"]
 priv const INNER_NAMES: [str; 14] = ["PRESET_ID", "stamp", "ready_presets", "wrong_preset", "Preset.values", "prepared", "first_sounds", "derive_choice", "ROUND", "Link.of", "Link.close", "Link.take_edits", "Link.take_unsaved", "Block.new"]
 
 /// Something public: where it is, its name, its whole text and its documentation.

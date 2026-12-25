@@ -202,7 +202,7 @@ pub struct Engine<T, P> {
 }
 
 /// Starts `T` with these normalized parameter values.
-pub fn Engine.start<T: Plugin<P> + Prove, P: Params>(setup: Setup, normal: [f64]) -> Engine<T, P> {
+pub fn Engine.start<T: Plugin<P> + Fuzz, P: Params>(setup: Setup, normal: [f64]) -> Engine<T, P> {
     let specs = Params.specs<P>()
     let plain = [specs[i].plain(normal[i]) for i in 0..specs.len()]
     let plugin = Plugin.new<T>(setup, Params.load<P>(plain))
@@ -211,7 +211,7 @@ pub fn Engine.start<T: Plugin<P> + Prove, P: Params>(setup: Setup, normal: [f64]
     Engine { plugin, specs, plain, made, is_instrument: info.role is .Instrument }
 }
 /// Asks for the sounds that depend on what has just moved.
-priv fn Engine.remake<T: Plugin<P> + Prove, P: Params>(mut e: Engine<T, P>, mut stage: Stage) {
+priv fn Engine.remake<T: Plugin<P> + Fuzz, P: Params>(mut e: Engine<T, P>, mut stage: Stage) {
     let n = e.plain.len()
     if e.made.is_empty() { return }
     for slot in 0..std.num.min(stage.sounds(), e.made.len() / n) {
@@ -221,11 +221,11 @@ priv fn Engine.remake<T: Plugin<P> + Prove, P: Params>(mut e: Engine<T, P>, mut 
     }
 }
 
-pub fn Engine.latency<T: Plugin<P> + Prove, P: Params>(e: Engine<T, P>) -> u32 { Plugin.latency(e.plugin) }
-pub fn Engine.tail<T: Plugin<P> + Prove, P: Params>(e: Engine<T, P>) -> Tail { Plugin.tail(e.plugin) }
+pub fn Engine.latency<T: Plugin<P> + Fuzz, P: Params>(e: Engine<T, P>) -> u32 { Plugin.latency(e.plugin) }
+pub fn Engine.tail<T: Plugin<P> + Fuzz, P: Params>(e: Engine<T, P>) -> Tail { Plugin.tail(e.plugin) }
 
 /// Processes `frames` frames of `stage`, stopping wherever something changes.
-pub fn Engine.run<T: Plugin<P> + Prove, P: Params>(mut e: Engine<T, P>, mut stage: Stage, frames: u64) {
+pub fn Engine.run<T: Plugin<P> + Fuzz, P: Params>(mut e: Engine<T, P>, mut stage: Stage, frames: u64) {
     stage.io.sent.clear()
     stage.io.marks.clear()
     stage.io.settled = 0
@@ -261,7 +261,7 @@ pub fn Engine.run<T: Plugin<P> + Prove, P: Params>(mut e: Engine<T, P>, mut stag
                 .Event { event } => {
                     // A bypassed plugin lets notes through, as it does sound.
                     if stage.bypass && !(event is .Kept { .. }) { stage.io.pass_on(at, event) }
-                    if moved { Prove.load(mut e.plugin, e.plain); e.remake(mut stage); moved = false }
+                    if moved { Fuzz.load(mut e.plugin, e.plain); e.remake(mut stage); moved = false }
                     stage.io.point_at(at, frames)
                     let event = if event is .Kept { .. } { stage.io.kept_news() } else { event }
                     Plugin.event(mut e.plugin, mut stage.io, event)
@@ -269,7 +269,7 @@ pub fn Engine.run<T: Plugin<P> + Prove, P: Params>(mut e: Engine<T, P>, mut stag
             }
             next += 1
         }
-        if moved { Prove.load(mut e.plugin, e.plain); e.remake(mut stage) }
+        if moved { Fuzz.load(mut e.plugin, e.plain); e.remake(mut stage) }
         if at >= frames { break }
         let until = if next < stage.changes.len() { std.num.min(stage.changes[next].frame, frames) } else { frames }
         let k: u64 = 0

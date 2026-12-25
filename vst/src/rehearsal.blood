@@ -18,9 +18,9 @@ pub struct Rehearsal<T, P> { priv engine: Engine<T, P>, priv stage: Stage, priv 
 priv const STEP: u64 = 256
 
 /// Plays in blocks of 256 frames.
-pub fn Rehearsal.new<T: Plugin<P> + Prove, P: Params>(rate: f32, channels: u64) -> Rehearsal<T, P> { Rehearsal.in_blocks<T, P>(rate, channels, STEP) }
+pub fn Rehearsal.new<T: Plugin<P> + Fuzz, P: Params>(rate: f32, channels: u64) -> Rehearsal<T, P> { Rehearsal.in_blocks<T, P>(rate, channels, STEP) }
 /// The same in blocks of `size`, for what only goes wrong in long or short ones.
-pub fn Rehearsal.in_blocks<T: Plugin<P> + Prove, P: Params>(rate: f32, channels: u64, size: u64) -> Rehearsal<T, P> requires size > 0 {
+pub fn Rehearsal.in_blocks<T: Plugin<P> + Fuzz, P: Params>(rate: f32, channels: u64, size: u64) -> Rehearsal<T, P> requires size > 0 {
     let setup = Setup { rate, max_frames: size, channels }
     let specs = Params.specs<P>()
     let normal = [s.normal(s.default) for s in specs]
@@ -30,43 +30,43 @@ pub fn Rehearsal.in_blocks<T: Plugin<P> + Prove, P: Params>(rate: f32, channels:
     Rehearsal { engine, stage, specs, transport: Transport { playing: true }, rate: rate.to_f64(), channels, sent: [], marks: [], size, setup, normal, files, loops: .None, since: 0 }
 }
 /// What the host is told: how many frames late the sound is, and how long it goes on.
-pub fn Rehearsal.latency<T: Plugin<P> + Prove, P: Params>(r: Rehearsal<T, P>) -> u32 { r.engine.latency() }
-pub fn Rehearsal.tail<T: Plugin<P> + Prove, P: Params>(r: Rehearsal<T, P>) -> Tail { r.engine.tail() }
+pub fn Rehearsal.latency<T: Plugin<P> + Fuzz, P: Params>(r: Rehearsal<T, P>) -> u32 { r.engine.latency() }
+pub fn Rehearsal.tail<T: Plugin<P> + Fuzz, P: Params>(r: Rehearsal<T, P>) -> Tail { r.engine.tail() }
 /// Moves a parameter, in its own unit, on the next frame.
-pub fn Rehearsal.set<T: Plugin<P> + Prove, P: Params, I: ParamId>(mut r: Rehearsal<T, P>, id: I, plain: f32) {
+pub fn Rehearsal.set<T: Plugin<P> + Fuzz, P: Params, I: ParamId>(mut r: Rehearsal<T, P>, id: I, plain: f32) {
     let index = ParamId.index(id)
     r.normal[index] = r.specs[index].normal(plain)
     r.stage.push(0, .Param { index, normal: r.normal[index] })
 }
 /// Something happens on the next frame.
-pub fn Rehearsal.event<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, event: Event) { r.stage.push(0, .Event { event }) }
-pub fn Rehearsal.press<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, note: u8, velocity: f32) { r.event(.NoteOn { note, velocity, channel: 0, id: -1 }) }
-pub fn Rehearsal.release<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, note: u8) { r.event(.NoteOff { note, velocity: 0.5, channel: 0, id: -1 }) }
+pub fn Rehearsal.event<T: Plugin<P> + Fuzz, P: Params>(mut r: Rehearsal<T, P>, event: Event) { r.stage.push(0, .Event { event }) }
+pub fn Rehearsal.press<T: Plugin<P> + Fuzz, P: Params>(mut r: Rehearsal<T, P>, note: u8, velocity: f32) { r.event(.NoteOn { note, velocity, channel: 0, id: -1 }) }
+pub fn Rehearsal.release<T: Plugin<P> + Fuzz, P: Params>(mut r: Rehearsal<T, P>, note: u8) { r.event(.NoteOff { note, velocity: 0.5, channel: 0, id: -1 }) }
 /// Opens or closes the window, for [[Block.is_watched]]. It starts open.
-pub fn Rehearsal.watch<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, open: bool) { r.stage.watch(open) }
+pub fn Rehearsal.watch<T: Plugin<P> + Fuzz, P: Params>(mut r: Rehearsal<T, P>, open: bool) { r.stage.watch(open) }
 /// What the host's bypass button does.
-pub fn Rehearsal.bypass<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, on: bool) { r.stage.push(0, .Bypass { on }) }
-pub fn Rehearsal.tempo<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, tempo: f64) { r.transport.tempo = tempo }
+pub fn Rehearsal.bypass<T: Plugin<P> + Fuzz, P: Params>(mut r: Rehearsal<T, P>, on: bool) { r.stage.push(0, .Bypass { on }) }
+pub fn Rehearsal.tempo<T: Plugin<P> + Fuzz, P: Params>(mut r: Rehearsal<T, P>, tempo: f64) { r.transport.tempo = tempo }
 /// Starts or stops the song. **It plays unless you stop it**, from the beginning, at 120, in 4/4.
-pub fn Rehearsal.song_plays<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, playing: bool) { r.transport.playing = playing }
+pub fn Rehearsal.song_plays<T: Plugin<P> + Fuzz, P: Params>(mut r: Rehearsal<T, P>, playing: bool) { r.transport.playing = playing }
 /// Jumps to `beat`, in quarter notes from the start of the song, as a click in the host's timeline does.
-pub fn Rehearsal.song_at<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, beat: f64) {
+pub fn Rehearsal.song_at<T: Plugin<P> + Fuzz, P: Params>(mut r: Rehearsal<T, P>, beat: f64) {
     r.transport.beat = beat
     r.transport.frame = (beat * 60.0 * r.rate / r.transport.tempo).to_i64()
     r.transport.bar = r.bar_at(beat)
 }
 /// `r.time_signature(3, 4)`. The default is 4/4.
-pub fn Rehearsal.time_signature<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, beats: u32, unit: u32) requires beats > 0 && unit > 0 {
+pub fn Rehearsal.time_signature<T: Plugin<P> + Fuzz, P: Params>(mut r: Rehearsal<T, P>, beats: u32, unit: u32) requires beats > 0 && unit > 0 {
     r.transport.beats_per_bar = beats
     r.transport.beat_unit = unit
     r.transport.bar = r.bar_at(r.transport.beat)
 }
 /// Loops the song from one beat to another, as the host's loop does. `r.song_loops(0.0, 0.0)` stops it.
-pub fn Rehearsal.song_loops<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, from: f64, to: f64) { r.loops = if to > from { .Some((from, to)) } else { .None } }
-priv fn Rehearsal.bar_at<T: Plugin<P> + Prove, P: Params>(r: Rehearsal<T, P>, beat: f64) -> f64 { (beat / r.transport.bar_beats()).floor() * r.transport.bar_beats() }
+pub fn Rehearsal.song_loops<T: Plugin<P> + Fuzz, P: Params>(mut r: Rehearsal<T, P>, from: f64, to: f64) { r.loops = if to > from { .Some((from, to)) } else { .None } }
+priv fn Rehearsal.bar_at<T: Plugin<P> + Fuzz, P: Params>(r: Rehearsal<T, P>, beat: f64) -> f64 { (beat / r.transport.bar_beats()).floor() * r.transport.bar_beats() }
 /// Plays on, and returns each channel's sound. `input` says what goes in, given the frame and the
 /// channel. For silence, `{ _, _ => 0.0 }`.
-pub fn Rehearsal.play<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, frames: u64, input: (u64, u64) -> f32) -> Vec<Vec<f32>> {
+pub fn Rehearsal.play<T: Plugin<P> + Fuzz, P: Params>(mut r: Rehearsal<T, P>, frames: u64, input: (u64, u64) -> f32) -> Vec<Vec<f32>> {
     r.play_with_side(frames, input) { _, _ => 0.0 }
 }
 /// The same with something on the sidechain:
@@ -74,7 +74,7 @@ pub fn Rehearsal.play<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, f
 /// ```blood
 /// let out = r.play_with_side(4800, { frame, channel => 0.5 }) { frame, channel => if frame < 2400 { 1.0 } else { 0.0 } }
 /// ```
-pub fn Rehearsal.play_with_side<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, frames: u64, input: (u64, u64) -> f32, side: (u64, u64) -> f32) -> Vec<Vec<f32>> {
+pub fn Rehearsal.play_with_side<T: Plugin<P> + Fuzz, P: Params>(mut r: Rehearsal<T, P>, frames: u64, input: (u64, u64) -> f32, side: (u64, u64) -> f32) -> Vec<Vec<f32>> {
     for i in 0..METERS { r.stage.forget_meter(i) }
     let out: Vec<Vec<f32>> = [Vec.with_capacity(frames) for _ in 0..r.channels]
     r.sent.clear()
@@ -120,24 +120,24 @@ pub fn Rehearsal.play_with_side<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsa
     out
 }
 /// The notes the last [[Rehearsal.play]] sent.
-pub fn Rehearsal.sent<T: Plugin<P> + Prove, P: Params>(r: Rehearsal<T, P>) -> Vec<Sent> { [s for s in r.sent] }
+pub fn Rehearsal.sent<T: Plugin<P> + Fuzz, P: Params>(r: Rehearsal<T, P>) -> Vec<Sent> { [s for s in r.sent] }
 /// What the last [[Rehearsal.play]] marked for the window: see [[Block.mark]].
-pub fn Rehearsal.marks<T: Plugin<P> + Prove, P: Params>(r: Rehearsal<T, P>) -> Vec<[f32; 8]> { r.marks.clone() }
+pub fn Rehearsal.marks<T: Plugin<P> + Fuzz, P: Params>(r: Rehearsal<T, P>) -> Vec<[f32; 8]> { r.marks.clone() }
 /// A meter. For [[Block.peak]] and [[Block.dip]], over the whole of the last [[Rehearsal.play]].
-pub fn Rehearsal.meter<T: Plugin<P> + Prove, P: Params, M: Choice>(r: Rehearsal<T, P>, meter: M) -> f32 { r.meter_at(Choice.index(meter)) }
-pub fn Rehearsal.meter_at<T: Plugin<P> + Prove, P: Params>(r: Rehearsal<T, P>, index: u64) -> f32 { if index < r.stage.meters().len() { r.stage.meters()[index] } else { 0.0 } }
+pub fn Rehearsal.meter<T: Plugin<P> + Fuzz, P: Params, M: Choice>(r: Rehearsal<T, P>, meter: M) -> f32 { r.meter_at(Choice.index(meter)) }
+pub fn Rehearsal.meter_at<T: Plugin<P> + Fuzz, P: Params>(r: Rehearsal<T, P>, index: u64) -> f32 { if index < r.stage.meters().len() { r.stage.meters()[index] } else { 0.0 } }
 
 /// Changes one of the numbers a session keeps, as the window would.
-pub fn Rehearsal.keep<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, index: u64, x: f32) { r.stage.put_kept(index, x); r.stage.tell_kept() }
-pub fn Rehearsal.kept<T: Plugin<P> + Prove, P: Params>(r: Rehearsal<T, P>, index: u64) -> f32 { r.stage.kept()[index] }
+pub fn Rehearsal.keep<T: Plugin<P> + Fuzz, P: Params>(mut r: Rehearsal<T, P>, index: u64, x: f32) { r.stage.put_kept(index, x); r.stage.tell_kept() }
+pub fn Rehearsal.kept<T: Plugin<P> + Fuzz, P: Params>(r: Rehearsal<T, P>, index: u64) -> f32 { r.stage.kept()[index] }
 
 /// Picks a file for a slot, as somebody would in the window. It's there with the next frame: a
 /// rehearsal has no background to wait for.
-pub fn Rehearsal.load<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, slot: u64, sound: Sound) requires slot < r.files.len() {
+pub fn Rehearsal.load<T: Plugin<P> + Fuzz, P: Params>(mut r: Rehearsal<T, P>, slot: u64, sound: Sound) requires slot < r.files.len() {
     r.files[slot] = .Some(sound.clone())
     r.prepare(slot)
 }
-priv fn Rehearsal.prepare<T: Plugin<P> + Prove, P: Params>(mut r: Rehearsal<T, P>, slot: u64) {
+priv fn Rehearsal.prepare<T: Plugin<P> + Fuzz, P: Params>(mut r: Rehearsal<T, P>, slot: u64) {
     let file: Option<Sound> = if r.files[slot] is .Some(f) { .Some(f.clone()) } else { .None }
     r.since = 0
     let _ = r.stage.swap_sound(slot, prepared<T, P>(r.setup, slot, r.normal, r.stage.kept(), move file))

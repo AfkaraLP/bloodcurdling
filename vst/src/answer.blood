@@ -4,7 +4,7 @@
 ///
 /// ```blood
 /// @export("vst_plugin")
-/// pub fn plugin(call: vst.Call) -> u64 { vst.answer(Gain_PROVEN, call) }
+/// pub fn plugin(call: vst.Call) -> u64 { vst.answer(Gain_FUZZED, call) }
 /// ```
 ///
 /// It is an export rather than a function pointer because Blood contains a trap at an export: the
@@ -45,7 +45,7 @@ pub struct Described {
     /// What it keeps at first.
     pub first: Vec<f32>
     pub presets: Vec<Ready>
-    /// See [[Proven.caveat]].
+    /// See [[Fuzzed.caveat]].
     pub caveat: str
 }
 /// A plugin that is running: `engine` is a handle for the calls below.
@@ -69,20 +69,20 @@ pub fn Call.prepare(plugin: u32, order: u64) -> Call { Call { plugin, op: OP_PRE
 /// to find out, so it's only for a window that opens before anything has played.
 pub fn Call.rest(plugin: u32) -> Call { Call { plugin, op: OP_REST, a: 0, b: 0, c: 0, rate: 0.0, flags: 0 } }
 
-/// Answers any [[Call]] for the plugin that `proven` is about.
+/// Answers any [[Call]] for the plugin that `fuzzed` is about.
 ///
 /// Several plugins in one package:
 ///
 /// ```blood
 /// match call.plugin {
-///     0 => vst.answer(Comp_PROVEN, call)
-///     1 => vst.answer(Gate_PROVEN, call)
+///     0 => vst.answer(Comp_FUZZED, call)
+///     1 => vst.answer(Gate_FUZZED, call)
 ///     _ => 0
 /// }
 /// ```
-pub fn answer<T: Plugin<P> + Prove + std.Portable + std.Storable, P: Params + std.Portable + std.Storable>(proven: Proven<T, P>, call: Call) -> u64 {
+pub fn answer<T: Plugin<P> + Fuzz + std.Portable + std.Storable, P: Params + std.Portable + std.Storable>(fuzzed: Fuzzed<T, P>, call: Call) -> u64 {
     if call.op == OP_DESCRIBE {
-        return std.hot.box_new_shared<Described>(Described { info: Plugin.info<T>(), specs: Params.specs<P>(), first: first_kept<T, P>(), presets: ready_presets<T, P>(), caveat: proven.caveat() })
+        return std.hot.box_new_shared<Described>(Described { info: Plugin.info<T>(), specs: Params.specs<P>(), first: first_kept<T, P>(), presets: ready_presets<T, P>(), caveat: fuzzed.caveat() })
     }
     if call.op == OP_START {
         let normal = std.hot.box_into_inner<Vec<f64>>(call.a)
@@ -106,7 +106,7 @@ pub fn answer<T: Plugin<P> + Prove + std.Portable + std.Storable, P: Params + st
 
 /// Plays a moment of silence, to see what the meters say. An editor can be open before the host
 /// plays anything, and a meter in decibels at 0 would look full.
-priv fn resting<T: Plugin<P> + Prove, P: Params>() -> Vec<f32> {
+priv fn resting<T: Plugin<P> + Fuzz, P: Params>() -> Vec<f32> {
     let setup = Setup { rate: 48000.0, max_frames: 64, channels: 2 }
     let specs = Params.specs<P>()
     let e = Engine.start<T, P>(setup, [s.normal(s.default) for s in specs])
@@ -115,7 +115,7 @@ priv fn resting<T: Plugin<P> + Prove, P: Params>() -> Vec<f32> {
     [x for x in s.meters()]
 }
 
-priv fn run_boxed<T: Plugin<P> + Prove + std.Portable + std.Storable, P: Params + std.Portable + std.Storable>(engine: u64, stage: u64, frames: u64) -> u64 {
+priv fn run_boxed<T: Plugin<P> + Fuzz + std.Portable + std.Storable, P: Params + std.Portable + std.Storable>(engine: u64, stage: u64, frames: u64) -> u64 {
     let .Claimed(pair) = move std.hot.try_box_lease<Box<Engine<T, P>>>(engine, std.hot.box_key<Box<Engine<T, P>>>()) else { return 0 }
     let (el, e) = move pair
     match move std.hot.try_box_lease<Box<Stage>>(stage, std.hot.box_key<Box<Stage>>()) {

@@ -57,12 +57,12 @@ pub fn Stage.sounding(move s: Stage, move sounds: Vec<Sound>) -> Stage {
     move s
 }
 /// What the plugin makes of `file` for a slot, with these normalized parameter values and kept numbers.
-pub fn prepared<T: Plugin<P> + Prove, P: Params>(setup: Setup, slot: u64, normal: [f64], kept: [f32], move file: Option<Sound>) -> Sound {
+pub fn prepared<T: Plugin<P> + Fuzz, P: Params>(setup: Setup, slot: u64, normal: [f64], kept: [f32], move file: Option<Sound>) -> Sound {
     let specs = Params.specs<P>()
     Plugin.prepare<T>(setup, slot, Params.load<P>([specs[i].plain(normal[i]) for i in 0..specs.len()]), kept, move file)
 }
 /// The same for every slot, with no files, and with what it keeps at first.
-pub fn first_sounds<T: Plugin<P> + Prove, P: Params>(setup: Setup, normal: [f64]) -> Vec<Sound> {
+pub fn first_sounds<T: Plugin<P> + Fuzz, P: Params>(setup: Setup, normal: [f64]) -> Vec<Sound> {
     let kept = first_kept<T, P>()
     [prepared<T, P>(setup, slot, normal, kept, .None) for slot in 0..std.num.min(Plugin.info<T>().sounds, MOST_SOUNDS)]
 }

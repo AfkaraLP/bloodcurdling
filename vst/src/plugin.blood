@@ -66,7 +66,7 @@ pub fn Tail.frames(t: Tail, rate: f32) -> u32 {
 /// A plugin: an effect or an instrument whose parameters are the struct `P`.
 ///
 /// Blood keeps trait functions pure, so none of these can open a file, take a lock, read a clock
-/// or call C: there is nothing to declare it with. `@derive(vst.Prove)` proves the rest while
+/// or call C: there is nothing to declare it with. `@derive(vst.Fuzz)` proves the rest while
 /// building: that [[Plugin.event]] and [[Plugin.process]] never allocate, trap or make a sound
 /// that isn't a number.
 ///

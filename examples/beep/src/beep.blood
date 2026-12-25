@@ -29,7 +29,7 @@ impl vst.Voice for Tone {
     fn is_idle(voice: Self, lane: u64) -> bool { voice.env.is_idle() }
 }
 
-@derive(vst.Prove)
+@derive(vst.Fuzz)
 pub struct Beep { params: Params, voices: vst.Voices<Tone> }
 
 impl vst.Plugin<Params> for Beep {

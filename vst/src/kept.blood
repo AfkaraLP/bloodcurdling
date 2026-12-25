@@ -34,7 +34,7 @@ pub fn Kept.limit(k: Kept, x: f32) -> f32 { if x >= k.low { if x <= k.high { x }
 pub fn Kept.rest(k: Kept) -> f32 { (0.0f32).max(k.low).min(k.high) }
 
 /// What a plugin keeps when nothing has changed it.
-pub fn first_kept<T: Plugin<P> + Prove, P: Params>() -> Vec<f32> {
+pub fn first_kept<T: Plugin<P> + Fuzz, P: Params>() -> Vec<f32> {
     let k = Plugin.info<T>().keeps
     [k.limit(Plugin.kept_at_first<T>(i)) for i in 0..std.num.min(k.count, MOST_KEPT)]
 }
