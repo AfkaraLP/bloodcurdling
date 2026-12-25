@@ -1,0 +1,11 @@
+namespace tremolo
+
+test "it goes all the way down, and comes back" {
+    let r = vst.Rehearsal.new<Tremolo, Params>(48000.0, 1)
+    r.set(Params.Id.Depth, 1.0)
+    // An eighth at 120 is a quarter of a second.
+    let out = r.play(24000) { _, _ => 1.0 }
+    let (low, high): (f32, f32) = (1.0, 0.0)
+    for x in out[0] { low = low.min(x); high = high.max(x) }
+    assert low < 0.01 && high > 0.99
+}

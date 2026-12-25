@@ -1,0 +1,11 @@
+namespace echo
+
+test "a click comes back a dotted eighth later" {
+    let r = vst.Rehearsal.new<Echo, Params>(48000.0, 1)
+    r.set(Params.Id.Mix, 1.0)
+    let out = r.play(24000) { frame, _ => if frame == 0 { 1.0 } else { 0.0 } }
+    // At 120, that's 0.375 s: 18000 frames.
+    let late = [out[0][i] for i in 17_950..18_050]
+    let early = [out[0][i] for i in 1..17_950]
+    assert vst.peak(late) > 0.9 && vst.peak(early) < 0.001
+}

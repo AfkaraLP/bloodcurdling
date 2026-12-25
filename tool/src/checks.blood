@@ -25,7 +25,7 @@ priv fn Desk.too_much(d: Desk, name: str, memory: bool, native: Verdict) -> str 
     "$name is refused, though nothing went wrong when it was played natively: $what.\nLeave playing it to the native run, which `mise run check`, `build` and `install` always do:\n    @derive(vst.Fuzz)\n    @vst.Fuzz(huge: true)\nThe compiler still proves the types and effects.$less"
 }
 
-pub enum Job { Check, Test, Build, Export(Vec<Abroad>) }
+pub enum Job { Check, CheckAlone, Test, Build, Export(Vec<Abroad>) }
 /// What came of one plugin.
 pub struct Report { pub ok: bool, pub text: str }
 
@@ -49,17 +49,23 @@ priv fn Queue.take(mut s: Queue, i: u64, r: Report) needs { std.sys.Stdio } {
     }
 }
 priv fn Desk.work_on(d: Desk, name: str, job: Job) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
-    match job { .Check => d.check_one(name)?, .Test => d.test_one(name)?, .Build => d.build_one(name)?, .Export(others) => d.export_one(name, others)? }
+    match job { .Check => d.check_one(name, false)?, .CheckAlone => d.check_one(name, true)?, .Test => d.test_one(name)?, .Build => d.build_one(name)?, .Export(others) => d.export_one(name, others)? }
 }
 
-/// The compiler's share of the fuzzing, and the long native run at the same time.
-priv fn Desk.fuzzed(d: Desk, name: str, args: Vec<str>) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
-    let (native, said) = all { d.why(name)?, d.compiled(name, args, "")? }
+/// The compiler's share of the fuzzing, with the plugin's tests if it has nothing against it, and the long native run at the same time.
+priv fn Desk.fuzzed(d: Desk, name: str, args: Vec<str>, tested: bool) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
+    let (native, (said, tests)) = all { d.why(name)?, d.compiled_and(name, args, tested)? }
     if !said.is_empty() { return Report { ok: false, text: d.explain(name, said, native)? } }
     if native.wrong { return Report { ok: false, text: "$name is refused: it compiles, but goes wrong when played for longer.\n${native.text}" } }
-    let lines = [l.clone() for l in native.text.lines() if l != "Every fact holds."]
+    if !tests.ok { return tests }
+    let lines: Vec<str> = if tested { [tests.text.clone()] } else { [] }
+    for l in native.text.lines() { if l != "Every fact holds." { lines.push(l.clone()) } }
     for l in d.forgotten(name)? { lines.push(l.clone()) }
     Report { ok: true, text: std.text.join(lines, "\n") }
+}
+priv fn Desk.compiled_and(d: Desk, name: str, args: Vec<str>, tested: bool) -> (str, Report) needs { World } fails { Stop } {
+    let said = d.compiled(name, args, "")?
+    (said.clone(), if tested && said.is_empty() { d.test_one(name)? } else { Report { ok: true, text: "" } })
 }
 /// Runs the compiler on one plugin, with `options` for clang. What it refuses is the result.
 pub fn Desk.compiled(d: Desk, name: str, args: Vec<str>, options: str) -> str needs { World } fails { Stop } {
@@ -81,6 +87,9 @@ priv fn Desk.forgotten(d: Desk, name: str) -> Vec<str> needs { std.sys.Fs } fail
         (r"\.Controller\b", r"controllers:\s*true", "controllers: true", "`.Controller` never arrives")
         (r"\bio\.(?:sound|prepare)\(|\bfn prepare\(|\bui\.file\(", r"sounds:\s*\w+", "sounds: 1", "there is no slot for a sound")
     ] { if has(used, code) && !has(wanted, code) { out.push("Worth a look: $what unless `info` says `$say`") } }
+    for (at, text) in d.sources(name)? {
+        if has(r"(?m)^test ", text) && has(r"\bimpl vst\.Plugin\b", text) { out.push("Worth a look: the tests in ${leaf(at)} make every run ten seconds longer, as they sit beside the plugin. In a file of their own, src/tests.blood, they don't") }
+    }
     let own = d.id_of(name)?
     if !own.is_empty() {
         let same: Vec<str> = []
@@ -90,12 +99,19 @@ priv fn Desk.forgotten(d: Desk, name: str) -> Vec<str> needs { std.sys.Fs } fail
     out
 }
 
-pub fn Desk.check(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } { d.each(names, .Check)? }
-priv fn Desk.check_one(d: Desk, name: str) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
-    let r = d.fuzzed(name, ["check", d.home(name)])?
+pub fn Desk.check(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } { d.each(names, if names.len() == 1 { .CheckAlone } else { .Check })? }
+/// Everything there is to know after an edit, at once. What it costs can only be measured while nothing else runs.
+priv fn Desk.check_one(d: Desk, name: str, alone: bool) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
+    let r = d.fuzzed(name, ["check", d.home(name)], true)?
     if !r.ok { return r }
     let who = if d.says(name, "huge")? { "the long native run found nothing wrong. The compiler proved its types and effects, and didn't play it (`huge: true`)" } else { "neither the compiler nor the long native run found anything wrong" }
-    Report { ok: true, text: "$name: $who.\n${r.text}".trim_end() }
+    let lines: Vec<str> = ["$name: $who.", r.text.clone()]
+    if alone {
+        let picture = "${d.work}/build/${title(name)}.png"
+        make_folder(above(picture))?
+        for l in d.shown_and_timed(name, picture)?.trim().lines() { lines.push(l.clone()) }
+    }
+    Report { ok: true, text: std.text.join(lines, "\n") }
 }
 
 /// The compiler repeats what's wrong for every test that needs it.
@@ -112,13 +128,13 @@ priv fn once(text: str) -> str {
 }
 priv fn passed(text: str) -> u64 { if find(r"passed=(\d+)", text) is .Some(m) { number(m.groups[1]) } else { 0 } }
 
-/// Plugins' own tests, in the copy without the fuzzing so that they start sooner.
+/// Plugins' own tests, in the copy that `check` uses while the other one is busy.
 pub fn Desk.test(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } { d.each(names, .Test)? }
 priv fn Desk.test_one(d: Desk, name: str) -> Report needs { World } fails { Stop } {
     let own: u64 = 0
     for (_, text) in d.sources(name)? { own += find_all(r#"(?m)^test ""#, text).len() }
     if own == 0 { return Report { ok: true, text: "$name: has no tests" } }
-    let at = d.copy_of(name, .Draft)?
+    let at = d.copy_of(name, .Fuzz)?
     // Its folder, as a bare name could also mean a function, such as `gain`.
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
@@ -152,7 +168,7 @@ pub fn Desk.build_one(d: Desk, name: str) -> Report needs { World, std.tasks.Tas
     let out = "$bundle/${inside(name, here())}"
     let fresh = "${swap(r"\.(so|vst3)$", out, "")}.new"
     make_folder(above(out))?
-    let r = d.fuzzed(name, ["build", name.clone(), "--emit", "cdylib", "-o", fresh.clone()])?
+    let r = d.fuzzed(name, ["build", name.clone(), "--emit", "cdylib", "-o", fresh.clone()], false)?
     if !r.ok { return r }
     put(fresh, out)?
     d.finish(bundle)?

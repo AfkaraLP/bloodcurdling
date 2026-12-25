@@ -2,7 +2,7 @@
 
 Making a plugin takes two reads: `GUIDE.md`, all of it, and then `mise run api dsp`, `mise run api panel` and `mise run api vst`, which list every function with its signature. There is no need to open the sources.
 
-Then `mise run new my_plugin` (or `new my_synth instrument`), `check` after every edit, and `test`, `look my_plugin build/out.png` and `speed` when it plays.
+Then `mise run new my_plugin` (or `new my_synth instrument`), and `mise run check my_plugin` after every edit. In one go that is types, fuzzing, its tests, a picture in `build/MyPlugin.png` and what it costs. `look`, `speed` and `profile` are for other settings and details.
 
 - The plugin goes into `plugins/NAME/src/`. `build/` is ignored by git, so it's the place for sounds and pictures.
 - `mise run render` writes a file. `mise run listen` plays out loud, so ask first.

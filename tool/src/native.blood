@@ -31,6 +31,16 @@ pub fn Desk.tool(d: Desk, name: str, command: str, args: [str]) needs { World } 
     let r = d.go(d.plainly(d.fresh_tool(at, name)?, all), at, .Out)?
     if !r.is_fine() { fail Stop { text: r.stderr.trim() } }
 }
+/// Draws its window, and says what it costs.
+pub fn Desk.shown_and_timed(d: Desk, name: str, picture: str) -> str needs { World } fails { Stop } {
+    let at = d.copy_of(name, .Draft)?
+    let mine = lock(at)?
+    defer std.sys.Fs.close_quiet(move mine)
+    let program = d.fresh_tool(at, name)?
+    let look = d.go(d.plainly(program, ["look", picture.clone()]), at, .Nothing)?
+    let cost = d.go(d.plainly(program, ["cost"]), at, .Nothing)?
+    "${look.stdout.trim()}\n${cost.stdout.trim()}\n${look.stderr}${cost.stderr}"
+}
 /// Where a plugin's time goes, or its window's.
 pub fn Desk.profile_of(d: Desk, name: str, args: [str]) needs { World } fails { Stop } {
     let at = d.copy_of(name, .Draft)?
@@ -41,7 +51,7 @@ pub fn Desk.profile_of(d: Desk, name: str, args: [str]) needs { World } fails { 
     defer std.sys.Fs.close_quiet(move mine)
     let program = d.fresh_tool(at, name)?
     let start = d.watched(.Samples, at, program, all)?
-    let samples = "$at/.blood/samples"
+    let samples = "$at/.made/samples"
     let r = d.go(start, at, .Out)?
     if !r.is_fine() { fail Stop { text: r.stderr.trim() } }
     // Once is a few hundred samples, which is too few to compare lines by.
@@ -56,28 +66,63 @@ pub fn Desk.profile_of(d: Desk, name: str, args: [str]) needs { World } fails { 
 
 /// How the long run went: whether something is wrong, and what.
 pub struct Verdict { pub wrong: bool, pub text: str }
-pub fn Desk.why(d: Desk, name: str) -> Verdict needs { World } fails { Stop } {
+/// The long run in seven parts: three in stereo, three in mono, and the rest. See `why` in `studio`.
+priv const PARTS: u64 = 7
+/// The one that takes the longest first.
+priv const ORDER: [u64; 7] = [4, 3, 0, 1, 2, 5, 6]
+pub fn Desk.why(d: Desk, name: str) -> Verdict needs { World, std.tasks.Tasks } fails { Stop } {
     let at = d.copy_of(name, .Draft)?
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
     let program = try { d.fresh_tool(at, name)? } catch { Stop { text, .. } => return Verdict { wrong: true, text } }
-    let r = d.go(d.plainly(program, ["why"]), at, .Nothing)?
-    if r.stderr.contains("blood trap:") {
+    let done = std.tasks.for_n_bounded(PARTS, 4) { i => let k = ORDER[i]; try { d.go(d.plainly(program, ["why", "$k"]), at, .Nothing)? } catch { Stop { text, .. } => Ran { code: 2, stdout: "", stderr: text } } }
+    let ran: Vec<Ran> = []
+    for k in 0..PARTS { for i in 0..PARTS { if ORDER[i] == k { ran.push(done[i].clone()) } } }
+    for k in 0..PARTS {
+        // A trap is the one thing to say.
+        if ran[k].code >= 0 && ran[k].code < 2 && !ran[k].stderr.contains("blood trap:") { continue }
+        let r = ran[k].clone()
         // Optimizing merges the places a program can stop at. So once more without.
         let (slow, built) = d.compile_tool(at, name, true)?
-        program = slow
-        if built.is_fine() { r = d.go(if linux() { d.plainly(program, ["why"]) } else { d.watched(.Nan, at, program, ["why"])? }, at, .Nothing)? }
+        if built.is_fine() && r.stderr.contains("blood trap:") {
+            r = d.go(if linux() { d.plainly(slow, ["why", "$k"]) } else { d.watched(.Nan, at, slow, ["why", "$k"])? }, at, .Nothing)?
+            program = slow
+        }
+        return d.verdict(r, program)?
     }
-    if find(r"(?m)^SOUND_IS_FINITE: frame (\d+).*\n  in (stereo|mono)", r.stdout) is .Some(m) {
-        // Optimizing moves lines into each other.
-        let (slow, built) = d.compile_tool(at, name, true)?
-        let exact = if built.is_fine() { slow } else { program.clone() }
-        let h = d.go(d.watched(.Nan, at, exact, ["why", if m.groups[2] == "mono" { "1" } else { "0" }, "${number(m.groups[1]) / 4800}"])?, at, .Nothing)?
-        if d.plugin_line(h.stderr, exact)? is .Some(line) {
-            r.stdout = r.stdout.replace(m.groups[0], "${m.groups[0].lines()[0]}\n  the first thing in there that makes no number is ${at_word()} $line:  ${d.source(line)?}\n  in ${m.groups[2]}")
+    let bad = false
+    let said: Vec<str> = []
+    for k in 0..PARTS {
+        if ran[k].code != 0 { bad = true }
+        let text = ran[k].stdout.clone()
+        if find(r"(?m)^SOUND_IS_FINITE: frame (\d+).*", text) is .Some(m) && !said.any({ s => s.contains("SOUND_IS_FINITE") }) {
+            // Optimizing moves lines into each other.
+            let (slow, built) = d.compile_tool(at, name, true)?
+            let exact = if built.is_fine() { slow } else { program.clone() }
+            let h = d.go(d.watched(.Nan, at, exact, ["why", "$k", "${number(m.groups[1]) / 4800}"])?, at, .Nothing)?
+            if d.plugin_line(h.stderr, exact)? is .Some(line) {
+                text = text.replace(m.groups[0], "${m.groups[0]}\n  the first thing in there that makes no number is ${at_word()} $line:  ${d.source(line)?}")
+            }
+        }
+        said.push(move text)
+    }
+    let lines = once_each(said)
+    if !bad { lines.push("Every fact holds.") }
+    Verdict { wrong: bad, text: std.text.join(lines, "\n") }
+}
+/// What the parts found, without the cases they played. A fact that fails in several is told once.
+priv fn once_each(said: Vec<str>) -> Vec<str> {
+    let (told, out): (Set<str>, Vec<str>) = ([], [])
+    let shown = true
+    for text in said {
+        for l in text.lines() {
+            if l.starts_with("  from frame") || l.ends_with("kHz:") { continue }
+            // What belongs to a fact is below it, and set in.
+            if !l.starts_with(" ") { shown = if find("^([A-Z_]{8,}):", l) is .Some(m) { told.insert(m.groups[1].clone()) } else { true } }
+            if shown { out.push(l.clone()) }
         }
     }
-    d.verdict(r, program)?
+    out
 }
 
 /// What went wrong: the last settings tried, and where it stopped.
@@ -88,7 +133,7 @@ priv fn Desk.verdict(d: Desk, r: Ran, program: str) -> Verdict needs { World } f
         let said = swap(r"(?m)^slide .*\n", r.stderr, "").trim()
         return Verdict { wrong: true, text: if !said.is_empty() { said } else if r.code < 0 { "it was stopped by signal ${-r.code}" } else { "it ended with ${r.code}" } }
     }
-    Verdict { wrong: r.code != 0, text: std.text.join([l.clone() for l in lines if !l.starts_with("  from frame") && !l.ends_with("kHz:")], "\n") }
+    Verdict { wrong: r.code != 0, text: std.text.join(once_each([r.stdout.clone()]), "\n") }
 }
 priv fn Desk.trapped(d: Desk, r: Ran, lines: Vec<str>, kind: str, rest: str, program: str) -> str needs { World } fails { Stop } {
     let (place, detail) = if find(r"^(?: in \S+)?(?: at (\S+:\d+))?(?: \(expr \d+\))?(?:: (.*))?$", rest) is .Some(m) { (m.groups[1].clone(), m.groups[2].clone()) } else { ("", rest.trim()) }
@@ -138,4 +183,9 @@ priv fn Desk.play(d: Desk, file: str) needs { World } fails { Stop } {
     let players: Vec<str> = if mac() { ["afplay"] } else { ["pw-play", "paplay", "aplay"] }
     for p in players { if d.which(p) is .Some(_) { return d.must(p, [file.clone()])? } }
     fail Stop { text: "there's nothing here to play it with: install PipeWire's `pw-play`. `mise run render` makes a file instead" }
+}
+
+test "parts of the long run in one" {
+    let said = once_each(["mono, 192 kHz:\n  from frame 0: all\nSOUND_IS_FINITE: a\n  in stereo", "SOUND_IS_FINITE: b\n  in mono\nWorth a look: c"])
+    assert std.text.join(said, "|") == "SOUND_IS_FINITE: a|  in stereo|Worth a look: c"
 }

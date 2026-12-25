@@ -27,10 +27,14 @@ pub fn run<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>() -> u8 n
     if args.len() == 0 { say("What should it do? why, params, speed, render or look"); return 2 }
     let rest = [args[i].clone() for i in 1..args.len()]
     try {
-        if args[0] == "why" && rest.len() == 2 { hunt<T, P>(rest[0] == "1", std.num.parse_u64(rest[1]) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }); return 0 }
-        if args[0] == "why" { return why<T, P>() }
+        if args[0] == "why" {
+            let numbers = [std.num.parse_u64(r) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } for r in rest]
+            if numbers.len() == 2 { hunt<T, P>(numbers[0], numbers[1]); return 0 }
+            return why<T, P>(if numbers.len() > 0 { numbers[0] } else { 0 })
+        }
         if args[0] == "params" { params<T, P>() }
         else if args[0] == "speed" { speed<T, P, F>(rest)? }
+        else if args[0] == "cost" { cost<T, P, F>()? }
         else if args[0] == "draw" {
             let asked = read_args<T, P>(rest, true)?
             say("${drawing<T, P, F>(asked, world_of<T, P>(asked)?).0} ms")
@@ -200,12 +204,12 @@ priv fn pad(text: str, width: u64) -> str {
 
 // Listening for trouble.
 
-priv fn why<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>() -> u8 needs { std.sys.Stdio } {
-    let seen: Vec<vst.Verdict> = []
+priv fn why<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(part: u64) -> u8 needs { std.sys.Stdio } {
     let wrong = false
-    for (rate, channels, name) in [(48000.0f32, 2u64, "stereo, 48 kHz"), (192000.0, 1, "mono, 192 kHz")] {
+    if part < 6 {
+        let name = if part < 3 { "stereo, 48 kHz" } else { "mono, 192 kHz" }
         say("$name:")
-        if listen<T, P>(rate, channels, name, mut seen) { wrong = true }
+        return if listen<T, P>(part, name) { 1 } else { 0 }
     }
     for s in vst.Params.specs<P>() {
         if !vst.round_trips(s) {
@@ -217,22 +221,25 @@ priv fn why<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>() -> u8 needs { std.sys.
     warn_late<T, P>()
     warn_tail<T, P>()
     warn_hung<T, P>()
-    if wrong || seen.len() > 0 { 1 } else { say("Every fact holds."); 0 }
+    if wrong { 1 } else { 0 }
 }
 
 /// Plays up to case `index` again, and has the processor stop at the first thing in it that makes no
 /// number. `scripts/first_nan.c` says where.
-priv fn hunt<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(mono: bool, index: u64) needs { vst.vst3.Floats } {
-    let t = vst.Trial.new<T, P>(if mono { vst.thorough(192000.0, 1) } else { vst.thorough(48000.0, 2) })
+priv fn hunt<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(part: u64, index: u64) needs { vst.vst3.Floats } {
+    let t = vst.Trial.new<T, P>(plan_of(part))
     while t.case() <= index {
         if t.case() == index { vst.vst3.stop_at_nonsense() }
         if !t.step({ _ => }) { return }
     }
 }
 
-/// Plays [[vst.thorough]]. Returns whether the sound ran away.
-priv fn listen<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(rate: f32, channels: u64, name: str, mut seen: Vec<vst.Verdict>) -> bool needs { std.sys.Stdio } {
-    let plan = vst.thorough(rate, channels)
+priv fn plan_of(part: u64) -> vst.Plan { if part < 3 { vst.thorough(48000.0, 2, part) } else { vst.thorough(192000.0, 1, part - 3) } }
+/// Plays a part of [[vst.thorough]]. Returns whether something was wrong.
+priv fn listen<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(part: u64, name: str) -> bool needs { std.sys.Stdio } {
+    let plan = plan_of(part)
+    let rate = plan.setup.rate
+    let seen: Vec<vst.Verdict> = []
     let t = vst.Trial.new<T, P>(plan)
     let peaks: Vec<f32> = []
     let seamless = vst.Fuzz.is_seamless<T>()
@@ -285,7 +292,7 @@ priv fn listen<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(rate: f32, channels: 
             }
         }
     }
-    false
+    seen.len() > 0
 }
 /// What to look at when two ways of cutting blocks differ.
 priv fn say_why(before: (Option<(vst.Event, u64)>, u64)) needs { std.sys.Stdio } {
@@ -573,6 +580,15 @@ priv fn speed<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: 
     say("silence: $usual % of one core")
     let (drawn, slowest, often) = drawing<T, P, F>(asked, world)
     say("drawing the window at normal pixel density while it plays${if asked.mouse.is_empty() { "" } else { " and the mouse drags" }}: $drawn ms, the slowest $slowest ms, up to $often times a second")
+}
+/// The two numbers that matter most, for `check`.
+priv fn cost<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>() needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let instrument = vst.Plugin.info<T>().role == .Instrument
+    let plays = instrument || vst.Plugin.info<T>().takes_notes
+    let asked = read_args<T, P>([], plays)?
+    let world = world_of<T, P>(asked)?
+    let (usual, _, worst) = timed<T, P>(64, asked, world, instrument, if plays { [48, 55, 60, 63, 67, 70, 74, 79] } else { [] }, true, true)
+    say("cost: ${if instrument { "8 notes" } else { "sound" }} $usual % of one core in blocks of 64, the slowest $worst % of its time. The window ${drawing<T, P, F>(asked, world).0} ms a drawing")
 }
 /// The middle one and the slowest of 100 drawings in milliseconds, a sixtieth of a second of sound apart, so
 /// that the meters move as they do in a host.

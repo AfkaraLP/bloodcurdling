@@ -33,15 +33,15 @@ jobs:
       - name: Blood, on Linux and macOS
         if: runner.os != 'Windows'
         run: |
-          curl -fsSL --retry 5 --retry-all-errors -O https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
-          sh install.sh --version 0.0.22
+          curl -fsSL --retry 5 --retry-all-errors -O https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh
+          sh install.sh --version 0.0.23
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Blood, on Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Invoke-WebRequest -MaximumRetryCount 5 -RetryIntervalSec 3 https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.ps1 -OutFile install.ps1
-          ./install.ps1 -Version 0.0.22
+          Invoke-WebRequest -MaximumRetryCount 5 -RetryIntervalSec 3 https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.ps1 -OutFile install.ps1
+          ./install.ps1 -Version 0.0.23
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
       - uses: jdx/mise-action@v3
         if: runner.os != 'Windows'

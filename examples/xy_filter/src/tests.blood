@@ -1,0 +1,9 @@
+namespace xy_filter
+
+test "the dot follows the mouse" {
+    let w = panel.Rehearsal.new<Face, XyFilter, Params>()
+    w.press(210.0, 150.0)
+    w.drag_to(408.0, 12.0)
+    w.release()
+    assert w.value(Params.Id.Cutoff) > 15_000.0 && w.value(Params.Id.Resonance) > 0.99
+}

@@ -74,7 +74,7 @@
 
 ## 🔪 YOUR FIRST VICTIM
 
-**You will need** a haunted house, [mise](https://mise.jdx.dev), and the Blood compiler, version 0.0.22. Three kinds of house will do:
+**You will need** a haunted house, [mise](https://mise.jdx.dev), and the Blood compiler, version 0.0.23. Three kinds of house will do:
 
 - 🐧 **Linux**, x86-64. Nothing else.
 - 🍎 **macOS 15 or newer**, Apple silicon. And Xcode's command line tools: `xcode-select --install`
@@ -85,7 +85,7 @@ On Linux and macOS, summon the compiler like this:
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
 less install.sh                    # never invite a stranger in without looking
-sh install.sh --version 0.0.22
+sh install.sh --version 0.0.23
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
@@ -94,7 +94,7 @@ On Windows, like this, in PowerShell 7:
 ```powershell
 irm https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile install.ps1
 Get-Content install.ps1            # strangers knock here too
-pwsh -File install.ps1 -Version 0.0.22
+pwsh -File install.ps1 -Version 0.0.23
 $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:PATH"
 ```
 
@@ -114,7 +114,7 @@ No DAW needed: `listen` plays through whatever your system has (on Linux, PipeWi
 
 ```sh
 mise run new tape_echo             # or: mise run new my_synth instrument
-mise run check tape_echo           # types, fuzzing, torture
+mise run check tape_echo           # types, fuzzing, torture, tests, a portrait
 mise run listen tape_echo song.wav # hear it scream
 mise run install tape_echo         # bury it where hosts dig
 mise run export tape_echo          # one coffin for Linux, macOS and Windows, nailed shut on any of them

@@ -1,0 +1,21 @@
+namespace gain
+
+test "6 dB is about twice as loud" {
+    let r = vst.Rehearsal.new<Gain, Params>(48000.0, 2)
+    r.set(Params.Id.Level, 6.0)
+    let _ = r.play(4800) { _, _ => 0.25 }
+    let out = r.play(480) { _, _ => 0.25 }
+    assert (vst.peak(out[0]) - 0.499).abs() < 0.001
+}
+
+test "turning the knob all the way doesn't click" {
+    let r = vst.Rehearsal.new<Gain, Params>(48000.0, 2)
+    let _ = r.play(480) { _, _ => 0.5 }
+    r.set(Params.Id.Level, -60.0)
+    let out = r.play(4800) { _, _ => 0.5 }
+    for channel in out {
+        let last: f32 = 0.5
+        for x in channel { assert (x - last).abs() < 0.002; last = x }
+        assert last < 0.001
+    }
+}

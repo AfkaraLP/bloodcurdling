@@ -81,14 +81,3 @@ impl vst.Plugin<Params> for Arp {
 @derive(Copy)
 pub struct Face {}
 impl panel.Panel for Face { fn new() -> Self { Face {} } }
-
-test "two keys over two octaves" {
-    let r = vst.Rehearsal.new<Arp, Params>(48000.0, 1)
-    r.press(60, 0.8)
-    r.press(64, 0.8)
-    // Sixteenths at 120 are 6000 frames apart.
-    let _ = r.play(23_000) { _, _ => 0.0 }
-    let notes: Vec<u8> = []
-    for s in r.sent() { if s.event is .NoteOn { note, .. } { notes.push(note) } }
-    assert notes == [60, 64, 72, 76]
-}

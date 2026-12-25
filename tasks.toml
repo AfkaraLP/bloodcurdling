@@ -13,9 +13,10 @@ run = '''
 echo "Compiling the tool behind these commands..." >&2
 own="$(dirname "$(dirname "$(readlink -f "$(command -v clang)")")")/x86_64-conda-linux-gnu/sysroot"
 if [ -d "$own" ] && [ -z "$CCC_OVERRIDE_OPTIONS" ]; then export CCC_OVERRIDE_OPTIONS="# +--sysroot=$own"; fi
+rm -f ../.cache/bin/bloodcurdling  # or it stays old if it comes out the same
 blood pkg fetch && blood build tool.main --dev -o ../.cache/bin/bloodcurdling
 '''
-run_windows = "echo Compiling the tool behind these commands... >&2 && blood pkg fetch && blood build tool.main --dev -o ../.cache/bin/bloodcurdling.exe"
+run_windows = "echo Compiling the tool behind these commands... >&2 && (if exist ..\\.cache\\bin\\bloodcurdling.exe del ..\\.cache\\bin\\bloodcurdling.exe) && blood pkg fetch && blood build tool.main --dev -o ../.cache/bin/bloodcurdling.exe"
 
 [new]
 description = "Start a plugin: mise run new tape_echo [effect|instrument]"
@@ -26,7 +27,7 @@ description = "List every function of dsp, panel or vst, or show one part: mise 
 run = [{ task = "tool" }, "bloodcurdling api"]
 
 [check]
-description = "Typecheck and fuzz everything, or the plugins you name"
+description = "Typecheck, fuzz and test all plugins, or those you name. One alone is also drawn and measured"
 run = [{ task = "tool" }, "bloodcurdling check"]
 
 [test]

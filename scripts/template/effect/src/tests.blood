@@ -1,0 +1,7 @@
+/// In a file of their own, as the compiler takes ten seconds longer over tests beside what they test.
+namespace my_plugin
+
+test "silence stays silent" {
+    let r = vst.Rehearsal.new<MyPlugin, Params>(48000.0, 2)
+    assert vst.peak(r.play(4800) { _, _ => 0.0 }[0]) < 0.001
+}

@@ -23,7 +23,7 @@ pub fn Desk.plainly(d: Desk, program: str, args: [str]) -> Start needs { std.sys
 /// Compiles one of the C files in `scripts`, for the tools that look into a running program.
 priv fn Desk.helper(d: Desk, name: str, at: str) -> str needs { World } fails { Stop } {
     let from = "${d.root}/scripts"
-    let out = "$at/.blood/$name${if windows() { ".exe" } else if mac() { ".dylib" } else { ".so" }}"
+    let out = "$at/.made/$name${if windows() { ".exe" } else if mac() { ".dylib" } else { ".so" }}"
     let newest: i64 = 0
     for f in files(from) { if f.ends_with(".c") || f.ends_with(".h") { newest = std.num.max(newest, changed("$from/$f")) } }
     if !exists(out) || changed(out) < newest {
@@ -40,7 +40,7 @@ priv fn changed(path: str) -> i64 needs { std.sys.Fs } { if (try std.sys.Fs.stat
 pub enum Watch { Samples, Nan }
 /// Starts a tool that notes where it is, or where it first makes something that is no number.
 pub fn Desk.watched(d: Desk, what: Watch, at: str, program: str, args: [str]) -> Start needs { World } fails { Stop } {
-    let samples = "$at/.blood/samples"
+    let samples = "$at/.made/samples"
     if windows() {
         let all: Vec<str> = if what == .Samples { ["samples", samples, program.clone()] } else { ["nan", program.clone()] }
         for a in args { all.push(a.clone()) }
