@@ -8,17 +8,21 @@ pub struct Fft {
     /// The turns for each round, one after the other: 1 number, then 2, 4 and so on.
     priv cos: Vec<f32>
     priv sin: Vec<f32>
-    priv swap: Vec<u64>
+    /// Where each number goes: its place with the bits the other way round. From 64 numbers on, where each column of eight goes.
+    priv swap: Vec<u32>
+    priv re: Vec<f32>
+    priv im: Vec<f32>
 }
 
 pub fn Fft.new(size: u64) -> Fft requires size >= 2 && size & (size - 1) == 0 {
+    let columns = if size >= 64 { size / 8 } else { size }
     let bits: u64 = 0
-    while (1u64 << bits) < size { bits += 1 }
-    let swap: Vec<u64> = Vec.with_capacity(size)
-    for i in 0..size {
+    while (1u64 << bits) < columns { bits += 1 }
+    let swap: Vec<u32> = Vec.with_capacity(columns)
+    for i in 0..columns {
         let back: u64 = 0
         for b in 0..bits { if (i >> b) & 1 == 1 { back = back | (1u64 << (bits - 1 - b)) } }
-        swap.push(back)
+        swap.push(back.to_u32())
     }
     let cos: Vec<f32> = Vec.with_capacity(size)
     let sin: Vec<f32> = Vec.with_capacity(size)
@@ -31,67 +35,141 @@ pub fn Fft.new(size: u64) -> Fft requires size >= 2 && size & (size - 1) == 0 {
         }
         half *= 2
     }
-    Fft { size, cos: move cos, sin: move sin, swap: move swap }
+    Fft { size, cos: move cos, sin: move sin, swap: move swap, re: Vec.filled(size, 0.0), im: Vec.filled(size, 0.0) }
 }
 /// Turns samples into frequencies, in place: number `k` is `k * rate / size` hertz.
-pub fn Fft.forward(f: Fft, mut re: Vec<f32>, mut im: Vec<f32>) requires re.len() == f.size && im.len() == f.size { f.turn(mut re, mut im) }
+pub fn Fft.forward(mut f: Fft, mut re: Vec<f32>, mut im: Vec<f32>) requires re.len() == f.size && im.len() == f.size { f.turn(mut re, mut im) }
 /// Turns frequencies back into samples.
-pub fn Fft.backward(f: Fft, mut re: Vec<f32>, mut im: Vec<f32>) requires re.len() == f.size && im.len() == f.size {
+pub fn Fft.backward(mut f: Fft, mut re: Vec<f32>, mut im: Vec<f32>) requires re.len() == f.size && im.len() == f.size {
     // Going back is going forward with the two parts swapped.
     f.turn(mut im, mut re)
     let scale = 1.0 / f.size.to_f32()
     for i in 0..f.size { re[i] *= scale; im[i] *= scale }
 }
-priv fn Fft.turn(f: Fft, mut re: Vec<f32>, mut im: Vec<f32>) {
-    for i in 0..f.size {
-        let j = f.swap[i]
-        if j > i {
-            let (a, b) = (re[i], im[i])
-            re[i] = re[j]
-            im[i] = im[j]
-            re[j] = a
-            im[j] = b
+priv fn Fft.turn(mut f: Fft, mut re: Vec<f32>, mut im: Vec<f32>) {
+    std.mem.swap(mut f.re, mut re)
+    std.mem.swap(mut f.im, mut im)
+    for step in 0..f.steps() { f.step(step, mut re, mut im) }
+}
+/// How many times [[Fft.step]] has to be called.
+priv fn Fft.steps(f: Fft) -> u64 {
+    let (n, half): (u64, u64) = (1, f.first())
+    while half < f.size { half *= 2; n += 1 }
+    n
+}
+/// How long the pieces are that the first step leaves.
+@inline
+priv fn Fft.first(f: Fft) -> u64 { if f.size >= 64 { 8 } else { 1 } }
+/// Goes from what is in `f` to `re` and `im`, a round at a time.
+priv fn Fft.step(f: Fft, step: u64, mut re: Vec<f32>, mut im: Vec<f32>) requires re.len() == f.size && im.len() == f.size {
+    if step > 0 { f.round(f.first() << (step - 1), mut re, mut im) }
+    else if f.first() == 8 { f.eights(mut re, mut im) }
+    else { for i in 0..f.size { let j = f.swap[i].to_u64(); re[i] = f.re[j]; im[i] = f.im[j] } }
+}
+/// The first three rounds and the change of order at once, for eight columns at a time.
+priv fn Fft.eights(f: Fft, mut re: Vec<f32>, mut im: Vec<f32>) {
+    let far = f.size / 8
+    let from: u64 = 0
+    while from < far {
+        let (a, b) = (f.row(from), f.row(from + 4 * far))
+        let (c, d) = (f.row(from + 2 * far), f.row(from + 6 * far))
+        let (e, g) = (f.row(from + far), f.row(from + 5 * far))
+        let (h, i) = (f.row(from + 3 * far), f.row(from + 7 * far))
+        let (a, b, c, d) = four(a, b, c, d)
+        let (e, g, h, i) = four(e, g, h, i)
+        let half = dsp.wide.all(0.707_106_77)
+        // Turned by nothing, an eighth, a quarter and three eighths.
+        let g = Pair { re: (g.re + g.im) * half, im: (g.im - g.re) * half }
+        let h = Pair { re: h.im, im: dsp.wide.all(0.0) - h.re }
+        let i = Pair { re: (i.im - i.re) * half, im: dsp.wide.all(0.0) - (i.im + i.re) * half }
+        let xs = turned([a.re + e.re, b.re + g.re, c.re + h.re, d.re + i.re, a.re - e.re, b.re - g.re, c.re - h.re, d.re - i.re])
+        let ys = turned([a.im + e.im, b.im + g.im, c.im + h.im, d.im + i.im, a.im - e.im, b.im - g.im, c.im - h.im, d.im - i.im])
+        for lane in 0..8 {
+            let to = f.swap[from + lane].to_u64() * 8
+            store(xs[lane], mut re, to)
+            store(ys[lane], mut im, to)
         }
+        from += 8
     }
-    let half: u64 = 1
-    while half < f.size {
-        // Where this round's turns start.
-        let turns = half - 1
-        let at: u64 = 0
-        while at < f.size {
-            let k: u64 = 0
-            // Loading from eight numbers and not from the whole list makes no difference to the
-            // processor. But the compiler copies what `load_slice` and `store_slice` are given when it
-            // plays a plugin to prove it, and would run out of memory.
-            while k + 8 <= half {
-                let (c, s) = (std.simd.f32x8.load_slice(f.cos[turns + k..turns + k + 8], 0), std.simd.f32x8.load_slice(f.sin[turns + k..turns + k + 8], 0))
-                let (i, j) = (at + k, at + k + half)
-                let (ar, ai) = (std.simd.f32x8.load_slice(re[i..i + 8], 0), std.simd.f32x8.load_slice(im[i..i + 8], 0))
-                let (br, bi) = (std.simd.f32x8.load_slice(re[j..j + 8], 0), std.simd.f32x8.load_slice(im[j..j + 8], 0))
-                let x = br.fma(c, bi * s)
-                let y = bi * c - br * s
-                let (p, q) = ((ar + x).to_array(), (ai + y).to_array())
-                let (u, v) = ((ar - x).to_array(), (ai - y).to_array())
-                for m in 0..8 { re[i + m] = p[m] }
-                for m in 0..8 { im[i + m] = q[m] }
-                for m in 0..8 { re[j + m] = u[m] }
-                for m in 0..8 { im[j + m] = v[m] }
-                k += 8
-            }
-            while k < half {
-                let (c, s) = (f.cos[turns + k], f.sin[turns + k])
-                let (i, j) = (at + k, at + k + half)
-                let x = re[j] * c + im[j] * s
-                let y = im[j] * c - re[j] * s
-                re[j] = re[i] - x
-                im[j] = im[i] - y
-                re[i] += x
-                im[i] += y
-                k += 1
-            }
-            at += 2 * half
-        }
-        half *= 2
+}
+/// Eight complex numbers.
+@derive(Copy)
+priv struct Pair { re: simd<f32, 8>, im: simd<f32, 8> }
+@inline
+priv fn Fft.row(f: Fft, at: u64) -> Pair { Pair { re: load(f.re, at), im: load(f.im, at) } }
+/// Rows as columns. The compiler makes a single instruction of each of the functions below.
+@inline
+priv fn turned(r: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let (a, b, c, d) = (low(r[0], r[1]), high(r[0], r[1]), low(r[2], r[3]), high(r[2], r[3]))
+    let (e, f, g, h) = (low(r[4], r[5]), high(r[4], r[5]), low(r[6], r[7]), high(r[6], r[7]))
+    let (i, j, k, l) = (low_two(a, c), high_two(a, c), low_two(b, d), high_two(b, d))
+    let (m, n, o, p) = (low_two(e, g), high_two(e, g), low_two(f, h), high_two(f, h))
+    [low_four(i, m), low_four(j, n), low_four(k, o), low_four(l, p), high_four(i, m), high_four(j, n), high_four(k, o), high_four(l, p)]
+}
+@inline
+priv fn low(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { let (x, y) = (a.to_array(), b.to_array()); std.simd.f32x8.from_array([x[0], y[0], x[1], y[1], x[4], y[4], x[5], y[5]]) }
+@inline
+priv fn high(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { let (x, y) = (a.to_array(), b.to_array()); std.simd.f32x8.from_array([x[2], y[2], x[3], y[3], x[6], y[6], x[7], y[7]]) }
+@inline
+priv fn low_two(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { let (x, y) = (a.to_array(), b.to_array()); std.simd.f32x8.from_array([x[0], x[1], y[0], y[1], x[4], x[5], y[4], y[5]]) }
+@inline
+priv fn high_two(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { let (x, y) = (a.to_array(), b.to_array()); std.simd.f32x8.from_array([x[2], x[3], y[2], y[3], x[6], x[7], y[6], y[7]]) }
+@inline
+priv fn low_four(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { let (x, y) = (a.to_array(), b.to_array()); std.simd.f32x8.from_array([x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]]) }
+@inline
+priv fn high_four(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { let (x, y) = (a.to_array(), b.to_array()); std.simd.f32x8.from_array([x[4], x[5], x[6], x[7], y[4], y[5], y[6], y[7]]) }
+// Loading from eight numbers and not from the whole list makes no difference to the processor. But the compiler copies what
+// `load_slice` is given when it plays a plugin to prove it, and would run out of memory.
+@inline
+priv fn load(xs: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(xs[at..at + 8], 0) }
+@inline
+priv fn store(x: simd<f32, 8>, mut xs: Vec<f32>, at: u64) {
+    let to = xs.items.slice_mut(at, at + 8)
+    std.simd.f32x8.store_slice(x, mut to, 0)
+}
+/// The other way round.
+@inline
+priv fn flipped(a: simd<f32, 8>) -> simd<f32, 8> { let x = a.to_array(); std.simd.f32x8.from_array([x[7], x[6], x[5], x[4], x[3], x[2], x[1], x[0]]) }
+/// Two rounds of four.
+@inline
+priv fn four(a: Pair, b: Pair, c: Pair, d: Pair) -> (Pair, Pair, Pair, Pair) {
+    let (p, q) = (Pair { re: a.re + b.re, im: a.im + b.im }, Pair { re: a.re - b.re, im: a.im - b.im })
+    let (r, s) = (Pair { re: c.re + d.re, im: c.im + d.im }, Pair { re: c.im - d.im, im: d.re - c.re })
+    (Pair { re: p.re + r.re, im: p.im + r.im }, Pair { re: q.re + s.re, im: q.im + s.im }, Pair { re: p.re - r.re, im: p.im - r.im }, Pair { re: q.re - s.re, im: q.im - s.im })
+}
+/// Joins the pieces of `half` numbers in pairs.
+priv fn Fft.round(f: Fft, half: u64, mut re: Vec<f32>, mut im: Vec<f32>) {
+    let (cos, sin) = (f.cos[half - 1..2 * half - 1], f.sin[half - 1..2 * half - 1])
+    let at: u64 = 0
+    while at < f.size {
+        join(cos, sin, mut re.items.slice_mut(at, at + 2 * half), mut im.items.slice_mut(at, at + 2 * half))
+        at += 2 * half
+    }
+}
+@inline
+priv fn join(cos: [f32], sin: [f32], mut re: [f32], mut im: [f32]) requires sin.len() == cos.len() && re.len() == 2 * cos.len() && im.len() == 2 * cos.len() {
+    let half = cos.len()
+    let k: u64 = 0
+    while k + 8 <= half {
+        let j = k + half
+        let (c, s) = (load(cos, k), load(sin, k))
+        let (ar, ai) = (load(re, k), load(im, k))
+        let (br, bi) = (load(re, j), load(im, j))
+        let (x, y) = (br.fma(c, bi * s), bi * c - br * s)
+        std.simd.f32x8.store_slice(ar + x, mut re, k)
+        std.simd.f32x8.store_slice(ai + y, mut im, k)
+        std.simd.f32x8.store_slice(ar - x, mut re, j)
+        std.simd.f32x8.store_slice(ai - y, mut im, j)
+        k += 8
+    }
+    while k < half {
+        let j = k + half
+        let (x, y) = (re[j] * cos[k] + im[j] * sin[k], im[j] * cos[k] - re[j] * sin[k])
+        re[j] = re[k] - x
+        im[j] = im[k] - y
+        re[k] += x
+        im[k] += y
+        k += 1
     }
 }
 
@@ -120,33 +198,100 @@ pub fn RealFft.new(size: u64) -> RealFft requires size >= 4 && size & (size - 1)
 }
 /// Turns samples into frequencies: number `k` is `k * rate / size` hertz.
 pub fn RealFft.forward(mut f: RealFft, xs: [f32], mut bins: Bins) requires xs.len() == 2 * f.re.len() && bins.re.len() == f.re.len() + 1 && bins.im.len() == bins.re.len() {
-    let n = f.re.len()
-    // Two samples pass as one complex number, and are told apart afterwards.
-    for i in 0..n { f.re[i] = xs[2 * i]; f.im[i] = xs[2 * i + 1] }
-    f.half.forward(mut f.re, mut f.im)
-    for k in 0..=n {
-        let (i, j) = (k & (n - 1), (n - k) & (n - 1))
-        let (er, ei) = ((f.re[i] + f.re[j]) * 0.5, (f.im[i] - f.im[j]) * 0.5)
-        let (or, oi) = ((f.im[i] + f.im[j]) * 0.5, (f.re[j] - f.re[i]) * 0.5)
-        bins.re[k] = er + or * f.cos[k] + oi * f.sin[k]
-        bins.im[k] = ei + oi * f.cos[k] - or * f.sin[k]
-    }
+    for step in 0..f.steps() { f.forward_step(step, xs, mut bins) }
 }
 /// Turns frequencies back into samples.
 pub fn RealFft.backward(mut f: RealFft, bins: Bins, mut xs: Vec<f32>) requires xs.len() == 2 * f.re.len() && bins.re.len() == f.re.len() + 1 && bins.im.len() == bins.re.len() {
-    let n = f.re.len()
-    for k in 0..n {
-        let j = n - k
-        // The first and the last are real for any sound, whatever was done to them.
-        let (ai, bi) = if k == 0 { (0.0f32, 0.0f32) } else { (bins.im[k], bins.im[j]) }
-        let (er, ei) = ((bins.re[k] + bins.re[j]) * 0.5, (ai - bi) * 0.5)
-        let (dr, di) = ((bins.re[k] - bins.re[j]) * 0.5, (ai + bi) * 0.5)
-        let (or, oi) = (dr * f.cos[k] - di * f.sin[k], dr * f.sin[k] + di * f.cos[k])
-        f.re[k] = er - oi
-        f.im[k] = ei + or
+    for step in 0..f.steps() { f.backward_step(step, bins, mut xs) }
+}
+/// In how many steps, all about as long, [[RealFft.forward_step]] and [[RealFft.backward_step]] get there: 13 for 8192 samples.
+pub fn RealFft.steps(f: RealFft) -> u64 { f.half.steps() + 2 }
+/// One step of [[RealFft.forward]], from 0 to [[RealFft.steps]], to spread a long one over many blocks. `xs` has to stay as it is
+/// until the first is done, and `bins` is there after the last.
+pub fn RealFft.forward_step(mut f: RealFft, step: u64, xs: [f32], mut bins: Bins) requires xs.len() == 2 * f.re.len() && bins.re.len() == f.re.len() + 1 && bins.im.len() == bins.re.len() {
+    // Two samples pass as one complex number, and are told apart afterwards.
+    if step == 0 { split(xs, mut f.half.re, mut f.half.im) }
+    else if step <= f.half.steps() { f.half.step(step - 1, mut f.re, mut f.im) }
+    else { f.tell_apart(mut bins) }
+}
+/// One step of [[RealFft.backward]]. `bins` has to stay until the first is done, and `xs` is there after the last.
+pub fn RealFft.backward_step(mut f: RealFft, step: u64, bins: Bins, mut xs: Vec<f32>) requires xs.len() == 2 * f.re.len() && bins.re.len() == f.re.len() + 1 && bins.im.len() == bins.re.len() {
+    // Going back is going forward with the two parts swapped.
+    if step == 0 { f.put_together(bins) }
+    else if step <= f.half.steps() { f.half.step(step - 1, mut f.im, mut f.re) }
+    else { weave(f.re, f.im, 1.0 / f.re.len().to_f32(), mut xs) }
+}
+priv fn split(xs: [f32], mut re: Vec<f32>, mut im: Vec<f32>) requires re.len() == im.len() && xs.len() == 2 * re.len() {
+    let i: u64 = 0
+    while i + 8 <= re.len() {
+        let (a, b) = (load(xs, 2 * i).to_array(), load(xs, 2 * i + 8).to_array())
+        store(std.simd.f32x8.from_array([a[0], a[2], a[4], a[6], b[0], b[2], b[4], b[6]]), mut re, i)
+        store(std.simd.f32x8.from_array([a[1], a[3], a[5], a[7], b[1], b[3], b[5], b[7]]), mut im, i)
+        i += 8
     }
-    f.half.backward(mut f.re, mut f.im)
-    for i in 0..n { xs[2 * i] = f.re[i]; xs[2 * i + 1] = f.im[i] }
+    while i < re.len() { re[i] = xs[2 * i]; im[i] = xs[2 * i + 1]; i += 1 }
+}
+priv fn weave(re: [f32], im: [f32], gain: f32, mut xs: Vec<f32>) requires re.len() == im.len() && xs.len() == 2 * re.len() {
+    let i: u64 = 0
+    while i + 8 <= re.len() {
+        let (a, b) = (load(re, i) * gain, load(im, i) * gain)
+        let (c, d) = (low(a, b), high(a, b))
+        store(low_four(c, d), mut xs, 2 * i)
+        store(high_four(c, d), mut xs, 2 * i + 8)
+        i += 8
+    }
+    while i < re.len() { xs[2 * i] = re[i] * gain; xs[2 * i + 1] = im[i] * gain; i += 1 }
+}
+priv fn RealFft.tell_apart(f: RealFft, mut bins: Bins) requires bins.re.len() == f.re.len() + 1 && bins.im.len() == bins.re.len() {
+    let n = f.re.len()
+    let (first, second) = (f.re[0], f.im[0])
+    bins.re[0] = first + second
+    bins.im[0] = 0.0
+    bins.re[n] = first - second
+    bins.im[n] = 0.0
+    let k: u64 = 1
+    while k + 8 <= n {
+        // Each with the one as far from the other end.
+        let j = n - k - 7
+        let (a, b) = (load(f.re, k), load(f.im, k))
+        let (c, d) = (flipped(load(f.re, j)), flipped(load(f.im, j)))
+        let (cos, sin) = (load(f.cos, k), load(f.sin, k))
+        let (or, oi) = (b + d, c - a)
+        store((or.fma(cos, oi * sin) + a + c) * 0.5, mut bins.re, k)
+        store((oi * cos - or * sin + b - d) * 0.5, mut bins.im, k)
+        k += 8
+    }
+    while k < n {
+        let j = n - k
+        let (or, oi) = (f.im[k] + f.im[j], f.re[j] - f.re[k])
+        bins.re[k] = (or * f.cos[k] + oi * f.sin[k] + f.re[k] + f.re[j]) * 0.5
+        bins.im[k] = (oi * f.cos[k] - or * f.sin[k] + f.im[k] - f.im[j]) * 0.5
+        k += 1
+    }
+}
+priv fn RealFft.put_together(mut f: RealFft, bins: Bins) requires bins.re.len() == f.re.len() + 1 && bins.im.len() == bins.re.len() {
+    let n = f.re.len()
+    // The first and the last are real for any sound, whatever was done to them.
+    f.half.im[0] = (bins.re[0] + bins.re[n]) * 0.5
+    f.half.re[0] = (bins.re[0] - bins.re[n]) * 0.5
+    let k: u64 = 1
+    while k + 8 <= n {
+        let j = n - k - 7
+        let (a, b) = (load(bins.re, k), load(bins.im, k))
+        let (c, d) = (flipped(load(bins.re, j)), flipped(load(bins.im, j)))
+        let (cos, sin) = (load(f.cos, k), load(f.sin, k))
+        let (dr, di) = (a - c, b + d)
+        store((a + c - dr.fma(sin, di * cos)) * 0.5, mut f.half.im, k)
+        store((b - d + dr * cos - di * sin) * 0.5, mut f.half.re, k)
+        k += 8
+    }
+    while k < n {
+        let j = n - k
+        let (dr, di) = (bins.re[k] - bins.re[j], bins.im[k] + bins.im[j])
+        f.half.im[k] = (bins.re[k] + bins.re[j] - dr * f.sin[k] - di * f.cos[k]) * 0.5
+        f.half.re[k] = (bins.im[k] - bins.im[j] + dr * f.cos[k] - di * f.sin[k]) * 0.5
+        k += 1
+    }
 }
 
 /// Changes one channel's sound as frequencies, a quarter of a window at a time, and joins the pieces

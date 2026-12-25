@@ -11,10 +11,12 @@ pub fn Sound.silent() -> Sound { Sound { rate: 48000.0, channels: 1, samples: []
 pub fn Sound.of(rate: f32, samples: Vec<f32>) -> Sound { Sound { rate, channels: 1, samples: samples.clone() } }
 pub fn Sound.frames(s: Sound) -> u64 { if s.channels == 0 { 0 } else { s.samples.len() / s.channels } }
 pub fn Sound.is_empty(s: Sound) -> bool { s.samples.is_empty() }
+/// A mono sound is the same on every channel, and one that isn't there is empty on every one.
 @inline
-pub fn Sound.channel(s: Sound, channel: u64) -> [f32] from { s } requires channel < s.channels {
-    let n = s.samples.len() / s.channels
-    s.samples.view_of()[channel * n..channel * n + n]
+pub fn Sound.channel(s: Sound, channel: u64) -> [f32] from { s } {
+    let n = s.frames()
+    let at = if n == 0 { 0 } else { std.num.min(channel, s.channels - 1) * n }
+    s.samples.view_of()[at..at + n]
 }
 /// One sample, or 0 past the end. A mono sound is the same on every channel.
 @inline

@@ -161,6 +161,7 @@ There can be 1,048,576 of them, ten seconds of stereo sound.
 `mise run api dsp` lists it all: filters (`low_pass`, `bell`, shelves...), `Delay`, `Osc`, `Lfo`, `Noise`, `pan`, `Envelope`, `Follower`, `Smooth`, `Limiter`, `Crossover`, `Fft`, and `Twice`/`Four` for oversampling. For a delay that glides over more than a fraction of a second, `Glide` and `delay.read_far` stay exact. `dsp.wide` has the same parts eight at a time.
 
 - **Waves of your own:** `dsp.wavetable(cycles, waves)` in `prepare`, and `dsp.wide.WaveOsc` plays it, fading between the waves, without high notes folding back.
+- **A room or a cabinet:** `dsp.response(xs, file.rate, setup.rate)` in `prepare`, and a `dsp.Convolver` for each channel plays it: ten seconds and more, without latency, fading from one to the next. `dsp.resampled` gets any other file to the plugin's rate.
 - **Changing frequencies:** `Spectral` hands them out, `s.next(x) { bins => ... }`, or, when the change needs the rest of the plugin, `s.step(x)` and then `if s.is_ready() { ... s.bins ... }`.
 - **Showing them:** `dsp.Analyzer` turns sound into a row of levels to put in meters, and `ui.level_along` reads such a row as a curve. `dsp.hz_at` and `dsp.place_of_hz` are the graph's scale.
 

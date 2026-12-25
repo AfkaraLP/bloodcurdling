@@ -1,0 +1,309 @@
+/// Playing sound through a room, a cabinet or anything else there is a recording of.
+namespace dsp
+
+/// How many frames lie between two pieces of work. This much of a response is multiplied out sample by sample, so nothing is late.
+priv const TICK: u64 = 128
+/// How long the pieces of what comes later are. Their work is spread over as many frames.
+priv const FAR: u64 = 4096
+priv const FAR_FROM: u64 = 2 * FAR
+
+/// Gets one channel of an impulse response, recorded at the rate `from`, ready for a [[Convolver]] at the rate `to`. That takes a while,
+/// so do it in [[vst.Plugin.prepare]]:
+///
+/// ```blood
+/// fn prepare(setup: vst.Setup, slot: u64, params: Params, kept: [f32], move file: Option<vst.Sound>) -> vst.Sound {
+///     let .Some(room) = file else { return vst.Sound.silent() }
+///     // One channel after the other. If there is only one, both sides get it.
+///     let all: Vec<f32> = []
+///     for ch in 0..room.channels { for x in dsp.response(room.channel(ch), room.rate, setup.rate) { all.push(x) } }
+///     vst.Sound { rate: setup.rate, channels: room.channels, samples: all }
+/// }
+/// ```
+pub fn response(xs: [f32], from: f32, to: f32) -> Vec<f32> requires from > 0.0 && to > 0.0 {
+    // Twice as many samples would be twice as loud.
+    if from != to { return response([x * from / to for x in resampled(xs, from, to)], to, to) }
+    let out = [xs.len().to_f32()]
+    // Backwards, so that they run the same way as the sound.
+    for i in 0..TICK { let k = TICK - 1 - i; out.push(if k < xs.len() { xs[k] } else { 0.0 }) }
+    pack(xs, TICK, near_pieces(xs.len()), TICK, mut out)
+    pack(xs, FAR_FROM, far_pieces(xs.len()), FAR, mut out)
+    out
+}
+/// The same sound at another rate, for a file in [[vst.Plugin.prepare]]. What the new rate has no room for is filtered out.
+pub fn resampled(xs: [f32], from: f32, to: f32) -> Vec<f32> requires from > 0.0 && to > 0.0 {
+    if from == to { return [x for x in xs] }
+    let ratio = from.to_f64() / to.to_f64()
+    // Just below where the lower of the two rates ends.
+    let cut = 0.97 * (1.0 / ratio).min(1.0).to_f32()
+    let reach = 24.0 / cut
+    let out: Vec<f32> = Vec.with_capacity((xs.len().to_f64() / ratio).to_u64() + 1)
+    let i: u64 = 0
+    while i.to_f64() * ratio < xs.len().to_f64() {
+        let at = i.to_f64() * ratio
+        let y: f32 = 0.0
+        for k in (at - reach.to_f64()).max(0.0).ceil().to_u64()..std.num.min((at + reach.to_f64()).to_u64() + 1, xs.len()) {
+            let d = (k.to_f64() - at).to_f32()
+            let turn = d * cut * std.f32.PI
+            let wave = if turn.abs() < 0.001 { 1.0 } else { sine(d * cut * 0.5) / turn }
+            // It ends softly, or everything would ring a little.
+            y += xs[k] * wave * cut * (0.5 + 0.5 * sine((d / reach) * 0.5 + 0.25))
+        }
+        out.push(y)
+        i += 1
+    }
+    out
+}
+priv fn near_pieces(frames: u64) -> u64 { pieces(std.num.min(frames, FAR_FROM), TICK, TICK) }
+priv fn far_pieces(frames: u64) -> u64 { pieces(frames, FAR_FROM, FAR) }
+priv fn pieces(frames: u64, from: u64, size: u64) -> u64 { if frames > from { (frames - from + size - 1) / size } else { 0 } }
+priv fn pack(xs: [f32], from: u64, count: u64, size: u64, mut out: Vec<f32>) {
+    let (fft, bins, piece) = (RealFft.new(2 * size), Bins.new(2 * size), Vec.filled(2 * size, 0.0f32))
+    for p in 0..count {
+        for i in 0..size { let k = from + p * size + i; piece[i] = if k < xs.len() { xs[k] } else { 0.0 } }
+        fft.forward(piece, mut bins)
+        for x in bins.re { out.push(x) }
+        for x in bins.im { out.push(x) }
+    }
+}
+
+/// Convolution of one channel with a response of any length, without latency, and with its work spread evenly.
+///
+/// ```blood
+/// // In `event`: another one is there.
+/// if event is .Sound { .. } { for ch in 0..2 { plugin.rooms[ch].changed() } }
+/// // In `process`, for each sample:
+/// let wet = plugin.rooms[ch].next(x, io.sound(0).channel(ch), io.sound_before(0).channel(ch))
+/// ```
+///
+/// Both are what [[response]] made. One fades into the other within a tenth of a second or two, and until [[Convolver.is_settled]] there
+/// shouldn't be a third. Without any, it's silent.
+pub struct Convolver {
+    priv near: Part
+    priv far: Part
+    /// Frames into the tick, and whether there were any before it.
+    priv at: u64
+    priv started: bool
+    /// How many responses there have been.
+    priv count: u64
+}
+/// `longest` is how many frames of a response it plays at most.
+pub fn Convolver.new(longest: u64) -> Convolver {
+    Convolver { near: Part.new(TICK, near_pieces(longest), 8), far: Part.new(FAR, far_pieces(longest), 1), at: 0, started: false, count: 0 }
+}
+/// The response is another one from here on.
+pub fn Convolver.changed(mut c: Convolver) {
+    c.count += 1
+    // There is nothing to fade from yet.
+    if !c.started { c.near.to = c.count; c.near.from = c.count; c.far.to = c.count; c.far.from = c.count }
+}
+/// Whether all of it plays the last response.
+pub fn Convolver.is_settled(c: Convolver) -> bool { c.near.to == c.count && !c.near.fades() && c.far.to == c.count && !c.far.fades() }
+/// Takes a sample and returns one.
+@inline
+pub fn Convolver.next(mut c: Convolver, x: f32, now: [f32], before: [f32]) -> f32 {
+    c.started = true
+    c.near.recent[TICK + c.at] = x
+    let heard = c.near.recent[c.at + 1..c.at + 1 + TICK]
+    let y = under(heard, which(c.count, c.near.to, now, before))
+    if c.near.fades() { y = mix(under(heard, which(c.count, c.near.from, now, before)), y, c.near.way(c.at)) }
+    y += c.near.heard[c.at] + c.far.heard[c.far.tick * TICK + c.at]
+    c.at += 1
+    if c.at == TICK { c.work(now, before) }
+    y
+}
+priv fn Convolver.work(mut c: Convolver, now: [f32], before: [f32]) {
+    c.at = 0
+    c.far.listen(c.near.recent[TICK..])
+    c.near.work(c.count, now, before)
+    c.far.work(c.count, now, before)
+}
+/// The response with a number. One that is gone is silent.
+@inline
+priv fn which(count: u64, number: u64, now: [f32], before: [f32]) -> [f32] { if number == count { now } else if number + 1 == count { before } else { now[0..0] } }
+/// One frame of what can't wait. `xs` ends with the newest sample.
+@inline
+priv fn under(xs: [f32], response: [f32]) -> f32 requires xs.len() == TICK {
+    if response.len() <= TICK { return 0.0 }
+    let taps = response[1..1 + TICK]
+    let (a, b) = (dsp.wide.all(0.0), dsp.wide.all(0.0))
+    let k: u64 = 0
+    while k < TICK {
+        a = std.simd.f32x8.load_slice(xs, k).fma(std.simd.f32x8.load_slice(taps, k), a)
+        b = std.simd.f32x8.load_slice(xs, k + 8).fma(std.simd.f32x8.load_slice(taps, k + 8), b)
+        k += 16
+    }
+    dsp.wide.sum(a + b)
+}
+
+/// The part of a response that is played in pieces of one size, as frequencies.
+///
+/// Whenever `size` frames have come in, a round starts. It turns them into frequencies, multiplies those and the ones before with
+/// the pieces of the response, and turns the sum back into sound.
+priv struct Part {
+    size: u64
+    fft: RealFft
+    bins: Bins
+    /// The input: the round before, and the one that is coming in.
+    recent: Vec<f32>
+    /// The last inputs as frequencies, a ring, and which of them aren't silent.
+    seen: Vec<f32>
+    loud: Vec<bool>
+    newest: u64
+    /// The sum, and whether anything is in it.
+    sum: Bins
+    any: bool
+    made: Vec<f32>
+    heard: Vec<f32>
+    coming: Vec<f32>
+    /// Which tick of the round it is, and how many steps the round has.
+    tick: u64
+    steps: u64
+    /// How many pieces the response has, and the one it fades from.
+    pieces: [u64; 2]
+    /// The numbers of the responses it fades between, and how many rounds it has done of how many.
+    from: u64
+    to: u64
+    faded: u64
+    rounds: u64
+}
+priv fn Part.new(size: u64, most: u64, rounds: u64) -> Part {
+    let room = std.num.max(most, 1)
+    Part {
+        size, fft: RealFft.new(2 * size), bins: Bins.new(2 * size), recent: Vec.filled(2 * size, 0.0)
+        seen: Vec.filled(room * 2 * (size + 1), 0.0), loud: Vec.filled(room, false), newest: 0
+        sum: Bins.new(2 * size), any: false, made: Vec.filled(2 * size, 0.0), heard: Vec.filled(size, 0.0), coming: Vec.filled(size, 0.0)
+        tick: 0, steps: 0, pieces: [0, 0], from: 0, to: 0, faded: 0, rounds
+    }
+}
+@inline
+priv fn Part.fades(p: Part) -> bool { p.from != p.to }
+/// How far it has faded at frame `i` of this round.
+@inline
+priv fn Part.way(p: Part, i: u64) -> f32 { ((p.faded * p.size + i).to_f32() + 0.5) / (p.rounds * p.size).to_f32() }
+/// Takes in a tick of sound.
+priv fn Part.listen(mut p: Part, xs: [f32]) {
+    let to = p.size + p.tick * TICK
+    for i in 0..TICK { p.recent[to + i] = xs[i] }
+    p.tick += 1
+}
+/// Does a tick's share of a round. The small pieces do all of it, and are heard at once.
+priv fn Part.work(mut p: Part, count: u64, now: [f32], before: [f32]) {
+    let ticks = p.size / TICK
+    if ticks == 1 { p.tick = 0 }
+    if p.tick == ticks { p.tick = 0; std.mem.swap(mut p.heard, mut p.coming) }
+    if p.tick == 0 { p.begin(count, now, before) }
+    for step in share(p.steps, p.tick, ticks)..share(p.steps, p.tick + 1, ticks) { p.step(step, count, now, before) }
+    if p.tick == 0 { for i in 0..p.size { p.recent[i] = p.recent[p.size + i] } }
+    if ticks == 1 { std.mem.swap(mut p.heard, mut p.coming) }
+}
+/// Rounded up, as the first step has to come before the next input.
+priv fn share(steps: u64, tick: u64, ticks: u64) -> u64 { (steps * tick + ticks - 1) / ticks }
+priv fn Part.begin(mut p: Part, count: u64, now: [f32], before: [f32]) {
+    if p.fades() { p.faded += 1; if p.faded == p.rounds { p.from = p.to } }
+    if !p.fades() && p.to != count { p.to += 1; p.faded = 0 }
+    p.newest = (p.newest + 1) % p.loud.len()
+    let loud = false
+    for x in p.recent { if x != 0.0 { loud = true } }
+    p.loud[p.newest] = loud
+    p.pieces = [p.count_in(which(count, p.to, now, before)), p.count_in(which(count, p.from, now, before))]
+    p.steps = 2 * p.fft.steps() + p.pieces[0] + if p.fades() { p.fft.steps() + p.pieces[1] } else { 0 }
+}
+priv fn Part.count_in(p: Part, response: [f32]) -> u64 {
+    if response.len() == 0 { return 0 }
+    let frames = response[0].to_u64()
+    std.num.min(if p.size == TICK { near_pieces(frames) } else { far_pieces(frames) }, p.loud.len())
+}
+priv fn Part.step(mut p: Part, step: u64, count: u64, now: [f32], before: [f32]) {
+    let turns = p.fft.steps()
+    if step < turns {
+        if !p.loud[p.newest] { return }
+        p.fft.forward_step(step, p.recent, mut p.bins)
+        if step == turns - 1 {
+            let (row, to) = (p.size + 1, p.newest * 2 * (p.size + 1))
+            for k in 0..row { p.seen[to + k] = p.bins.re[k] }
+            for k in 0..row { p.seen[to + row + k] = p.bins.im[k] }
+        }
+        return
+    }
+    let first = p.pieces[0] + turns
+    let (old, step) = if step - turns < first { (false, step - turns) } else { (true, step - turns - first) }
+    if step == 0 {
+        p.any = false
+        for k in 0..=p.size { p.sum.re[k] = 0.0; p.sum.im[k] = 0.0 }
+    }
+    let pieces = p.pieces[if old { 1 } else { 0 }]
+    if step < pieces { p.multiply(step, which(count, if old { p.from } else { p.to }, now, before)) }
+    else {
+        if p.any { p.fft.backward_step(step - pieces, p.sum, mut p.made) }
+        if step == pieces + turns - 1 { p.finish(old) }
+    }
+}
+/// Adds piece `n` of the response times the input from `n` rounds ago.
+priv fn Part.multiply(mut p: Part, n: u64, response: [f32]) {
+    let slot = (p.newest + p.loud.len() - n) % p.loud.len()
+    if !p.loud[slot] || n >= p.count_in(response) { return }
+    p.any = true
+    let row = p.size + 1
+    let near = 1 + TICK
+    let from = if p.size == TICK { near } else { near + near_pieces(response[0].to_u64()) * 2 * (TICK + 1) } + n * 2 * row
+    let at = slot * 2 * row
+    let (xr, xi, hr, hi) = (p.seen[at..at + row], p.seen[at + row..at + 2 * row], response[from..from + row], response[from + row..from + 2 * row])
+    let (re, im) = (p.sum.re.items.slice_mut(0, row), p.sum.im.items.slice_mut(0, row))
+    add_product(xr, xi, hr, hi, mut re, mut im)
+}
+/// Adds the product of two rows of complex numbers to a third.
+priv fn add_product(xr: [f32], xi: [f32], hr: [f32], hi: [f32], mut re: [f32], mut im: [f32]) requires xr.len() == re.len() && xi.len() == re.len() && hr.len() == re.len() && hi.len() == re.len() && im.len() == re.len() {
+    let k: u64 = 0
+    while k + 8 <= re.len() {
+        let (a, b) = (std.simd.f32x8.load_slice(xr, k), std.simd.f32x8.load_slice(xi, k))
+        let (c, d) = (std.simd.f32x8.load_slice(hr, k), std.simd.f32x8.load_slice(hi, k))
+        std.simd.f32x8.store_slice(a.fma(c, std.simd.f32x8.load_slice(re, k)) - b * d, mut re, k)
+        std.simd.f32x8.store_slice(a.fma(d, b.fma(c, std.simd.f32x8.load_slice(im, k))), mut im, k)
+        k += 8
+    }
+    while k < re.len() {
+        re[k] += xr[k] * hr[k] - xi[k] * hi[k]
+        im[k] += xr[k] * hi[k] + xi[k] * hr[k]
+        k += 1
+    }
+}
+/// Only the second half of what comes back is right: the first has the end wrapped around in it.
+priv fn Part.finish(mut p: Part, old: bool) {
+    for i in 0..p.size {
+        let x = if p.any { p.made[p.size + i] } else { 0.0 }
+        p.coming[i] = if old { mix(x, p.coming[i], p.way(i)) } else { x }
+    }
+}
+
+test "another rate keeps a tone and drops what has no room" {
+    for (from, to) in [(44_100.0f32, 48_000.0f32), (96_000.0, 44_100.0)] {
+        let ys = resampled([sine((i.to_f32() / from * 1000.0) % 1.0) for i in 0..9600], from, to)
+        for i in 100..ys.len() - 100 { assert (ys[i] - sine((i.to_f32() / to * 1000.0) % 1.0)).abs() < 0.002 }
+    }
+    let high = resampled([sine((i.to_f32() / 96_000.0 * 30_000.0) % 1.0) for i in 0..9600], 96_000.0, 44_100.0)
+    for i in 100..high.len() - 100 { assert high[i].abs() < 0.002 }
+}
+// Transforms this long are too much for a fact.
+test "a convolver does what multiplying every sample with every other does, and fades" {
+    let noise = Noise.new(3)
+    let (a, b) = ([noise.next() * 0.02 for _ in 0..21_000], [noise.next() * 0.02 for _ in 0..9000])
+    let xs = [if i < 60_000 { noise.next() } else { 0.0f32 } for i in 0..90_000]
+    let (first, second) = (response(a, 48_000.0, 48_000.0), response(b, 48_000.0, 48_000.0))
+    let c = Convolver.new(21_000)
+    c.changed()
+    let ys: Vec<f32> = []
+    for i in 0..xs.len() {
+        if i == 30_000 { c.changed() }
+        ys.push(if i < 30_000 { c.next(xs[i], first, []) } else { c.next(xs[i], second, first) })
+    }
+    assert c.is_settled()
+    for i in 0..xs.len() {
+        // All of the beginning, and some of everything but the fade.
+        if (i > 200 && i % 97 != 0) || (i >= 30_000 && i < 45_000) { continue }
+        let (h, sum) = (if i < 30_000 { a.view_of() } else { b.view_of() }, 0.0f64)
+        for k in 0..std.num.min(i + 1, h.len()) { sum += xs[i - k].to_f64() * h[k].to_f64() }
+        assert (ys[i] - sum.to_f32()).abs() < 0.000_1
+    }
+    // The last of it was only silence.
+    assert ys[89_999] == 0.0 && !c.far.any
+}
