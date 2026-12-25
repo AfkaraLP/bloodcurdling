@@ -572,7 +572,7 @@ priv fn speed<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: 
     let (usual, _, _) = timed<T, P>(512, asked, world, instrument, notes, false, true)
     say("silence: $usual % of one core")
     let (drawn, slowest, often) = drawing<T, P, F>(asked, world)
-    say("drawing the window while it plays${if asked.mouse.is_empty() { "" } else { " and the mouse drags" }}: $drawn ms, the slowest $slowest ms, up to $often times a second")
+    say("drawing the window at normal pixel density while it plays${if asked.mouse.is_empty() { "" } else { " and the mouse drags" }}: $drawn ms, the slowest $slowest ms, up to $often times a second")
 }
 /// The middle one and the slowest of 100 drawings in milliseconds, a sixtieth of a second of sound apart, so
 /// that the meters move as they do in a host.

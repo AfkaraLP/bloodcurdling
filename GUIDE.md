@@ -130,7 +130,7 @@ fn prepare(setup: vst.Setup, slot: u64, params: Params, kept: [f32], move file: 
 - `io.sound(0)` is what `prepare` made, in `event` and `process`. `Event.Sound { slot }` says that a new one has arrived. Until then the old one stays, and afterwards `io.sound_before(0)` still has it for about two seconds, to fade from one to the other.
 - What `prepare` finds out about a sound, such as its tempo or where its hits are, can travel with it: `vst.Sound { found: hits, ..s }`, and later `io.sound(0).found`.
 - To hand a sound to a function that takes `[f32]`, say `io.sound(0).channel(0)`. `io.sound(0).samples` would copy all of it on every call.
-- `remakes` says which parameters it depends on, and `prepare` runs again when they change. For any other reason, ask with `io.prepare(0)`:
+- `remakes` says which parameters it depends on, and `prepare` runs again when they change. For any other reason, ask with `io.prepare(0)`. An `Event.Sound` always follows, one for several that were asked for in a row:
 
   ```blood
   fn remakes(slot: u64, was: Params, now: Params) -> bool { was.size != now.size || was.reverse != now.reverse }
@@ -161,7 +161,7 @@ There can be 1,048,576 of them, ten seconds of stereo sound.
 `mise run api dsp` lists it all: filters (`low_pass`, `bell`, shelves...), `Delay`, `Osc`, `Lfo`, `Noise`, `pan`, `Envelope`, `Follower`, `Smooth`, `Limiter`, `Crossover`, `Fft`, and `Twice`/`Four` for oversampling. For a delay that glides over more than a fraction of a second, `Glide` and `delay.read_far` stay exact. `dsp.wide` has the same parts eight at a time.
 
 - **Waves of your own:** `dsp.wavetable(cycles, waves)` in `prepare`, and `dsp.wide.WaveOsc` plays it, fading between the waves, without high notes folding back.
-- **A room or a cabinet:** `dsp.response(xs, file.rate, setup.rate)` in `prepare`, and a `dsp.Convolver` for each channel plays it: ten seconds and more, without latency, fading from one to the next. `dsp.resampled` gets any other file to the plugin's rate.
+- **A room or a cabinet:** `dsp.response(xs, file.rate, setup.rate)` in `prepare`, and a `dsp.Convolver.new(setup.rate, 10.0)` for each channel plays up to ten seconds of it, or any other length, without latency, fading from one to the next. `dsp.resampled` gets any other file to the plugin's rate.
 - **Changing frequencies:** `Spectral` hands them out, `s.next(x) { bins => ... }`, or, when the change needs the rest of the plugin, `s.step(x)` and then `if s.is_ready() { ... s.bins ... }`.
 - **Showing them:** `dsp.Analyzer` turns sound into a row of levels to put in meters, `ui.levels` gets the row back in the window, and `panel.along` reads it as a curve. `dsp.hz_at` and `dsp.place_of_hz` are the graph's scale.
 
