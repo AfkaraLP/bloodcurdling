@@ -1,0 +1,13 @@
+Package {
+    name: "guignol"
+    entry: "guignol.main"
+    src: "src"
+    deps: [
+        Dep { name: "vst", allow_ffi: true }
+        Dep { name: "panel", allow_ffi: true }
+        Dep { name: "surface", allow_ffi: true }
+        Dep { name: "studio", allow_ffi: true }
+        Dep { name: "dsp" }
+    ]
+    ffi: Ffi { symbols: ["vst_plugin", "vst_factory", "GetPluginFactory", "ModuleEntry", "ModuleExit", "bundleEntry", "bundleExit"] }
+}

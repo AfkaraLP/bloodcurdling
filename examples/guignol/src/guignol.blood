@@ -1,0 +1,347 @@
+/// Grand Guignol: six pianos made of nothing but physics, with hammers, strings, dampers, pedals, a soundboard and a room.
+///
+/// keys and pedals -> hammers and strings (strings.blood, tuned in tuning.blood, built in pianos.blood) -> strings that nobody
+/// struck, ringing along -> the noises of the action (room.blood) -> soundboard, lid and microphones (board.blood) -> a room.
+/// The window is in face.blood, and what of it never moves in scene.blood.
+namespace guignol
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Twice = f32 where self >= 0.0 && self <= 2.0
+pub type Tune = f32 where self >= 392.0 && self <= 466.0
+pub type Level = f32 where self >= -36.0 && self <= 12.0
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    piano: Piano = .Leviathan
+    temper: Temper = .Equal
+    @vst.Params(default: "440 Hz")
+    tune: Tune
+    /// How much wider than pure its octaves are, for strings that are too stiff for pure ones.
+    @vst.Params(default: "100 %")
+    stretch: Twice
+    /// How far apart the strings of one key are.
+    @vst.Params(default: "0 %", name: "Detune")
+    unison: Percent
+    /// Years without a tuner.
+    @vst.Params(default: "0 %")
+    age: Percent
+
+    @vst.Params(default: "50 %", name: "Hammers")
+    hardness: Percent
+    @vst.Params(default: "50 %", name: "Strike Point")
+    strike: Percent
+    /// How much louder a hard touch is than a soft one.
+    @vst.Params(default: "50 %")
+    dynamics: Percent
+
+    @vst.Params(default: "50 %", name: "Stiffness")
+    stiffness: Percent
+    @vst.Params(default: "50 %")
+    sustain: Percent
+    @vst.Params(default: "50 %")
+    dampers: Percent
+    /// How much the strings that nobody struck ring along.
+    @vst.Params(default: "50 %")
+    sympathy: Percent
+    /// The metallic ringing along the low strings.
+    @vst.Params(default: "50 %")
+    iron: Percent
+
+    lid: Lid = .Open
+    @vst.Params(default: "25 %", name: "Mic Distance")
+    away: Percent
+    @vst.Params(default: "100 %")
+    width: Twice
+    @vst.Params(default: "35 %")
+    action: Percent
+    @vst.Params(default: "35 %", name: "Pedal Noise")
+    creaks: Percent
+    @vst.Params(default: "14 %")
+    room: Percent
+    @vst.Params(default: "45 %", name: "Room Size")
+    size: Percent
+
+    /// The three pedals, for a foot that is drawn in the song or done with the mouse. They add to those of the keyboard.
+    @vst.Params(default: "0 %")
+    pedal: Percent
+    @vst.Params(name: "Sostenuto")
+    middle: bool = false
+    @vst.Params(default: "0 %", name: "Una Corda")
+    soft: Percent
+    @vst.Params(default: "0 dB")
+    level: Level
+}
+
+/// The pedals are how far each is down. From [[SWING]] on, there's how far each key's strings swing, and from [[DOWN]] on how far each key is down.
+@derive(Copy, vst.Choice)
+pub enum Meter { Left, Right, Pedal, Middle, Soft }
+pub const SWING: u64 = 5
+pub const DOWN: u64 = SWING + KEYS
+pub const LIFT: u64 = DOWN + KEYS
+
+/// Whether a sound is our own board rather than a recording.
+priv fn is_ours(s: vst.Sound) -> bool { !s.found.is_empty() || s.is_empty() }
+priv fn response(s: vst.Sound, ch: u64) -> [f32] { if is_ours(s) { s.samples[0..0] } else { s.channel(ch) } }
+
+/// The sounds the framework works out in the background: the board, and the strings.
+pub const BOARD: u64 = 0
+priv const STRINGS: u64 = 1
+
+@derive(vst.Fuzz)
+@vst.Fuzz(huge: true)
+pub struct Guignol {
+    /// The framework keeps this up to date.
+    params: Params
+    keys: Vec<Key>
+    halo: Halo
+    noises: Noises
+    /// What comes from the strings, from one string, and from those that ring along.
+    bus: Bus, own: Bus, rest: Bus
+    /// Which strings are on, counted up each time.
+    strung: u64
+    /// Where the pedals of the keyboard are.
+    feet: [f32; 3]
+    /// Whether the middle pedal is down, and where the right one was when it last made a noise.
+    is_caught: bool, stood: f32
+    /// Frames into the current tick.
+    clock: u64
+    board: Board
+    /// For somebody's own soundboard, from a file.
+    files: [dsp.Convolver; 2]
+    room: Room
+    wet: dsp.Smooth, width: dsp.Smooth, level: dsp.Smooth, sympathy: dsp.Smooth
+    /// The dampers all brushing off the strings when the pedal goes down.
+    hiss: f32, hisses: dsp.Noise, dark: f32
+    /// For how many frames nothing has moved.
+    quiet: u64
+}
+
+/// How far the pedals are down, from the keyboard and from the song.
+priv fn Guignol.pedal(plugin: Guignol) -> f32 { let p: f32 = plugin.params.pedal; plugin.feet[0].max(p) }
+priv fn Guignol.soft(plugin: Guignol) -> f32 { let p: f32 = plugin.params.soft; plugin.feet[2].max(p) }
+/// Dampers leave the strings somewhere in the middle of the pedal's way, and not all of them at once.
+priv fn lifted(pedal: f32) -> f32 { ((pedal - 0.28) / 0.44).clamp(0.0, 1.0) }
+
+/// From how hard a key is pressed to how fast its hammer flies, in metres a second or so.
+pub fn hammer_speed(velocity: f32, dynamics: f32) -> f32 {
+    // The softest touch hardly gets the hammer to the string.
+    5.3 * (2.75 * (0.35 + 1.3 * dynamics) * (velocity - 0.62)).exp() * (velocity / 0.2).min(1.0).max(0.03).sqrt()
+}
+
+priv fn Guignol.press(mut plugin: Guignol, note: u8, velocity: f32, table: [f32], rate: f32) {
+    if note.to_u64() < LOWEST || note.to_u64() >= LOWEST + KEYS { return }
+    let (p, key, n) = (plugin.params, note.to_u64() - LOWEST, note.to_f32())
+    let (b, soft) = (p.piano.build(), plugin.soft())
+    let t = (n - 60.0) / 24.0
+    let uneven = (b.worn + p.age * 1.5) * chance(key, 3)
+    // An upright's soft pedal only brings the hammers closer.
+    let speed = hammer_speed(velocity, p.dynamics) * b.speed * (1.0 - soft * (if b.shifts { 0.12 } else { 0.42 }))
+    let bite = (2.781 + 0.535 * t + b.bite).max(1.5)
+    // The felt beside the grooves that the strings have cut into it is softer.
+    let firm = (24.334 + 4.977 * t + 0.335 * t * t) + b.hard + (p.hardness - 0.5) * 5.0 + 0.5 * uneven - (if b.shifts { 1.1 * soft } else { 0.0 })
+    // A softer felt that bites less would feel ten times as hard at the same number, so it's held where it is at a third of a millimetre.
+    let firm = firm + b.bite * 8.1
+    let weight = 0.006_57 * (-0.275 * t).exp() * b.weight
+    let iron = p.iron * p.iron * 4.0 * b.iron * IRON_LEVEL
+    plugin.keys[key].is_down = true
+    plugin.keys[key].strike(key, table, plugin.strung, Blow { speed, firm: firm * 1.442_695, bite, weight, soft, knock: KNOCK * across(n, [1.0, 1.0, 1.0, 1.0, 1.0, 1.2, 1.4, 1.1, 0.8]) * b.knock.min(2.0) * (0.3 + 2.0 * p.action), iron }, rate)
+    plugin.noises.make(.KeyDown, (n - 64.5) / 43.5, CLATTER * b.knock * p.action * p.action * 4.0 * (0.12 + 0.88 * velocity * velocity))
+    plugin.quiet = 0
+}
+priv const IRON_LEVEL: f32 = 0.0006
+priv const KNOCK: f32 = 0.02
+priv const CLATTER: f32 = 0.12
+/// Leaves room for ten fingers at once.
+priv const LOUD: f32 = 0.0074
+
+priv fn Guignol.let_go(mut plugin: Guignol, note: u8, velocity: f32) {
+    if note.to_u64() < LOWEST || note.to_u64() >= LOWEST + KEYS { return }
+    let key = note.to_u64() - LOWEST
+    if !plugin.keys[key].is_down { return }
+    plugin.keys[key].is_down = false
+    let (p, b, place) = (plugin.params, plugin.params.piano.build(), (note.to_f32() - 64.5) / 43.5)
+    let loud = CLATTER * b.knock * p.action * p.action * 4.0
+    plugin.noises.make(.KeyUp, place, loud * (0.25 + 0.4 * velocity))
+    // Felt on a string that still swings is heard.
+    if note.to_u64() < FREE && lifted(plugin.pedal()) < 0.5 { plugin.noises.make(.Felt, place, loud * (plugin.keys[key].motion() * 0.02).min(0.8)) }
+    plugin.quiet = 0
+}
+
+/// Once every [[TICK]] frames: pedals and dampers.
+priv fn Guignol.tick(mut plugin: Guignol, rate: f32) {
+    let (p, b) = (plugin.params, plugin.params.piano.build())
+    let pedal = plugin.pedal()
+    let is_middle = p.middle || plugin.feet[1] >= 0.5
+    if is_middle != plugin.is_caught {
+        plugin.is_caught = is_middle
+        for k in mut plugin.keys { k.is_held = is_middle && k.is_down }
+    }
+    let noise = 0.35 * CLATTER * p.creaks * p.creaks * 4.0 * b.knock.min(2.0)
+    if plugin.stood < 0.3 && pedal >= 0.3 { plugin.noises.make(.PedalDown, 0.0, noise); plugin.hiss = noise * 1.2; plugin.stood = 1.0; plugin.quiet = 0 }
+    if plugin.stood > 0.5 && pedal < 0.25 { plugin.noises.make(.PedalUp, 0.0, noise * 0.8); plugin.stood = 0.0; plugin.quiet = 0 }
+    plugin.hiss *= HISS_STAYS
+    let up = lifted(pedal)
+    let shakes = plugin.noises.busy > 0 || plugin.hiss > 1.0e-7
+    if !shakes { for k in plugin.keys { if k.sounds() { shakes = true } } }
+    let quick = 1.0 - dsp.keep_for(rate / TICK.to_f32(), 0.007)
+    for key in 0..KEYS {
+        let is_open = key + LOWEST >= FREE || plugin.keys[key].is_down || plugin.keys[key].is_held
+        plugin.keys[key].tick(if is_open { 1.0 } else { up }, quick)
+        plugin.halo.tick(key, plugin.keys[key].lift_for_others(), shakes)
+    }
+}
+priv const HISS_STAYS: f32 = 0.994
+
+impl vst.Plugin<Params> for Guignol {
+    fn info() -> vst.Info {
+        vst.Info { name: "Grand Guignol", vendor: "Examples", role: .Instrument, category: "Piano", controllers: true, sounds: 2 }
+    }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let rate = setup.rate
+        Guignol {
+            params, keys: [Key.new() for _ in 0..KEYS], halo: Halo.new(), noises: Noises.new(rate), bus: Bus.new(), own: Bus.new(), rest: Bus.new()
+            strung: 1, feet: [0.0; 3], is_caught: false, stood: 0.0, clock: 0
+            board: Board.new(rate), files: [dsp.Convolver.new(rate, LONGEST, 0), dsp.Convolver.new(rate, LONGEST, 1)], room: Room.new(rate, params.size)
+            wet: dsp.Smooth.new(rate, 0.03, params.room), width: dsp.Smooth.new(rate, 0.03, params.width), level: dsp.Smooth.new(rate, 0.02, dsp.gain(params.level + params.piano.build().level) * LOUD), sympathy: dsp.Smooth.new(rate, 0.03, params.sympathy * params.sympathy * 4.0 * RINGS)
+            hiss: 0.0, hisses: dsp.Noise.new(1962), dark: 0.0, quiet: 1 << 40
+        }
+    }
+
+    fn prepare(setup: vst.Setup, slot: u64, params: Params, kept: [f32], move file: Option<vst.Sound>) -> vst.Sound {
+        if slot == STRINGS { return vst.Sound.of(setup.rate, strung(params, setup.rate)) }
+        let samples: Vec<f32> = []
+        if file is .Some(s) {
+            if !s.is_empty() {
+                let most = (s.rate * LONGEST).to_u64()
+                for ch in 0..s.channels {
+                    let xs = s.channel(ch)
+                    for x in dsp.response(evened(dsp.resampled(xs[0..std.num.min(xs.len(), most)], s.rate, setup.rate)), setup.rate, setup.rate) { samples.push(x) }
+                }
+                return vst.Sound { rate: setup.rate, channels: s.channels, samples }
+            }
+        }
+        vst.Sound { found: [1.0], ..vst.Sound.of(setup.rate, board(params, setup.rate)) }
+    }
+    fn remakes(slot: u64, was: Params, now: Params) -> bool {
+        if was.piano != now.piano { return true }
+        if slot == BOARD { return was.lid != now.lid || was.away != now.away }
+        was.temper != now.temper || was.tune != now.tune || was.stretch != now.stretch || was.unison != now.unison || was.age != now.age || was.strike != now.strike || was.stiffness != now.stiffness || was.sustain != now.sustain || was.dampers != now.dampers
+    }
+
+    // The next `process` starts on the very frame this happened on.
+    fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
+        match event {
+            .NoteOn { note, velocity, .. } => plugin.press(note, velocity, io.sound(STRINGS).channel(0), io.rate())
+            .NoteOff { note, velocity, .. } => plugin.let_go(note, velocity)
+            .Sustain { down } => { plugin.feet[0] = if down { 1.0 } else { 0.0 } }
+            .Controller { number, amount, .. } => match number {
+                64 => { plugin.feet[0] = amount }
+                66 => { plugin.feet[1] = amount }
+                67 => { plugin.feet[2] = amount }
+                120 | 123 => { for n in LOWEST..LOWEST + KEYS { plugin.let_go(n.to_u8(), 0.5) } }
+                _ => {}
+            }
+            .Sound { slot } => { if slot == STRINGS { plugin.strung += 1 } else {
+                for ch in 0..2 { plugin.files[ch].changed() }
+                if is_ours(io.sound(BOARD)) { plugin.board.change(io.sound(BOARD).channel(0)) }
+            } }
+            _ => {}
+        }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let (p, rate) = (plugin.params, io.rate())
+        let (level, stereo) = (dsp.gain(p.level + p.piano.build().level) * LOUD, io.channels() > 1)
+        let ring = p.sympathy * p.sympathy * 4.0 * RINGS
+        plugin.halo.string_up(io.sound(STRINGS).channel(0), plugin.strung)
+        plugin.room.resize(p.size)
+        let ours = is_ours(io.sound(BOARD))
+        // By then the board and the room are silent too.
+        let empty = (rate * (LONGEST + if p.room > 0.0 { Room.seconds(p.size) * 1.3 } else { 0.0 })).to_u64()
+        let (loud_l, loud_r): (f32, f32) = (0.0, 0.0)
+        let at: u64 = 0
+        while at < io.frames() {
+            if plugin.clock == 0 { plugin.tick(rate) }
+            let n = std.num.min(io.frames() - at, TICK - plugin.clock)
+            plugin.clock = (plugin.clock + n) % TICK
+            let first = at
+            at += n
+            if plugin.quiet > empty { continue }
+            plugin.quiet += n
+
+            plugin.bus.clear(n)
+            for k in mut plugin.keys { if k.sounds() { k.next(mut plugin.bus, mut plugin.own, n); plugin.quiet = 0 } }
+            let (left, right, both) = ([0.0f32; 32], [0.0f32; 32], [0.0f32; 32])
+            for i in 0..n {
+                let (l, r) = plugin.noises.next()
+                left[i] = dsp.wide.sum(plugin.bus.left[i]) + l / LOUD
+                right[i] = dsp.wide.sum(plugin.bus.right[i]) + r / LOUD
+                both[i] = (left[i] + right[i]) * plugin.sympathy.next(ring)
+            }
+            if plugin.hiss > 1.0e-7 { for i in 0..n { plugin.dark += (plugin.hisses.next() - plugin.dark) * 0.2; both[i] += plugin.dark * plugin.hiss / LOUD } } else if plugin.dark != 0.0 { plugin.dark = 0.0; plugin.hisses.restart() }
+            if plugin.halo.is_awake() {
+                plugin.quiet = 0
+                plugin.rest.clear(n)
+                plugin.halo.next(plugin.keys, both, mut plugin.rest, n)
+                for i in 0..n { left[i] += dsp.wide.sum(plugin.rest.left[i]); right[i] += dsp.wide.sum(plugin.rest.right[i]) }
+            }
+            if ours { plugin.board.next(mut left, mut right, mut plugin.rest, n) } else {
+                for i in 0..n {
+                    left[i] = plugin.files[0].next(left[i], io.sound(BOARD).channel(0), response(io.sound_before(BOARD), 0))
+                    right[i] = plugin.files[1].next(right[i], io.sound(BOARD).channel(1), response(io.sound_before(BOARD), 1))
+                }
+            }
+            for i in 0..n {
+                let (l, r) = plugin.board.under(p.lid, p.away, left[i], right[i])
+                let wet = plugin.wet.next(p.room)
+                if wet > 0.0 {
+                    let (a, z) = plugin.room.next(l, r)
+                    l += a * wet
+                    r += z * wet
+                }
+                let (middle, side) = ((l + r) * 0.5, (l - r) * 0.5 * plugin.width.next(p.width))
+                let loud = plugin.level.next(level)
+                let (l, r) = ((middle + side) * loud, (middle - side) * loud)
+                loud_l = loud_l.max(l.abs())
+                loud_r = loud_r.max(r.abs())
+                io.add(0, first + i, if stereo { l } else { middle * loud })
+                if stereo { io.add(1, first + i, r) }
+            }
+        }
+        io.peak(Meter.Left, loud_l)
+        io.peak(Meter.Right, loud_r)
+        if io.is_watched() {
+            io.meter(Meter.Pedal, plugin.pedal())
+            io.meter(Meter.Middle, if plugin.is_caught { 1.0 } else { 0.0 })
+            io.meter(Meter.Soft, plugin.soft())
+            for key in 0..KEYS {
+                io.meter_at(SWING + key, plugin.keys[key].motion() * LOUD)
+                io.meter_at(DOWN + key, if plugin.keys[key].is_down { 1.0 } else { 0.0 })
+                io.meter_at(LIFT + key, plugin.keys[key].lifted())
+            }
+        }
+    }
+
+    fn presets() -> Vec<vst.Preset> {
+        [
+            vst.Preset { name: "Opening Night", set: ["Room=24 %", "Room Size=70 %", "Mic Distance=45 %"] }
+            vst.Preset { name: "Head Under the Lid", set: ["Mic Distance=0 %", "Width=135 %", "Room=4 %", "Action=45 %", "Pedal Noise=50 %", "Sympathy=60 %", "Level=-1.5 dB"] }
+            vst.Preset { name: "Phantom", set: ["Hammers=38 %", "Room=48 %", "Room Size=92 %", "Mic Distance=80 %", "Sympathy=65 %", "Sustain=60 %"] }
+            vst.Preset { name: "Iron Maiden", set: ["Hammers=78 %", "Dynamics=62 %", "Iron=85 %", "Mic Distance=10 %", "Room=8 %", "Level=-2 dB"] }
+            vst.Preset { name: "Drawing Room", set: ["Piano=Countess", "Room=18 %", "Room Size=30 %", "Lid=Half Open"] }
+            vst.Preset { name: "Seance", set: ["Piano=Countess", "Hammers=30 %", "Una Corda=100 %", "Sympathy=80 %", "Room=34 %", "Room Size=75 %", "Lid=Half Open", "Sustain=62 %"] }
+            vst.Preset { name: "Damp Walls", set: ["Piano=Widow", "Age=35 %", "Room=16 %", "Room Size=25 %", "Action=55 %"] }
+            vst.Preset { name: "Left in the Rain", set: ["Piano=Widow", "Age=100 %", "Detune=35 %", "Dampers=20 %", "Action=62 %", "Pedal Noise=70 %", "Room=22 %", "Level=-1 dB"] }
+            vst.Preset { name: "Whispered", set: ["Piano=Shroud", "Action=48 %", "Pedal Noise=50 %", "Mic Distance=0 %", "Room=10 %", "Room Size=35 %", "Level=-1 dB"] }
+            vst.Preset { name: "Small Hours", set: ["Piano=Shroud", "Room=36 %", "Room Size=80 %", "Sympathy=70 %", "Sustain=65 %", "Dynamics=35 %"] }
+            vst.Preset { name: "Vienna, 1805", set: ["Piano=Revenant", "Temper=Werckmeister", "Tune=430 Hz", "Stretch=60 %", "Room=20 %", "Room Size=50 %"] }
+            vst.Preset { name: "Last Call", set: ["Piano=Rattlebones", "Room=14 %", "Room Size=25 %", "Lid=Closed", "Action=45 %", "Level=-2.5 dB"] }
+            vst.Preset { name: "Danse Macabre", set: ["Piano=Rattlebones", "Detune=30 %", "Hammers=70 %", "Room=30 %", "Room Size=65 %", "Sympathy=60 %", "Level=-1 dB"] }
+            vst.Preset { name: "Glass Coffin", set: ["Piano=Leviathan", "Temper=Just", "Strike Point=8 %", "Hammers=66 %", "Stiffness=15 %", "Sustain=90 %", "Room=42 %", "Room Size=95 %", "Sympathy=80 %"] }
+        ]
+    }
+
+    fn tail(plugin: Self) -> vst.Tail { .Seconds { length: 30.0 } }
+}
+priv const RINGS: f32 = 0.16

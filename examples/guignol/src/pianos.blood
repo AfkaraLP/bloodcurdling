@@ -1,0 +1,96 @@
+/// Six pianos, as the numbers that set them apart.
+namespace guignol
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Piano { Leviathan, Countess, Widow, Shroud, Revenant, Rattlebones }
+
+/// What a piano is built like. The first one was measured against recordings of a real grand, and the others are changes to it.
+@derive(Copy)
+pub struct Build {
+    /// The longest string in metres, and how stiff its wire is for its length.
+    pub long: f32, pub stiff: f32
+    /// The hammers: how hard, how sharply they harden when they are squeezed, how heavy, how fast, and where they strike as a part of the string.
+    pub hard: f32, pub bite: f32, pub weight: f32, pub speed: f32, pub strike: f32
+    /// How much sooner the bridge takes the sound out of the strings, and how much longer the wire itself would keep it.
+    pub drain: f32, pub ring: f32
+    /// The soundboard: its lowest resonance, how long the wood rings, how much brighter it is per octave above 1 kHz, and one place where it honks.
+    pub low: f32, pub wood: f32, pub tilt: f32, pub honk: f32, pub honk_db: f32
+    /// How far apart the strings of a key are tuned, in cents, and how unevenly it was looked after.
+    pub sour: f32, pub worn: f32
+    /// How well the dampers damp.
+    pub damp: f32
+    /// How loud the action is, and the ringing along the wire.
+    pub knock: f32, pub iron: f32
+    /// Whether the soft pedal shifts the hammers to fewer strings. Otherwise it only brings them closer.
+    pub shifts: bool
+    /// How far the keys are spread from left to right.
+    pub wide: f32
+    pub level: f32
+}
+
+pub fn Piano.build(p: Piano) -> Build {
+    let grand = Build {
+        long: 1.95, stiff: 1.0
+        hard: 0.0, bite: 0.0, weight: 1.0, speed: 1.0, strike: 1.0, drain: 1.0, ring: 1.0
+        low: 52.0, wood: 1.0, tilt: 0.0, honk: 1000.0, honk_db: 0.0, sour: 1.0, worn: 0.25, damp: 1.0, knock: 1.0, iron: 1.0, shifts: true, wide: 0.42, level: 0.0
+    }
+    match p {
+        .Leviathan => grand
+        .Countess => Build { long: 1.45, stiff: 1.35, hard: -1.1, bite: -0.12, weight: 0.95, strike: 1.05, drain: 0.85, ring: 0.85, low: 64.0, wood: 1.25, tilt: -1.6, honk: 420.0, honk_db: 2.5, sour: 0.6, worn: 0.4, damp: 0.85, knock: 1.1, iron: 0.6, wide: 0.36, level: -0.5, ..grand }
+        .Widow => Build { long: 1.16, stiff: 2.3, hard: -0.3, weight: 0.85, strike: 0.95, drain: 1.35, ring: 0.7, low: 88.0, wood: 1.4, tilt: -0.8, honk: 620.0, honk_db: 4.0, sour: 1.7, worn: 0.8, damp: 0.6, knock: 1.7, iron: 0.8, shifts: false, wide: 0.24, level: -1.0, ..grand }
+        .Shroud => Build { long: 1.25, stiff: 1.9, hard: -2.6, bite: -0.5, weight: 1.25, speed: 0.8, drain: 0.9, ring: 0.8, low: 78.0, wood: 1.3, tilt: -2.6, honk: 330.0, honk_db: 2.5, sour: 0.7, worn: 0.5, damp: 0.7, knock: 1.8, iron: 0.1, shifts: false, wide: 0.30, level: -2.5, ..grand }
+        .Revenant => Build { long: 1.55, stiff: 0.55, hard: 1.0, bite: -0.35, weight: 0.36, speed: 1.15, strike: 0.82, drain: 1.5, ring: 0.6, low: 96.0, wood: 0.8, tilt: 0.6, honk: 1500.0, honk_db: 3.0, sour: 1.0, worn: 0.45, damp: 1.5, knock: 1.2, iron: 0.15, wide: 0.34, level: 4.0, ..grand }
+        .Rattlebones => Build { long: 1.12, stiff: 2.6, hard: 4.6, bite: -0.25, weight: 0.8, strike: 0.9, drain: 1.6, ring: 0.65, low: 98.0, wood: 1.2, tilt: 1.4, honk: 1250.0, honk_db: 4.0, sour: 7.5, worn: 1.0, damp: 0.55, knock: 1.9, iron: 0.8, shifts: false, wide: 0.24, level: 3.0, ..grand }
+    }
+}
+
+/// Its name, and what it is.
+pub fn Piano.about(p: Piano) -> (str, str) {
+    match p {
+        .Leviathan => ("LEVIATHAN", "nine feet of black lacquer and iron")
+        .Countess => ("COUNTESS", "a parlour grand in walnut, soft-spoken, 1912")
+        .Widow => ("WIDOW", "an upright that stood against a damp wall")
+        .Shroud => ("SHROUD", "felt between hammers and strings, for the small hours")
+        .Revenant => ("REVENANT", "leather hammers and a frame of wood, Vienna, 1805")
+        .Rattlebones => ("RATTLEBONES", "a saloon upright with a tack in every hammer")
+    }
+}
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Temper { Equal, Werckmeister, Meantone, Just, Pythagorean }
+/// How many cents each key is away from the middle between its neighbours, from C, with A where it was.
+pub fn Temper.cents(t: Temper, key: u64) -> f32 {
+    let all: [f32; 12] = match t {
+        .Equal => [0.0; 12]
+        .Werckmeister => [0.0, -9.8, -7.8, -5.9, -9.8, -2.0, -11.7, -3.9, -7.8, -11.7, -3.9, -7.8]
+        .Meantone => [0.0, -24.0, -6.8, 10.3, -13.7, 3.4, -20.5, -3.4, -27.4, -10.3, 6.8, -17.1]
+        .Just => [0.0, 11.7, 3.9, 15.6, -13.7, -2.0, -9.8, 2.0, 13.7, -15.6, 17.6, -11.7]
+        .Pythagorean => [0.0, -9.8, 3.9, -5.9, 7.8, -2.0, 11.7, 2.0, -7.8, 5.9, -3.9, 9.8]
+    }
+    all[key % 12] - all[9]
+}
+
+// --- What changes from one end of the keyboard to the other
+
+/// The lowest key and how many there are.
+pub const LOWEST: u64 = 21
+pub const KEYS: u64 = 88
+/// The first one whose strings are too short to need a damper.
+pub const FREE: u64 = 90
+
+/// Between the values that something has at A0, F#1, C2, C3, and so on up to C8.
+pub fn across(note: f32, at: [f32; 9]) -> f32 {
+    let places: [f32; 9] = [21.0, 30.0, 36.0, 48.0, 60.0, 72.0, 84.0, 96.0, 108.0]
+    for i in 1..9 { if note <= places[i] { return dsp.mix(at[i - 1], at[i], ((note - places[i - 1]) / (places[i] - places[i - 1])).max(0.0)) } }
+    at[8]
+}
+/// How many strings a key has.
+pub fn wires(note: u64) -> u64 { if note < 29 { 1 } else if note < 41 { 2 } else { 3 } }
+
+/// Always the same number between -1 and 1 for the same two.
+pub fn chance(a: u64, b: u64) -> f32 {
+    let n = a.to_u32().wrapping_mul(0x9E37_79B1).wrapping_add(b.to_u32().wrapping_mul(0x85EB_CA77)).wrapping_add(0x1656_67B1)
+    let n = (n ^ (n >> 15)).wrapping_mul(0xC2B2_AE3D)
+    let n = (n ^ (n >> 13)).wrapping_mul(0x27D4_EB2F)
+    ((n ^ (n >> 16)) & 65_535).to_f32() / 32_767.5 - 1.0
+}

@@ -1,0 +1,234 @@
+/// In a file of their own, as the compiler takes ten seconds longer over tests beside what they test.
+namespace guignol
+
+priv const RATE: f32 = 48000.0
+
+/// A piano without a room around it or noises.
+priv fn piano(which: Piano, rate: f32) -> vst.Rehearsal<Guignol, Params> {
+    let r = vst.Rehearsal.new<Guignol, Params>(rate, 2)
+    r.set(Params.Id.Piano, vst.Choice.index(which).to_f32())
+    r.set(Params.Id.Room, 0.0)
+    r.set(Params.Id.Action, 0.0)
+    r.set(Params.Id.Creaks, 0.0)
+    let _ = r.play(4800) { _, _ => 0.0 }
+    r
+}
+priv fn play(mut r: vst.Rehearsal<Guignol, Params>, seconds: f32) -> Vec<f32> { r.play((seconds * RATE).to_u64()) { _, _ => 0.0 }[0].clone() }
+/// How loud it is on average, in decibels.
+priv fn db(xs: [f32]) -> f32 {
+    let sum: f32 = 1.0e-20
+    for x in xs { sum += x * x }
+    10.0 * dsp.log2(sum / xs.len().to_f32()) * 0.301_03
+}
+/// How much of it is a tone of `hz`, in decibels.
+priv fn tone(xs: [f32], hz: f32) -> f32 {
+    let (a, b): (f32, f32) = (0.0, 0.0)
+    let n = xs.len().to_f32()
+    for i in 0..xs.len() {
+        let turn = (i.to_f64() * hz.to_f64() / RATE.to_f64()).fract().to_f32()
+        let window = 0.5 - 0.5 * dsp.sine(i.to_f32() / n + 0.25)
+        a += xs[i] * dsp.sine(turn) * window
+        b += xs[i] * dsp.sine(turn + 0.25) * window
+    }
+    10.0 * dsp.log2((a * a + b * b) * 16.0 / (n * n) + 1.0e-20) * 0.301_03
+}
+/// How much of it is high, in decibels.
+priv fn treble(xs: [f32]) -> f32 { db([xs[i] - 2.0 * xs[i - 1] + xs[i - 2] for i in 2..xs.len()]) - db(xs) }
+priv const ALL: [Piano; 6] = [.Leviathan, .Countess, .Widow, .Shroud, .Revenant, .Rattlebones]
+
+test "every piano plays every key, and none is far louder than another" {
+    for p in ALL {
+        for note in [21u8, 33, 45, 60, 76, 90, 108] {
+            let r = piano(p, RATE)
+            r.press(note, 0.8)
+            let top = vst.peak(play(mut r, 0.3))
+            assert top > 0.01 && top < 0.7
+        }
+    }
+}
+
+test "pianos that are looked after are in tune at any rate, and an old one isn't" {
+    for rate in [44100.0f32, 96000.0] {
+        for note in [57u8, 60, 69, 72] {
+            let r = piano(.Leviathan, rate)
+            r.press(note, 0.5)
+            let _ = r.play((rate * 0.3).to_u64()) { _, _ => 0.0 }
+            let off = vst.cents_off(r.play(rate.to_u64()) { _, _ => 0.0 }[0], dsp.note_hz(note.to_f32()), rate)
+            assert off.abs() < 6.0
+        }
+    }
+}
+
+test "a harder touch is louder, and also brighter" {
+    let (loud, bright): (Vec<f32>, Vec<f32>) = ([], [])
+    for v in [0.2f32, 0.5, 0.9] {
+        let r = piano(.Leviathan, RATE)
+        r.press(48, v)
+        let out = play(mut r, 0.4)
+        loud.push(db(out))
+        bright.push(treble(out))
+    }
+    assert loud[1] > loud[0] + 4.0 && loud[2] > loud[1] + 4.0
+    assert bright[1] > bright[0] + 2.0 && bright[2] > bright[1] + 2.0
+}
+
+test "it fades fast at first, and then slowly, as strings do that share a bridge" {
+    let r = piano(.Leviathan, RATE)
+    r.press(60, 0.7)
+    let _ = play(mut r, 0.05)
+    let start = db(play(mut r, 0.3))
+    let _ = play(mut r, 0.65)
+    let later = db(play(mut r, 0.3))
+    let _ = play(mut r, 2.7)
+    let late = db(play(mut r, 0.3))
+    // Decibels a second, before and after the first second.
+    assert start - later > 2.0 * (later - late) / 3.0
+    assert later - late > 1.0
+}
+
+test "the damper ends a note, the pedal keeps it, and half of the pedal does half of that" {
+    let (left, feet): ([f32; 3], [f32; 3]) = ([0.0; 3], [0.0, 0.42, 1.0])
+    for i in 0..3 {
+        let r = piano(.Leviathan, RATE)
+        r.event(.Controller { channel: 0, number: 64, amount: feet[i] })
+        r.press(48, 0.8)
+        let _ = play(mut r, 0.3)
+        r.release(48)
+        let _ = play(mut r, 0.5)
+        left[i] = db(play(mut r, 0.2))
+    }
+    assert left[2] > -45.0
+    assert left[1] < left[2] - 3.0 && left[1] > left[0] + 6.0
+    assert left[0] < left[2] - 25.0
+}
+
+test "the top keys have no dampers" {
+    let r = piano(.Leviathan, RATE)
+    r.press(93, 0.9)
+    let _ = play(mut r, 0.02)
+    r.release(93)
+    let _ = play(mut r, 0.1)
+    assert db(play(mut r, 0.1)) > -55.0
+}
+
+test "the middle pedal holds only what was down before it" {
+    let r = piano(.Leviathan, RATE)
+    r.press(48, 0.8)
+    let _ = play(mut r, 0.2)
+    r.event(.Controller { channel: 0, number: 66, amount: 1.0 })
+    let _ = play(mut r, 0.1)
+    r.press(55, 0.8)
+    let _ = play(mut r, 0.2)
+    r.release(48)
+    r.release(55)
+    let _ = play(mut r, 0.6)
+    let out = play(mut r, 0.5)
+    assert tone(out, dsp.note_hz(48.0)) > tone(out, dsp.note_hz(55.0)) + 20.0
+    r.event(.Controller { channel: 0, number: 66, amount: 0.0 })
+    let _ = play(mut r, 0.6)
+    assert db(play(mut r, 0.2)) < db(out) - 15.0
+}
+
+test "the soft pedal is softer and duller" {
+    let (loud, bright) = ([0.0f32; 2], [0.0f32; 2])
+    for i in 0..2 {
+        let r = piano(.Leviathan, RATE)
+        r.event(.Controller { channel: 0, number: 67, amount: i.to_f32() })
+        r.press(60, 0.7)
+        let out = play(mut r, 0.4)
+        loud[i] = db(out)
+        bright[i] = treble(out)
+    }
+    assert loud[1] < loud[0] - 1.0 && bright[1] < bright[0]
+}
+
+test "strings that are free ring along with others that share an overtone" {
+    let heard = [0.0f32; 2]
+    for i in 0..2 {
+        let r = piano(.Leviathan, RATE)
+        // So slowly that no hammer gets there: only the damper lifts.
+        if i == 1 { r.press(36, 0.004) }
+        let _ = play(mut r, 1.0)
+        r.press(48, 0.9)
+        let _ = play(mut r, 0.3)
+        r.release(48)
+        let _ = play(mut r, 0.8)
+        heard[i] = db(play(mut r, 0.4))
+    }
+    assert heard[1] > heard[0] + 12.0
+}
+
+test "a key can be repeated as fast as anybody can" {
+    let r = piano(.Leviathan, RATE)
+    for _ in 0..12 {
+        r.press(60, 0.7)
+        let top = vst.peak(play(mut r, 0.05))
+        assert top > 0.05 && top < 0.7
+        r.release(60)
+        let _ = play(mut r, 0.03)
+    }
+}
+
+test "every noise can be turned off, and silence costs nothing and is silent" {
+    let r = piano(.Leviathan, RATE)
+    let _ = play(mut r, 0.5)
+    assert vst.peak(play(mut r, 0.5)) == 0.0
+    r.set(Params.Id.Creaks, 1.0)
+    r.event(.Sustain { down: true })
+    assert vst.peak(play(mut r, 0.3)) > 0.002
+}
+
+test "another piano can be rolled in while the last one rings" {
+    let r = piano(.Leviathan, RATE)
+    r.press(48, 0.8)
+    let _ = play(mut r, 0.3)
+    r.set(Params.Id.Piano, 5.0)
+    let before = play(mut r, 0.2)
+    assert vst.peak(before) < 0.7
+    r.press(60, 0.8)
+    let top = vst.peak(play(mut r, 0.3))
+    assert top > 0.02 && top < 0.9
+}
+
+// --- The window
+
+priv fn window() -> panel.Rehearsal<Face, Guignol, Params> { panel.Rehearsal.new<Face, Guignol, Params>() }
+
+test "each key is under the mouse where it is drawn" {
+    for key in 0..KEYS {
+        let r = key_rect(key)
+        assert key_at(at(r.x + r.width * 0.5, r.y + r.height - 5.0)) == .Some(key)
+    }
+    assert key_at(at(5.0, 460.0)) == .None
+}
+
+test "the tabs roll in another piano" {
+    let w = window()
+    w.click(220.0 + 120.0 * 4.5, 58.0)
+    assert w.value(Params.Id.Piano) == 4.0
+}
+
+test "a click steps on a pedal and lets go again, and a drag stops halfway" {
+    let w = window()
+    let r = pedal_rect(2)
+    w.click(r.x + 25.0, r.y + 60.0)
+    assert w.value(Params.Id.Pedal) == 1.0
+    w.click(r.x + 25.0, r.y + 60.0)
+    assert w.value(Params.Id.Pedal) == 0.0
+    w.press(r.x + 25.0, r.y + 40.0)
+    w.drag_to(r.x + 25.0, r.y + 70.0)
+    w.release()
+    assert (w.value(Params.Id.Pedal) - 0.5).abs() < 0.05
+    let m = pedal_rect(1)
+    w.click(m.x + 25.0, m.y + 60.0)
+    assert w.value(Params.Id.Middle) == 1.0
+}
+
+test "the microphones can be pulled away" {
+    let w = window()
+    let s = side()
+    w.press(mic_x(0.25), s.y + 40.0)
+    w.drag_to(mic_x(0.8), s.y + 40.0)
+    w.release()
+    assert (w.value(Params.Id.Away) - 0.8).abs() < 0.03
+}

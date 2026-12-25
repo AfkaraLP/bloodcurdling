@@ -1,0 +1,153 @@
+/// The soundboard, the lid, and two microphones.
+///
+/// A board of spruce with ribs has a few resonances at the bottom that stand alone, and then more and more until nobody
+/// can tell them apart. Each of them is an oscillator here, just like an overtone of a string: some 250 of them, which
+/// takes less work than convolution with the same sound would. A recording of a real one can take their place.
+namespace guignol
+
+@derive(Copy, Eq, vst.Choice)
+pub enum Lid { Closed, @vst.Choice(name: "Half Open") Half, Open }
+/// Seconds of somebody's own recording that are used.
+pub const LONGEST: f32 = 0.4
+
+/// How much a grand's board gives off at a pitch, in dB, as measured from recordings.
+priv fn given_off(hz: f32) -> f32 {
+    let at: [f32; 11] = [-52.0, -26.0, -6.0, -1.5, -4.5, -8.5, -11.5, -8.5, -10.0, -20.0, -34.0]
+    let marks: [f32; 11] = [25.0, 50.0, 80.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16_000.0]
+    for i in 1..11 { if hz <= marks[i] { return dsp.mix(at[i - 1], at[i], (dsp.log2(hz.max(1.0) / marks[i - 1]) / dsp.log2(marks[i] / marks[i - 1])).max(0.0)) } }
+    at[10]
+}
+
+/// Up or down, and never far from one.
+priv fn either(n: u64, salt: u64) -> f32 { (0.55 + 0.6 * chance(n, salt).abs()) * (if chance(n, salt + 1) < 0.0 { -1.0 } else { 1.0 }) }
+priv fn hump(x: f32) -> f32 { (-x * x).exp() }
+
+/// How many resonances there are at most, eight at a time, and the numbers in each eight.
+priv const RIBS: u64 = 32
+priv const NUMBERS: u64 = 6
+/// Works out the board. `away` goes from inside the piano at 0 to a few metres off at 1.
+pub fn board(p: Params, rate: f32) -> Vec<f32> {
+    let b = p.piano.build()
+    let away: f32 = p.away
+    let out = Vec.filled(RIBS * NUMBERS * 8, 0.0f32)
+    let grown = b.low / 52.0
+    // Under a closed lid the highs stay inside, and the box sounds hollow.
+    let (dull, hollow): (f32, f32) = match p.lid { .Closed => (-3.4, 4.5), .Half => (-1.2, 2.0), .Open => (0.0, 0.0) }
+    let (hz, n): (f32, u64) = (b.low, 0)
+    while hz < rate * 0.45 && hz < 17_500.0 && n < RIBS * 8 {
+        // Close together from the start, and later as far apart as their own width.
+        let apart = (15.0 * grown).max(hz * 0.0165)
+        let here = hz + apart * 0.42 * chance(n, 91)
+        let seconds = (2.2 / (here * (0.034 + 0.012 * chance(n, 92)) + 1.5) * b.wood).min(0.7)
+        let octave = dsp.log2(here / 1000.0)
+        // A smaller board is the same board further up.
+        let db = given_off(if here < 250.0 { here / grown } else { here }) + b.tilt * octave.max(-1.0) + dull * (octave + 0.6).max(0.0) - 1.6 * away * (octave - 0.5).max(0.0)
+        db += b.honk_db * hump(dsp.log2(here / b.honk) * 1.6) + hollow * hump(dsp.log2(here / 290.0) * 1.8)
+        // Inside the piano, the lows of the board itself are nearer.
+        db += (1.0 - away) * 0.6 * (1.0 - octave).max(0.0).min(3.0)
+        let (loss, turn) = (6.91 / (seconds * rate), std.f32.TAU * here / rate)
+        let tall = dsp.gain(db) * (loss * std.f32.TAU * apart / rate / std.f32.PI).sqrt() * 2.4
+        // Low down the whole board moves, and both microphones hear the same. Higher up it's one place here and another there, and most so from close by.
+        let local = ((octave + 2.6).max(0.0) * (0.34 - 0.10 * away)).min(0.92)
+        let (side, x) = (local * chance(n, 97), either(n, 93))
+        let y = x * (1.0 - local) + either(n, 95) * local
+        let keep = (-loss).exp()
+        let s = (turn * 0.5).sin()
+        for (field, value) in [
+            (0u64, (1.0 - keep) * (1.0 - keep) + 4.0 * keep * s * s), (1, keep * keep)
+            (2, tall * turn.sin() * 0.5 * (1.0 + side)), (3, tall * turn.sin() * 0.5 * (1.0 - side))
+            (4, x * (1.0 + side) * 1.2), (5, y * (1.0 - side) * 1.2)
+        ] { out[(n / 8 * NUMBERS + field) * 8 + n % 8] = value }
+        hz += apart
+        n += 1
+    }
+    out
+}
+
+/// Eight resonances: how they move, how the strings on either side shake them, and what each microphone hears.
+@derive(Copy)
+priv struct Rib { y: simd<f32, 8>, v: simd<f32, 8>, pull: simd<f32, 8>, keep: simd<f32, 8>, from_left: simd<f32, 8>, from_right: simd<f32, 8>, left: simd<f32, 8>, right: simd<f32, 8> }
+/// Two boards: one that is played, and the one before it, which only rings out.
+pub struct Board {
+    ribs: [Vec<Rib>; 2], now: u64, rings: u64, rate: f32
+    past_left: dsp.Delay, past_right: dsp.Delay, soft_left: dsp.Gentle, soft_right: dsp.Gentle
+    /// How much the lid and the floor throw back, and after how many frames.
+    echoes: [(u64, u64); 3], loud: [dsp.Smooth; 3]
+}
+pub fn Board.new(rate: f32) -> Board {
+    let z = dsp.wide.all(0.0)
+    let still = Vec.filled(RIBS, Rib { y: z, v: z, pull: z, keep: z, from_left: z, from_right: z, left: z, right: z })
+    let (d, g, s) = (dsp.Delay.new(rate, 0.02), dsp.Gentle.new(3600.0, rate), dsp.Smooth.new(rate, 0.05, 0.0))
+    let at = (0.0025 * rate).to_u64()
+    Board { ribs: [still.clone(), still], now: 0, rings: 0, rate, past_left: d.clone(), past_right: d, soft_left: g, soft_right: g, echoes: [(at, at + 13), (at * 2, at * 2 - 11), (at * 3, at * 3 + 31)], loud: [s; 3] }
+}
+/// From here on it's the board in `table`.
+pub fn Board.change(mut b: Board, table: [f32]) {
+    if table.len() < RIBS * NUMBERS * 8 { return }
+    b.now = 1 - b.now
+    b.rings = (b.rate * 0.8).to_u64()
+    for g in 0..RIBS {
+        let at = g * NUMBERS * 8
+        let zero = dsp.wide.all(0.0)
+        b.ribs[b.now][g] = Rib {
+            y: zero, v: zero, pull: std.simd.f32x8.load_slice(table, at), keep: std.simd.f32x8.load_slice(table, at + 8), from_left: std.simd.f32x8.load_slice(table, at + 16)
+            from_right: std.simd.f32x8.load_slice(table, at + 24), left: std.simd.f32x8.load_slice(table, at + 32), right: std.simd.f32x8.load_slice(table, at + 40)
+        }
+    }
+}
+/// Four eights at once, for [[TICK]] frames at most. `out` adds up what the microphones hear.
+@inline
+priv fn four_ribs(mut ribs: [Rib], left: [f32; 32], right: [f32; 32], loud: f32, mut out: Bus, frames: u64) {
+    let (a, b, c, d) = (ribs[0], ribs[1], ribs[2], ribs[3])
+    for i in 0..frames {
+        let (l, r) = (dsp.wide.all(left[i] * loud), dsp.wide.all(right[i] * loud))
+        a.v = a.v.fma(a.keep, r.fma(a.from_right, l * a.from_left) - a.y * a.pull)
+        b.v = b.v.fma(b.keep, r.fma(b.from_right, l * b.from_left) - b.y * b.pull)
+        c.v = c.v.fma(c.keep, r.fma(c.from_right, l * c.from_left) - c.y * c.pull)
+        d.v = d.v.fma(d.keep, r.fma(d.from_right, l * d.from_left) - d.y * d.pull)
+        a.y += a.v
+        b.y += b.v
+        c.y += c.v
+        d.y += d.v
+        out.left[i] = d.y.fma(d.left, c.y.fma(c.left, b.y.fma(b.left, a.y.fma(a.left, out.left[i]))))
+        out.right[i] = d.y.fma(d.right, c.y.fma(c.right, b.y.fma(b.right, a.y.fma(a.right, out.right[i]))))
+    }
+    ribs[0] = a
+    ribs[1] = b
+    ribs[2] = c
+    ribs[3] = d
+}
+/// Puts `frames` of the strings through the board, in place.
+pub fn Board.next(mut b: Board, mut left: [f32; 32], mut right: [f32; 32], mut out: Bus, frames: u64) {
+    out.clear(frames)
+    let (now, g) = (b.now, 0u64)
+    while g < RIBS { four_ribs(mut b.ribs[now].items.slice_mut(g, g + 4), left, right, 1.0, mut out, frames); g += 4 }
+    if b.rings > 0 {
+        b.rings -= std.num.min(b.rings, frames)
+        g = 0
+        while g < RIBS { four_ribs(mut b.ribs[1 - now].items.slice_mut(g, g + 4), left, right, 0.0, mut out, frames); g += 4 }
+    }
+    for i in 0..frames { left[i] = dsp.wide.sum(out.left[i]); right[i] = dsp.wide.sum(out.right[i]) }
+}
+/// Adds what the lid throws back.
+@inline
+pub fn Board.under(mut b: Board, lid: Lid, away: f32, left: f32, right: f32) -> (f32, f32) {
+    b.past_left.push(b.soft_left.low(left))
+    b.past_right.push(b.soft_right.low(right))
+    let bounce: f32 = match lid { .Closed => 0.10, .Half => 0.24, .Open => 0.32 }
+    let (l, r, to) = (left, right, [bounce, -bounce * 0.55, 0.30 * away])
+    for k in 0..3 {
+        let loud = b.loud[k].next(to[k])
+        l += b.past_left.ago(b.echoes[k].0) * loud
+        r += b.past_right.ago(b.echoes[k].1) * loud
+    }
+    (l, r)
+}
+
+/// A file of any loudness, made about as loud as our own.
+pub fn evened(xs: Vec<f32>) -> Vec<f32> {
+    let sum: f32 = 0.0
+    for x in xs { sum += x * x }
+    let k = 0.55 / sum.sqrt().max(1.0e-6)
+    [x * k for x in xs]
+}

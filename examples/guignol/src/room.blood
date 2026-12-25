@@ -1,0 +1,108 @@
+/// Everything between the strings and the listener that isn't the piano: the sounds of its machinery, and the room.
+namespace guignol
+
+/// What makes a noise in a piano. The key hits the wood below it, and comes back up. The pedal lifts all the dampers, and drops them.
+@derive(Copy, Eq)
+pub enum Clatter { KeyDown, KeyUp, Felt, PedalDown, PedalUp }
+
+/// A knock: a dull thud and a rustle that fade.
+@derive(Copy)
+priv struct Knock { wait: u64, thud: f32, dies: f32, y: f32, v: f32, pull: f32, rustle: f32, fades: f32, rises: f32, up: f32, soft: f32, a: f32, b: f32, left: f32, right: f32 }
+pub struct Noises { all: [Knock; 12], next: u64, noise: dsp.Noise, rate: f32, count: u64, pub busy: u64 }
+pub fn Noises.new(rate: f32) -> Noises {
+    Noises { all: [Knock { wait: 0, thud: 0.0, dies: 0.0, y: 0.0, v: 0.0, pull: 0.0, rustle: 0.0, fades: 0.0, rises: 0.0, up: 0.0, soft: 0.0, a: 0.0, b: 0.0, left: 0.0, right: 0.0 }; 12], next: 0, noise: dsp.Noise.new(1897), rate, count: 0, busy: 0 }
+}
+/// Makes one of them at `place`, from -1 for the lowest key to 1, `loud` from 0 to 1.
+pub fn Noises.make(mut n: Noises, kind: Clatter, place: f32, loud: f32) {
+    if loud <= 0.0 { return }
+    n.count += 1
+    let luck = chance(n.count, 7)
+    // When, the thud's pitch, how long it lasts and how loud it is, and the same for the rustle, whose pitch is where it gets dull.
+    let (wait, hz, long, thud, dull, lasts, rustle): (f32, f32, f32, f32, f32, f32, f32) = match kind {
+        .KeyDown => (0.0025, 118.0 + 34.0 * place, 0.022, 1.0, 1500.0, 0.007, 1.0)
+        .KeyUp => (0.012, 165.0 + 40.0 * place, 0.016, 0.55, 1100.0, 0.010, 0.5)
+        .Felt => (0.002, 240.0, 0.010, 0.10, 900.0, 0.035, 0.7)
+        .PedalDown => (0.0, 72.0, 0.045, 1.0, 420.0, 0.090, 1.6)
+        .PedalUp => (0.010, 96.0, 0.030, 0.9, 800.0, 0.040, 1.2)
+    }
+    let turn = std.f32.TAU * hz * (1.0 + 0.10 * luck) / n.rate
+    let (l, r) = dsp.pan(place * 0.5)
+    // The one that has been going on for the longest gives way.
+    n.all[n.next] = Knock {
+        wait: (wait * n.rate).to_u64(), thud: 1.0, dies: dsp.keep_for(n.rate, long), y: 0.0, v: turn * thud * loud, pull: turn * turn
+        rustle: rustle * loud * (1.0 + 0.3 * luck), fades: dsp.keep_for(n.rate, lasts), rises: 0.0, up: 1.0 - dsp.keep_for(n.rate, lasts * 0.12), soft: 1.0 - dsp.keep_for(n.rate, 1.0 / (std.f32.TAU * dull)), a: 0.0, b: 0.0, left: l, right: r
+    }
+    n.next = (n.next + 1) % 12
+    n.busy = std.num.max(n.busy, (n.rate * 0.6).to_u64())
+}
+@inline
+pub fn Noises.next(mut n: Noises) -> (f32, f32) {
+    if n.busy == 0 { return (0.0, 0.0) }
+    n.busy -= 1
+    let (x, l, r) = (n.noise.next(), 0.0f32, 0.0f32)
+    for k in mut n.all {
+        if k.thud < 0.000_1 && k.rustle < 1.0e-7 { continue }
+        if k.wait > 0 { k.wait -= 1; continue }
+        k.v -= k.y * k.pull
+        k.y += k.v
+        k.thud *= k.dies
+        k.rustle *= k.fades
+        k.rises += (1.0 - k.rises) * k.up
+        k.a += (x * k.rustle * k.rises - k.a) * k.soft
+        k.b += (k.a - k.b) * k.soft
+        let y = k.y * k.thud * k.rises + k.b * 3.0
+        l += y * k.left
+        r += y * k.right
+    }
+    if n.busy == 0 { n.noise.restart() }
+    (l, r)
+}
+
+/// Eight paths that sound takes through a room, each feeding all the others.
+pub struct Room { past: Vec<simd<f32, 8>>, at: u64, mask: u64, lengths: [u64; 8], keep: simd<f32, 8>, dull: simd<f32, 8>, soft: f32, low: simd<f32, 8>, thin: f32, early: dsp.Delay, taps: [u64; 8], rate: f32, set: f32 }
+priv const PATHS: [f32; 8] = [0.0297, 0.0341, 0.0389, 0.0437, 0.0499, 0.0559, 0.0613, 0.0697]
+priv const TAPS: [f32; 8] = [0.0067, 0.0083, 0.0131, 0.0117, 0.0193, 0.0179, 0.0283, 0.0311]
+pub fn Room.new(rate: f32, size: f32) -> Room {
+    let count: u64 = 64
+    while count.to_f32() < rate * 0.16 { count *= 2 }
+    let zero = dsp.wide.all(0.0)
+    let r = Room { past: Vec.filled(count, zero), at: 0, mask: count - 1, lengths: [1; 8], keep: zero, dull: zero, soft: 0.0, low: zero, thin: std.f32.TAU * 110.0 / rate, early: dsp.Delay.new(rate, 0.09), taps: [1; 8], rate, set: -1.0 }
+    r.resize(size)
+    r
+}
+/// How long it takes to fall by 60 dB.
+pub fn Room.seconds(size: f32) -> f32 { 0.35 + 5.2 * size * size }
+/// From a parlour at 0 to a cathedral at 1.
+pub fn Room.resize(mut r: Room, size: f32) {
+    if size == r.set { return }
+    r.set = size
+    let (scale, seconds) = (0.45 + 1.7 * size, Room.seconds(size))
+    let keep = [0.0f32; 8]
+    for i in 0..8 {
+        r.lengths[i] = (PATHS[i] * scale * r.rate).to_u64()
+        r.taps[i] = (TAPS[i] * scale * r.rate).to_u64()
+        keep[i] = dsp.gain(-60.0 * PATHS[i] * scale / seconds)
+    }
+    r.keep = std.simd.f32x8.from_array(keep)
+    r.soft = 1.0 - dsp.keep_for(r.rate, 1.0 / (std.f32.TAU * (6800.0 - 3000.0 * size)))
+}
+priv const SIDES: simd<f32, 8> = std.simd.f32x8.from_array([1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0])
+priv const OTHERS: simd<f32, 8> = std.simd.f32x8.from_array([0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0])
+priv const SIGNS: simd<f32, 8> = std.simd.f32x8.from_array([1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0])
+/// Only what the room adds.
+@inline
+pub fn Room.next(mut r: Room, left: f32, right: f32) -> (f32, f32) {
+    let out = [0.0f32; 8]
+    for i in 0..8 { out[i] = r.past[(r.at + r.mask + 1 - r.lengths[i]) & r.mask].lane(i) }
+    let y = std.simd.f32x8.from_array(out) * r.keep
+    r.dull += (y - r.dull) * r.soft
+    r.low += (r.dull - r.low) * r.thin
+    let d = r.dull - r.low * 0.25
+    // What comes back from the walls first.
+    r.early.push((left + right) * 0.5)
+    let l = r.early.ago(r.taps[0]) * 0.55 - r.early.ago(r.taps[2]) * 0.42 + r.early.ago(r.taps[4]) * 0.33 - r.early.ago(r.taps[6]) * 0.24
+    let q = r.early.ago(r.taps[1]) * 0.55 - r.early.ago(r.taps[3]) * 0.42 + r.early.ago(r.taps[5]) * 0.33 - r.early.ago(r.taps[7]) * 0.24
+    r.past[r.at & r.mask] = d - dsp.wide.sum(d) * 0.25 + SIDES * (left * 0.30 + l * 0.35) + OTHERS * (right * 0.30 + q * 0.35)
+    r.at += 1
+    (l * 0.5 + dsp.wide.sum(d * SIDES * SIGNS) * 0.8, q * 0.5 + dsp.wide.sum(d * OTHERS * SIGNS) * 0.8)
+}

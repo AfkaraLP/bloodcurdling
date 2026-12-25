@@ -1,0 +1,472 @@
+/// What of the window doesn't move: six pianos with their lids off, a curtain behind them, the keys, and the cards for the knobs.
+/// Made pixel by pixel whenever another piano is rolled in, and then kept.
+namespace guignol
+
+pub const WIDTH: f32 = 1160.0
+pub const HEIGHT: f32 = 780.0
+
+// --- Where everything is
+
+/// The inside of the piano, the board with its name, and the keys.
+pub fn inside() -> panel.Rect { panel.rect(0.0, 72.0, WIDTH, 300.0) }
+pub fn fallboard() -> panel.Rect { panel.rect(0.0, 372.0, WIDTH, 44.0) }
+pub fn keyboard() -> panel.Rect { panel.rect(42.0, 422.0, 1076.0, 98.0) }
+
+pub fn hammer_card() -> panel.Rect { panel.rect(14.0, 532.0, 178.0, 236.0) }
+pub fn string_card() -> panel.Rect { panel.rect(200.0, 532.0, 376.0, 236.0) }
+pub fn pedal_card() -> panel.Rect { panel.rect(584.0, 532.0, 214.0, 236.0) }
+pub fn room_card() -> panel.Rect { panel.rect(806.0, 532.0, 340.0, 236.0) }
+
+priv const WHITES: [u64; 7] = [0, 2, 4, 5, 7, 9, 11]
+/// Whether a key is one of the short ones.
+pub fn is_black(key: u64) -> bool { let n = (key + LOWEST) % 12; n == 1 || n == 3 || n == 6 || n == 8 || n == 10 }
+/// Where a key is.
+pub fn key_rect(key: u64) -> panel.Rect {
+    let (k, note) = (keyboard(), key + LOWEST)
+    let wide = k.width / 52.0
+    let before: u64 = 0
+    for w in WHITES { if w < note % 12 { before += 1 } }
+    let whites = (note / 12 * 7 + before - 12).to_f32()
+    if !is_black(key) { return panel.rect(k.x + whites * wide, k.y, wide, k.height) }
+    // Those between two others lean outwards, or no fingers would fit between them.
+    let lean: f32 = match note % 12 { 1 | 6 => -1.6, 3 | 10 => 1.6, _ => 0.0 }
+    panel.rect(k.x + whites * wide - 6.2 + lean, k.y, 12.4, 62.0)
+}
+/// The key at a place.
+pub fn key_at(p: panel.Point) -> Option<u64> {
+    for pass in 0..2 { for key in 0..KEYS { if is_black(key) == (pass == 0) && key_rect(key).contains(p) { return .Some(key) } } }
+    .None
+}
+
+pub fn Piano.is_upright(p: Piano) -> bool { !p.build().shifts }
+/// Where the strings of a key pass over its hammer. The frame's struts stand between the groups.
+pub fn string_x(key: u64) -> f32 {
+    let struts: f32 = if key < 20 { 0.0 } else if key < 44 { 1.0 } else if key < 68 { 2.0 } else { 3.0 }
+    54.0 + 11.55 * key.to_f32() + 13.0 * struts
+}
+/// The line that the hammers stand in, and the dampers.
+pub fn Piano.hammer_y(p: Piano) -> f32 { if p.is_upright() { 298.0 } else { 312.0 } }
+pub fn Piano.damper_y(p: Piano) -> f32 { if p.is_upright() { 334.0 } else { 276.0 } }
+/// The far edge of the case of a grand at `x`.
+pub fn Piano.edge(p: Piano, x: f32) -> f32 {
+    let at: [(f32, f32); 11] = match p {
+        .Countess => [(36.0, 96.0), (190.0, 84.0), (300.0, 88.0), (390.0, 112.0), (480.0, 146.0), (570.0, 176.0), (670.0, 198.0), (780.0, 214.0), (900.0, 228.0), (1020.0, 240.0), (1124.0, 248.0)]
+        .Revenant => [(36.0, 88.0), (210.0, 88.0), (222.0, 90.0), (300.0, 116.0), (400.0, 146.0), (500.0, 172.0), (610.0, 196.0), (730.0, 217.0), (860.0, 235.0), (1000.0, 249.0), (1124.0, 257.0)]
+        _ => [(36.0, 30.0), (240.0, 30.0), (330.0, 42.0), (420.0, 72.0), (500.0, 108.0), (590.0, 142.0), (690.0, 170.0), (800.0, 194.0), (910.0, 214.0), (1020.0, 230.0), (1124.0, 240.0)]
+    }
+    for i in 1..11 {
+        if x <= at[i].0 || i == 10 {
+            // A smooth line through all of them.
+            let (a, b, c, d) = (at[if i > 1 { i - 2 } else { 0 }], at[i - 1], at[i], at[if i < 10 { i + 1 } else { 10 }])
+            let t = ((x - b.0) / (c.0 - b.0)).clamp(0.0, 1.0)
+            let wide = c.0 - b.0
+            let (from, to) = ((c.1 - a.1) / (c.0 - a.0) * wide, (d.1 - b.1) / (d.0 - b.0) * wide)
+            let (t2, t3) = (t * t, t * t * t)
+            return b.1 * (2.0 * t3 - 3.0 * t2 + 1.0) + from * (t3 - 2.0 * t2 + t) + c.1 * (3.0 * t2 - 2.0 * t3) + to * (t3 - t2)
+        }
+    }
+    at[10].1
+}
+/// Whether a key's strings cross over the others.
+pub fn Piano.crosses(p: Piano, key: u64) -> bool { key < 20 && p != .Revenant }
+/// The two ends of a key's strings, from the pins on.
+pub fn Piano.string(p: Piano, key: u64) -> (panel.Point, panel.Point) {
+    let (x, k) = (string_x(key), key.to_f32())
+    if p.is_upright() {
+        if key < 20 { return (at(x + 4.0, 142.0), at(x + 74.0, 372.0)) }
+        let lean = (60.0 - k).max(0.0) * 0.55
+        return (at(x + lean * 0.6, 142.0 + 0.10 * k), at(x - lean, 372.0))
+    }
+    let front: f32 = 334.0
+    if p.crosses(key) {
+        let to = x + 158.0 - 1.5 * k
+        return (at(x, front), at(to, (p.edge(to) + 50.0).max(96.0) + 1.2 * k))
+    }
+    let to = x - (62.0 - k).max(0.0) * (if p == .Revenant { 0.0 } else { 1.7 })
+    (at(x, front), at(to, (p.edge(to) + 44.0).max(78.0)))
+}
+
+// --- Pictures from numbers
+
+@derive(Copy)
+priv struct Paint { r: f32, g: f32, b: f32 }
+priv fn paint(rgb: u32) -> Paint { Paint { r: ((rgb >> 16) & 255).to_f32(), g: ((rgb >> 8) & 255).to_f32(), b: (rgb & 255).to_f32() } }
+@inline priv fn Paint.lit(p: Paint, k: f32) -> Paint { Paint { r: p.r * k, g: p.g * k, b: p.b * k } }
+@inline priv fn Paint.to(p: Paint, q: Paint, t: f32) -> Paint { let t = t.max(0.0).min(1.0); Paint { r: p.r + (q.r - p.r) * t, g: p.g + (q.g - p.g) * t, b: p.b + (q.b - p.b) * t } }
+@inline priv fn Paint.plus(p: Paint, k: f32) -> Paint { Paint { r: p.r + k, g: p.g + k * 0.96, b: p.b + k * 0.9 } }
+@inline priv fn Paint.pack(p: Paint) -> u32 { (byte(p.r) << 16) | (byte(p.g) << 8) | byte(p.b) }
+@inline priv fn byte(x: f32) -> u32 { x.max(0.0).min(255.0).to_u32() }
+
+/// Always the same number between 0 and 1 for the same place.
+@inline
+priv fn dust(x: u32, y: u32) -> f32 {
+    let n = x.wrapping_mul(0x9E37_79B1).wrapping_add(y.wrapping_mul(0x85EB_CA77))
+    let n = (n ^ (n >> 15)).wrapping_mul(0xC2B2_AE3D)
+    ((n ^ (n >> 13)) & 4095).to_f32() / 4095.0
+}
+/// The same with soft hills between. For places above 0.
+@inline
+priv fn hills(x: f32, y: f32) -> f32 {
+    let (x, y) = (x.max(0.0), y.max(0.0))
+    let (i, j) = (x.to_u32(), y.to_u32())
+    let (u, v) = (x - i.to_f32(), y - j.to_f32())
+    let (u, v) = (u * u * (3.0 - 2.0 * u), v * v * (3.0 - 2.0 * v))
+    let top = dsp.mix(dust(i, j), dust(i + 1, j), u)
+    dsp.mix(top, dsp.mix(dust(i, j + 1), dust(i + 1, j + 1), u), v)
+}
+/// Fills `r` with what `f` makes of each place.
+priv fn texture(mut c: panel.Canvas, r: panel.Rect, f: (f32, f32) -> u32) {
+    let (w, h) = c.pixels_in(r)
+    if w == 0 || h == 0 { return }
+    let (across, down) = (r.width / w.to_f32(), r.height / h.to_f32())
+    let pixels: Vec<u32> = Vec.with_capacity(w * h)
+    for j in 0..h { let y = r.y + (j.to_f32() + 0.5) * down; for i in 0..w { pixels.push(f(r.x + (i.to_f32() + 0.5) * across, y)) } }
+    c.image(r, pixels, w, h)
+}
+pub fn at(x: f32, y: f32) -> panel.Point { panel.Point { x, y } }
+pub fn write(mut c: panel.Canvas, x: f32, y: f32, size: f32, color: panel.Color, text: str) {
+    c.text(at(x - panel.text_width(text, size) * 0.5, y), size, color, text)
+}
+/// Light or shade that is `strong` at one end of `r` and gone at the other.
+priv fn shade(mut c: panel.Canvas, r: panel.Rect, color: panel.Color, strong: f32, from_top: bool) {
+    let rows = r.rows(std.num.max(r.height.to_u64(), 1))
+    for i in 0..rows.len() {
+        let t = (i.to_f32() + 0.5) / rows.len().to_f32()
+        let t = if from_top { 1.0 - t } else { t }
+        c.fill(rows[i], 0.0, color.fade(strong * t * t))
+    }
+}
+
+// --- The pianos
+
+/// What a piano is made of: its wood, dark and light, how much it's flamed and how much it shines, the frame, the soundboard, the
+/// long keys and the short ones, the letters, and the felt.
+@derive(Copy)
+pub struct Finish { dark: u32, light: u32, figure: f32, gloss: f32, frame: u32, board: u32, pub long: u32, pub short: u32, pub ink: u32, pub felt: u32 }
+pub fn Piano.finish(p: Piano) -> Finish {
+    match p {
+        .Leviathan => Finish { dark: 0x07_0608, light: 0x16_1417, figure: 0.0, gloss: 1.0, frame: 0xD0_9C48, board: 0xC8_8A48, long: 0xF8_F4EA, short: 0x14_1214, ink: 0xE6_C078, felt: 0xA0_1018 }
+        .Countess => Finish { dark: 0x3A_1A0C, light: 0x9A_5426, figure: 1.0, gloss: 0.7, frame: 0xC8_8E3E, board: 0xD0_9654, long: 0xF6_EDD8, short: 0x1C_1412, ink: 0xF2_CE88, felt: 0x7A_1020 }
+        .Widow => Finish { dark: 0x1C_0B09, light: 0x4C_1E15, figure: 0.35, gloss: 0.3, frame: 0x6E_5A3E, board: 0x86_5C34, long: 0xE6_D8B8, short: 0x20_1A18, ink: 0xC4_A468, felt: 0x4A_1016 }
+        .Shroud => Finish { dark: 0x20_2124, light: 0x40_4246, figure: 0.1, gloss: 0.12, frame: 0x54_5458, board: 0x9A_8264, long: 0xEC_E8E0, short: 0x26_2628, ink: 0xD8_D4CC, felt: 0x8E_8A86 }
+        .Revenant => Finish { dark: 0x6A_3012, light: 0xC8_7A36, figure: 0.55, gloss: 0.5, frame: 0xA8_6A34, board: 0xD8_A868, long: 0x1E_1A18, short: 0xF0_E4CC, ink: 0xFF_E2A8, felt: 0x20_4A34 }
+        .Rattlebones => Finish { dark: 0x4A_2A10, light: 0x9C_6A2C, figure: 0.4, gloss: 0.25, frame: 0x3A_3634, board: 0xA8_7840, long: 0xE0_CC9C, short: 0x2A_201A, ink: 0xF6_D890, felt: 0xB0_2A14 }
+    }
+}
+/// The wood of the case, with its grain along `x`.
+priv fn wood(f: Finish, x: f32, y: f32) -> Paint {
+    let bend = hills(x * 0.011 + 3.0, y * 0.02 + 7.0) * 26.0 * (0.4 + f.figure)
+    let grain = hills(x * 0.02 + 40.0, (y + bend) * 0.55 + 90.0) * 0.6 + hills(x * 0.09, (y + bend) * 1.6) * 0.4
+    let flame = hills((x + bend * 3.0) * 0.045 + 9.0, (y - bend) * 0.03 + 4.0)
+    paint(f.dark).to(paint(f.light), 0.18 + 0.55 * grain + f.figure * (flame - 0.45) * 1.1)
+}
+/// The curtain of the theatre, darker towards the wings.
+priv fn curtain(x: f32, y: f32) -> Paint {
+    let fold = dsp.sine(x * 0.021 + 0.35 * dsp.sine(x * 0.0043) + 0.00035 * y * dsp.sine(x * 0.009)) * 0.5 + 0.5
+    let small = dsp.sine(x * 0.063 + 0.2 + y * 0.0009) * 0.5 + 0.5
+    let light = 0.10 + 0.75 * fold * fold + 0.16 * small
+    let near = 1.0 - ((x - 760.0) / 640.0) * ((x - 760.0) / 640.0)
+    paint(0x86_0A16).lit(light * near.max(0.12) * (0.42 + 0.0021 * (372.0 - y)) * (0.96 + 0.08 * dust(x.to_u32(), y.to_u32())))
+}
+/// Cast iron under bronze paint, or whatever else the frame is.
+priv fn frame(f: Finish, x: f32, y: f32) -> Paint {
+    let rough = hills(x * 0.7, y * 0.7) * 0.10 + dust(x.to_u32(), y.to_u32()) * 0.04
+    let sheen = 0.78 + 0.34 * hills(x * 0.006 + 2.0, y * 0.012 + 5.0) + 0.22 * hump((x - y * 0.8 - 420.0) / 210.0)
+    paint(f.frame).lit(sheen * (0.93 + rough))
+}
+priv fn spruce(f: Finish, x: f32, y: f32) -> Paint {
+    let across = x * 0.62 + y * 0.78
+    let lines = hills(across * 0.42 + 100.0, (x - y).abs() * 0.01) * 0.7 + hills(across * 1.1 + 400.0, (x - y).abs() * 0.02) * 0.3
+    paint(f.board).lit(0.56 + 0.34 * lines + 0.18 * hills(x * 0.008, y * 0.01 + 3.0))
+}
+/// Light that catches an edge, as strong as the finish shines.
+priv fn bevel(f: Finish, t: f32) -> f32 { (150.0 * hump((t - 0.26) * 7.0) + 40.0 * hump((t - 0.75) * 5.0)) * (0.12 + 0.88 * f.gloss) }
+
+priv fn paint_grand(mut c: panel.Canvas, p: Piano) {
+    let (f, r) = (p.finish(), inside())
+    texture(mut c, r) { x, y =>
+        let edge = p.edge(x)
+        // Straight up is further than straight across where the edge is steep.
+        let slope = (p.edge(x + 2.0) - p.edge(x - 2.0)) * 0.25
+        let deep = ((y - edge) / (1.0 + slope * slope).sqrt()).min(x - 26.0).min(WIDTH - 26.0 - x)
+        let color = if deep < 0.0 {
+            curtain(x, y).lit((1.0 + deep * 0.0).min(0.25 - deep * 0.022))
+        } else if deep < 15.0 {
+            wood(f, x, y).plus(bevel(f, deep / 15.0) * (0.55 + 0.45 * hills(x * 0.013, y * 0.02)))
+        } else if deep < 21.0 {
+            wood(f, x, y).lit(0.35)
+        } else if deep < 47.0 && y < 290.0 {
+            // The band that the strings are hooked to, rounded at its inner edge.
+            let t = (deep - 21.0) / 26.0
+            frame(f, x, y).lit(0.86 + 0.30 * hump((t - 0.12) * 6.0) - 0.45 * (t - 0.86).max(0.0) * 7.0)
+        } else {
+            let shadow = 0.45 + 0.55 * ((deep - 47.0) / 12.0).clamp(0.0, 1.0)
+            spruce(f, x, y).lit(shadow)
+        }
+        color.pack()
+    }
+    // Round holes in the frame, where there is room for them.
+    if p != .Revenant {
+        for i in 0..11 {
+            let x = 500.0 + 56.0 * i.to_f32()
+            let y = p.edge(x) + 34.0
+            c.disc(at(x, y), 5.4, panel.hex(f.frame).mix(panel.hex(0), 0.55))
+            c.disc(at(x + 0.5, y + 0.9), 4.6, panel.hex(0x14_0C08))
+        }
+    }
+    // The bridges.
+    let bridge: Vec<panel.Point> = []
+    for key in (if p == .Revenant { 0u64 } else { 20 })..KEYS { let (_, b) = p.string(key); bridge.push(at(b.x + 1.0, b.y + 15.0)) }
+    rail(mut c, bridge, 8.0)
+    paint_struts(mut c, p, f)
+    if p != .Revenant {
+        let low: Vec<panel.Point> = []
+        for key in 0..20 { let (a, b) = p.string(key); low.push(at(b.x + (a.x - b.x) * 0.10, b.y + (a.y - b.y) * 0.10)) }
+        rail(mut c, low, 9.0)
+    }
+    // The gap that the hammers come up through, and the web that the pins sit in.
+    c.fill(panel.rect(41.0, 297.0, 1078.0, 32.0), 3.0, panel.hex(0x0A_0607))
+    for key in 0..KEYS { hammer(mut c, p, key, 0.0) }
+    texture(mut c, panel.rect(41.0, 329.0, 1078.0, 43.0)) { x, y => frame(f, x, y).lit(1.05 - 0.25 * ((y - 329.0) / 43.0) + 0.35 * hump((y - 331.0) * 0.6)).pack() }
+    c.fill(panel.rect(41.0, 333.0, 1078.0, 5.0), 1.0, panel.hex(f.felt))
+    shade(mut c, panel.rect(41.0, 329.0, 1078.0, 5.0), panel.hex(0), 0.25, true)
+    for key in 0..KEYS { pins(mut c, key, 344.0, 1.0) }
+    for key in 0..KEYS { if !p.crosses(key) { resting(mut c, p, key) } }
+    for key in 0..KEYS { if p.crosses(key) { resting(mut c, p, key) } }
+    for key in 0..FREE - LOWEST { damper(mut c, p, f, key, 0.0) }
+    shade(mut c, panel.rect(26.0, 360.0, WIDTH - 52.0, 12.0), panel.hex(0), 0.55, false)
+}
+/// A bridge: a rail of maple with its shadow, and light along its top.
+priv fn rail(mut c: panel.Canvas, points: [panel.Point], wide: f32) {
+    c.path([at(p.x + 2.0, p.y + 5.0) for p in points], wide + 1.0, panel.hex(0).fade(0.35))
+    c.path(points, wide, panel.hex(0x5A_3216))
+    c.path([at(p.x - 0.3, p.y - wide * 0.18) for p in points], wide * 0.45, panel.hex(0xA8_6E36))
+    c.path([at(p.x - 0.3, p.y - wide * 0.34) for p in points], 1.0, panel.hex(0xE0_B070).fade(0.7))
+}
+priv fn paint_struts(mut c: panel.Canvas, p: Piano, f: Finish) {
+    let body = panel.hex(f.frame)
+    for key in [20u64, 44, 68] {
+        let ((a, b), (d, e)) = (p.string(key), p.string(key - 1))
+        let from = at(a.x - 12.0, if p.is_upright() { 130.0 } else { a.y })
+        let top = if p.crosses(key - 1) { b } else { at((b.x + e.x) * 0.5, (b.y + e.y) * 0.5) }
+        let _ = d
+        let to = if p.is_upright() { at(if key == 20 { a.x - 24.0 } else { top.x }, 372.0) } else { at(if key == 20 { top.x - 9.0 } else { top.x }, top.y - 12.0) }
+        c.line(at(from.x + 4.0, from.y + 5.0), at(to.x + 4.0, to.y + 6.0), 9.0, panel.hex(0).fade(0.32))
+        c.line(from, to, 9.0, body.mix(panel.hex(0), 0.38))
+        c.line(at(from.x - 0.8, from.y), at(to.x - 0.8, to.y), 6.0, body.mix(panel.hex(0xFF_FFFF), 0.06))
+        c.line(at(from.x - 2.2, from.y), at(to.x - 2.2, to.y), 1.4, body.mix(panel.hex(0xFF_FFFF), 0.5))
+    }
+}
+/// The tuning pins of a key, each string a row further up.
+priv fn pins(mut c: panel.Canvas, key: u64, top: f32, way: f32) {
+    let (x, n) = (string_x(key), wires(key + LOWEST))
+    for i in 0..n {
+        let p = at(x + (i.to_f32() - (n - 1).to_f32() * 0.5) * 2.6, top + way * (i * 8 + (key % 2) * 3).to_f32())
+        c.disc(at(p.x + 0.8, p.y + 1.3), 2.2, panel.hex(0).fade(0.45))
+        c.disc(p, 2.0, panel.hex(0x4C_4E56))
+        c.disc(at(p.x - 0.5, p.y - 0.6), 1.0, panel.hex(0xE2_E6EE))
+    }
+}
+/// How thick a string is, and its color: copper around the low ones.
+pub fn wire(key: u64) -> (f32, panel.Color) {
+    let k = key.to_f32()
+    if key < 20 { (3.0 - 0.06 * k, panel.hex(0xD0_7C46)) } else { (1.0, panel.hex(0xC8_CCD4)) }
+}
+/// How far each string of a key is to the side.
+pub fn beside(key: u64, i: u64) -> f32 { let n = wires(key + LOWEST); (i.to_f32() - (n - 1).to_f32() * 0.5) * (if n == 2 { 3.6 } else { 2.6 }) }
+priv fn resting(mut c: panel.Canvas, p: Piano, key: u64) {
+    let ((a, b), (thick, color)) = (p.string(key), wire(key))
+    for i in 0..wires(key + LOWEST) {
+        let off = beside(key, i)
+        let (from, to) = (at(a.x + off, a.y), at(b.x + off, b.y))
+        c.line(at(from.x + 2.0, from.y + 2.0), at(to.x + 3.0, to.y + 5.0), thick, panel.hex(0).fade(0.28))
+        // On to its pin.
+        if !p.is_upright() { c.line(from, at(string_x(key) + (i.to_f32() - (wires(key + LOWEST) - 1).to_f32() * 0.5) * 2.6, 343.0 + (i * 8 + (key % 2) * 3).to_f32()), thick.min(1.0), panel.hex(0xB0_B4BC).fade(0.8)) }
+        else { c.line(at(string_x(key) + (i.to_f32() - (wires(key + LOWEST) - 1).to_f32() * 0.5) * 2.6, 127.0 - (i * 8 + (key % 2) * 3).to_f32()), from, thick.min(1.0), panel.hex(0xB0_B4BC).fade(0.8)) }
+        c.line(from, to, thick, color.mix(panel.hex(0), 0.30))
+        c.line(at(from.x - thick * 0.2, from.y), at(to.x - thick * 0.2, to.y), thick * 0.45, color.mix(panel.hex(0xFF_FFFF), 0.42).fade(0.85))
+    }
+}
+/// One hammer, `hot` from having struck.
+pub fn hammer(mut c: panel.Canvas, p: Piano, key: u64, hot: f32) {
+    let (x, y) = (string_x(key), p.hammer_y())
+    let felt = panel.hex(match p { .Revenant => 0xB8_8A58, .Widow => 0xC8_B898, .Shroud => 0xC4_C0B8, .Rattlebones => 0xD0_BC90, _ => 0xEA_E0CC }).mix(panel.hex(0xFF_6040), hot * 0.75)
+    let small = 1.0 - 0.22 * key.to_f32() / 88.0
+    let up = -3.0 * hot
+    if p.is_upright() {
+        // From the front: the shank below, and the felt around its wooden core.
+        c.fill(panel.rect(x - 1.3, y + 8.0, 2.6, 66.0), 0.0, panel.hex(0x9A_6A3A))
+        c.fill(panel.rect(x - 4.4, y - 13.0 * small + up, 8.8, 25.0 * small), 3.6, panel.hex(0).fade(0.5))
+        c.fill(panel.rect(x - 4.0, y - 14.0 * small + up, 8.0, 25.0 * small), 3.4, felt.mix(panel.hex(0), 0.22))
+        c.fill(panel.rect(x - 3.4, y - 13.4 * small + up, 4.6, 22.0 * small), 2.2, felt)
+        c.fill(panel.rect(x - 1.4, y - 2.0, 2.8, 12.0), 1.0, panel.hex(0x7A_4A24))
+        if p == .Rattlebones { c.disc(at(x, y - 9.0 + up), 2.5, panel.hex(0x7A_5A20)); c.disc(at(x - 0.4, y - 9.5 + up), 1.6, panel.hex(0xFF_E08A)) }
+        return
+    }
+    c.fill(panel.rect(x - 4.4, y - 11.0 * small, 8.8, 24.0 * small), 3.0, felt.mix(panel.hex(0), 0.52 - 0.35 * hot))
+    c.fill(panel.rect(x - 3.6, y - 10.0 * small, 7.2, 19.0 * small), 3.0, felt.mix(panel.hex(0), 0.26 - 0.26 * hot))
+    c.fill(panel.rect(x - 1.8, y - 8.0 * small, 2.6, 14.0 * small), 1.3, felt.mix(panel.hex(0), 0.08 - 0.08 * hot))
+}
+
+/// The wooden head of a damper, `up` from 0 to 1.
+pub fn damper(mut c: panel.Canvas, p: Piano, f: Finish, key: u64, up: f32) {
+    let (x, y) = (string_x(key), p.damper_y())
+    let body = panel.hex(match p { .Revenant => 0x6A_3C1C, .Countess => 0x24_1008, _ => 0x12_1012 })
+    if p.is_upright() {
+        // The one at rest is in the picture already.
+        if up > 0.0 { c.fill(panel.rect(x - 4.6, y - 9.0, 9.2, 13.0), 0.0, panel.hex(0x0A_0607)); c.fill(panel.rect(x - 1.3, y - 9.0, 2.6, 13.0), 0.0, panel.hex(0x9A_6A3A)) }
+        let y = y + 5.0 * up
+        c.fill(panel.rect(x - 4.6, y - 9.0, 9.2, 13.0), 1.5, body.mix(panel.hex(0xFF_FFFF), 0.18))
+        c.fill(panel.rect(x - 3.6, y - 8.0, 7.2, 5.0), 1.0, panel.hex(f.felt).mix(panel.hex(0xFF_FFFF), 0.25))
+        return
+    }
+    let small = 1.0 - 0.28 * key.to_f32() / 69.0
+    let (top, tall, off) = (y - 19.0 * small - 2.0 * up, 38.0 * small, 2.0 + 5.0 * up)
+    c.fill(panel.rect(x - 4.4 + off * 0.6, top + off, 9.0, tall), 1.6, panel.hex(0).fade(0.42 - 0.16 * up))
+    // The felt that sits on the strings sticks out in front.
+    c.fill(panel.rect(x - 3.8, top + 3.0, 7.6, tall), 1.2, panel.hex(0xD8_CCB8).mix(panel.hex(f.felt), 0.18))
+    c.fill(panel.rect(x - 4.6, top, 9.2, tall - 2.0), 1.6, body)
+    c.fill(panel.rect(x - 3.6, top + 1.0, 2.0, tall - 5.0), 1.0, body.mix(panel.hex(0xFF_FFFF), 0.30 + 0.25 * up))
+    c.fill(panel.rect(x - 4.0, top + 0.6, 8.0, 1.2), 0.6, body.mix(panel.hex(0xFF_FFFF), 0.45))
+}
+/// From where to where a damper hides its strings.
+pub fn Piano.hidden(p: Piano, key: u64) -> (f32, f32) {
+    if p.is_upright() || key + LOWEST >= FREE { return (0.0, 0.0) }
+    let small = 1.0 - 0.28 * key.to_f32() / 69.0
+    (p.damper_y() - 20.0 * small, p.damper_y() + 19.0 * small + 2.0)
+}
+
+priv fn paint_upright(mut c: panel.Canvas, p: Piano) {
+    let (f, r) = (p.finish(), inside())
+    texture(mut c, r) { x, y =>
+        let deep = (y - 78.0).min(x - 18.0).min(WIDTH - 18.0 - x)
+        let color = if deep < 0.0 { curtain(x, y).lit(0.5) } else if deep < 17.0 {
+            (if y - 78.0 < 17.0 { wood(f, x, y) } else { wood(f, y, x) }).plus(bevel(f, deep / 17.0))
+        } else if y < 136.0 {
+            frame(f, x, y).lit((0.55 + 0.45 * ((deep - 17.0) / 10.0).min(1.0)) * (1.0 + 0.3 * hump((y - 134.0) * 0.6)))
+        } else {
+            // The frame leaves openings, with the soundboard far behind.
+            let shadow = 0.36 + 0.42 * ((y - 136.0) / 26.0).min(1.0) * ((deep - 17.0) / 16.0).clamp(0.0, 1.0)
+            spruce(f, x, y).lit(shadow)
+        }
+        color.pack()
+    }
+    paint_struts(mut c, p, f)
+    c.fill(panel.rect(35.0, 134.0, WIDTH - 70.0, 5.0), 1.0, panel.hex(f.felt).mix(panel.hex(0), 0.15))
+    for key in 0..KEYS { pins(mut c, key, 126.0, -1.0) }
+    for key in 0..KEYS { if !p.crosses(key) { resting(mut c, p, key) } }
+    for key in 0..KEYS { if p.crosses(key) { resting(mut c, p, key) } }
+    // Below the hammers it's dark, and full of small parts.
+    shade(mut c, panel.rect(35.0, 262.0, WIDTH - 70.0, 48.0), panel.hex(0x08_0506), 0.8, false)
+    c.fill(panel.rect(35.0, 310.0, WIDTH - 70.0, 62.0), 0.0, panel.hex(0x08_0506).fade(0.82))
+    c.fill(panel.rect(35.0, 352.0, WIDTH - 70.0, 9.0), 2.0, panel.hex(f.dark).mix(panel.hex(f.light), 0.5))
+    for key in 0..KEYS { hammer(mut c, p, key, 0.0) }
+    for key in 0..FREE - LOWEST { damper(mut c, p, f, key, 0.0) }
+    if p == .Shroud { veil(mut c, f) }
+    shade(mut c, panel.rect(18.0, 360.0, WIDTH - 36.0, 12.0), panel.hex(0), 0.55, false)
+}
+/// The strip of felt between the hammers and the strings.
+priv fn veil(mut c: panel.Canvas, f: Finish) {
+    let r = panel.rect(38.0, 262.0, WIDTH - 76.0, 34.0)
+    c.fill(panel.rect(r.x, r.y + 5.0, r.width, r.height), 2.0, panel.hex(0).fade(0.4))
+    texture(mut c, r) { x, y =>
+        let wave = dsp.sine(x * 0.0125 + 0.2 * dsp.sine(x * 0.0031)) * 0.5 + 0.5
+        paint(f.felt).lit((0.55 + 0.35 * wave + 0.18 * hills(x * 1.3, y * 1.3)) * (1.08 - 0.012 * (y - r.y))).pack()
+    }
+    c.fill(panel.rect(r.x, r.y - 3.0, r.width, 5.0), 2.0, panel.hex(0x7A_5A34))
+    c.fill(panel.rect(r.x, r.y - 3.0, r.width, 1.4), 0.7, panel.hex(0xC8_A070))
+}
+
+/// One key as it is at rest, or `down`.
+pub fn paint_key(mut c: panel.Canvas, f: Finish, key: u64, down: f32) {
+    let r = key_rect(key)
+    let hot = panel.hex(0xE0_2030)
+    if is_black(key) {
+        let body = panel.hex(f.short)
+        let is_pale = f.short > 0x80_0000
+        c.fill(panel.rect(r.x + 1.5, r.y, r.width + 1.5, r.height + 4.0 - 3.0 * down), 2.5, panel.hex(0).fade(0.45))
+        c.fill(r, 2.4, body.mix(panel.hex(0), if is_pale { 0.32 } else { 0.5 }).mix(hot, 0.35 * down))
+        c.fill(panel.rect(r.x + 1.8, r.y, r.width - 3.6, r.height - 7.0 + 3.5 * down), 2.0, body.mix(panel.hex(0xFF_FFFF), if is_pale { 0.0 } else { 0.10 }).mix(hot, 0.45 * down))
+        c.fill(panel.rect(r.x + 2.6, r.y, 1.6, r.height - 11.0 + 3.5 * down), 0.8, panel.hex(0xFF_FFFF).fade(0.26))
+        return
+    }
+    let body = panel.hex(f.long)
+    let k = panel.rect(r.x + 0.6, r.y, r.width - 1.2, r.height - 3.0 + 2.0 * down)
+    c.fill(r, 0.0, panel.hex(0x08_0506))
+    c.fill(k, 2.6, body.mix(panel.hex(0), 0.30 + 0.12 * down))
+    c.fill(panel.rect(k.x, k.y, k.width, k.height - 4.0 + 3.0 * down), 2.4, body.mix(panel.hex(0), 0.02 + 0.10 * down).mix(hot, 0.20 * down))
+    c.fill(panel.rect(k.x, k.y, 1.0, k.height - 5.0), 0.5, panel.hex(0xFF_FFFF).fade(0.5 * (1.0 - down)))
+    if down > 0.0 { shade(mut c, panel.rect(k.x, k.y, k.width, 40.0), panel.hex(0x30_0008), 0.55 * down, true) }
+    // The upper boards throw their shadow on them.
+    shade(mut c, panel.rect(k.x, k.y, k.width, 12.0), panel.hex(0), 0.45, true)
+}
+priv fn paint_keyboard(mut c: panel.Canvas, p: Piano) {
+    let (f, k, b) = (p.finish(), keyboard(), fallboard())
+    texture(mut c, panel.rect(0.0, b.y, WIDTH, 154.0)) { x, y =>
+        let color = wood(f, x, y)
+        // The lid over the keys is round at the top, and mirrors what stands before it.
+        if y < b.y + b.height {
+            let t = (y - b.y) / b.height
+            return color.plus((34.0 * hump((t - 0.10) * 9.0) + 15.0 * hump((t - 0.62) * 2.6) * hills(x * 0.007, 3.0) * 1.6) * (0.15 + f.gloss)).lit(1.0 - 0.35 * (t - 0.8).max(0.0) * 5.0).pack()
+        }
+        color.lit(0.9 - 0.25 * ((y - 416.0) / 110.0)).plus(bevel(f, (x.min(WIDTH - x) - 14.0) / 26.0) * 0.35).pack()
+    }
+    c.fill(panel.rect(k.x - 3.0, k.y - 7.0, k.width + 6.0, k.height + 9.0), 1.0, panel.hex(0x06_0404))
+    c.fill(panel.rect(k.x, k.y - 5.0, k.width, 5.0), 0.0, panel.hex(f.felt))
+    for key in 0..KEYS { if !is_black(key) { paint_key(mut c, f, key, 0.0) } }
+    for key in 0..KEYS { if is_black(key) { paint_key(mut c, f, key, 0.0) } }
+    let (name, what) = p.about()
+    let ink = panel.hex(f.ink)
+    write(mut c, WIDTH * 0.5 + 0.8, b.y + 25.4, 23.0, panel.hex(0).fade(0.7), name)
+    write(mut c, WIDTH * 0.5, b.y + 24.0, 23.0, ink, name)
+    write(mut c, WIDTH * 0.5, b.y + 38.0, 9.5, ink.fade(0.75), what)
+}
+
+priv fn card(mut c: panel.Canvas, r: panel.Rect) {
+    c.fill(panel.rect(r.x + 2.0, r.y + 5.0, r.width, r.height), 9.0, panel.hex(0).fade(0.5))
+    c.fill(r, 8.0, panel.hex(0x16_1012))
+    shade(mut c, panel.rect(r.x + 2.0, r.y + 2.0, r.width - 4.0, 60.0), panel.hex(0x6A_1820), 0.20, true)
+    c.stroke(r, 8.0, 1.0, panel.hex(0x6A_4A34).fade(0.7))
+}
+/// The box the pedals come out of.
+pub fn lyre() -> panel.Rect { let r = pedal_card(); panel.rect(r.x + 12.0, r.y + 62.0, r.width - 24.0, 40.0) }
+priv fn paint_lyre(mut c: panel.Canvas, f: Finish) {
+    let (r, l) = (pedal_card(), lyre())
+    // Boards of a stage, with the light of the ramp on them.
+    texture(mut c, panel.rect(r.x + 3.0, r.y + 58.0, r.width - 6.0, r.height - 61.0)) { x, y =>
+        let plank = (x - r.x) / 26.0
+        let gap = hump((plank.fract() - 0.02) * 30.0)
+        let near = 1.0 - ((x - r.x - r.width * 0.5) / 130.0).abs()
+        paint(0x5A_3420).lit((0.30 + 0.45 * hills(x * 0.5, y * 0.03 + 11.0 * plank.floor())) * (0.35 + 0.65 * near) * (0.45 + 0.006 * (y - r.y)) * (1.0 - 0.8 * gap)).pack()
+    }
+    c.fill(panel.rect(l.x - 2.0, l.y + 6.0, l.width + 6.0, l.height + 12.0), 6.0, panel.hex(0).fade(0.5))
+    texture(mut c, l) { x, y => let t = (y - l.y) / l.height; wood(f, x, y).plus(bevel(f, t * 0.9) * 0.6).lit(1.1 - 0.45 * t).pack() }
+}
+
+/// Everything that stays where it is, for one of the pianos, and where its strings begin and end.
+pub struct Scene { pub still: panel.Canvas, piano: Piano, pub ends: Vec<(panel.Point, panel.Point)> }
+pub fn Scene.new(width: u64, height: u64, p: Piano) -> Scene {
+    let c = panel.Canvas.new(width, height, panel.Size { width: WIDTH.to_u32(), height: HEIGHT.to_u32() })
+    c.clear(panel.hex(0x0C_0809))
+    shade(mut c, panel.rect(0.0, 0.0, WIDTH, 44.0), panel.hex(0x48_1018), 0.40, false)
+    texture(mut c, panel.rect(0.0, 44.0, WIDTH, 28.0)) { x, y => curtain(x, y).lit(0.42).pack() }
+    for r in [hammer_card(), string_card(), pedal_card(), room_card()] { card(mut c, r) }
+    let s = Scene { still: c, piano: p, ends: [] }
+    s.furnish()
+    s
+}
+priv fn Scene.furnish(mut s: Scene) {
+    let p = s.piano
+    s.ends = [p.string(key) for key in 0..KEYS]
+    s.still.clip(inside())
+    if p.is_upright() { paint_upright(mut s.still, p) } else { paint_grand(mut s.still, p) }
+    s.still.unclip()
+    paint_keyboard(mut s.still, p)
+    paint_lyre(mut s.still, p.finish())
+}
+/// Rolls in another piano, if it's another.
+pub fn Scene.refresh(mut s: Scene, p: Piano) { if s.piano != p { s.piano = p; s.furnish() } }
+pub fn copy(from: [u32], mut to: Vec<u32>) requires from.len() <= to.len() {
+    let row = to.items.slice_mut(0, from.len())
+    for i in 0..row.len() { row[i] = from[i] }
+}

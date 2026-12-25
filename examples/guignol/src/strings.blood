@@ -1,0 +1,364 @@
+/// The strings while they sound, and the hammers that strike them.
+///
+/// Every overtone is an oscillator of two additions and a multiplication, and eight of them are worked out at once. A
+/// key has its own strings for good, so a note struck again meets a string that still moves, and nothing is ever cut off to make room.
+namespace guignol
+
+/// How many frames apart the slow things are, and the most that are worked out in one go.
+pub const TICK: u64 = 32
+
+/// Eight ways to move: how far they are out, how fast they go, and what each frame does to that.
+@derive(Copy)
+priv struct Modes { y: simd<f32, 8>, v: simd<f32, 8>, pull: simd<f32, 8>, keep: simd<f32, 8>, left: simd<f32, 8>, right: simd<f32, 8> }
+/// What is only needed while a hammer touches the string, or when a damper moves.
+@derive(Copy)
+priv struct Contact { read: simd<f32, 8>, hit: simd<f32, 8>, push: simd<f32, 8>, damp: simd<f32, 8>, pull: simd<f32, 8>, keep: simd<f32, 8> }
+/// What goes to the soundboard, still in eight parts that nobody has added up.
+pub struct Bus { left: [simd<f32, 8>; 32], right: [simd<f32, 8>; 32] }
+pub fn Bus.new() -> Bus { Bus { left: [dsp.wide.all(0.0); 32], right: [dsp.wide.all(0.0); 32] } }
+@inline
+pub fn Bus.clear(mut b: Bus, frames: u64) { let zero = dsp.wide.all(0.0); for i in 0..frames { b.left[i] = zero; b.right[i] = zero } }
+
+/// A hammer on its way into the string and back. All in metres and frames.
+@derive(Copy)
+priv struct Hammer {
+    on: bool
+    at: f32, speed: f32
+    /// Its felt pushes with `2^firm * squeezed^bite`, and it weighs `1 / light`.
+    firm: f32, bite: f32, light: f32
+    /// How far a push of one moves the string and the hammer apart within a frame.
+    gives: f32
+    /// How much of the blow goes straight into the wood.
+    knock: f32
+    age: u64
+}
+
+pub struct Key {
+    modes: Vec<Modes>, contact: Vec<Contact>
+    /// How many of the groups still sound.
+    live: u64
+    hammer: Hammer
+    /// The ringing along the wire.
+    iron: Modes, stretch: simd<f32, 8>
+    is_low: bool
+    /// Whether that's worth working out right now.
+    is_loud: bool
+    /// Which working out of the piano its strings are from.
+    from: u64
+    /// How far the damper is down: 1 lies on the strings.
+    felt: f32
+    pub is_down: bool
+    /// The middle pedal caught it while it was down.
+    pub is_held: bool
+    /// How far its strings swing, for the window.
+    pub swing: f32
+    pan: (f32, f32)
+}
+
+@inline
+priv fn group(table: [f32], row: u64, g: u64, field: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(table, row + HEAD + (g * FIELDS + field) * 8) }
+
+pub fn Key.new() -> Key {
+    let zero = dsp.wide.all(0.0)
+    let silent = Modes { y: zero, v: zero, pull: zero, keep: zero, left: zero, right: zero }
+    Key {
+        modes: Vec.filled(OWN, silent), contact: Vec.filled(OWN, Contact { read: zero, hit: zero, push: zero, damp: zero, pull: zero, keep: zero }), live: 0
+        hammer: Hammer { on: false, at: 0.0, speed: 0.0, firm: 0.0, bite: 2.0, light: 0.0, gives: 0.0, knock: 0.0, age: 0 }
+        iron: silent, stretch: zero, is_low: false, is_loud: false, from: 0, felt: 1.0, is_down: false, is_held: false, swing: 0.0, pan: (0.7, 0.7)
+    }
+}
+
+/// How a key is struck.
+@derive(Copy)
+pub struct Blow { pub speed: f32, pub firm: f32, pub bite: f32, pub weight: f32, pub soft: f32, pub knock: f32, pub iron: f32 }
+
+/// A hammer sets out for the strings of key number `key`.
+pub fn Key.strike(mut k: Key, key: u64, table: [f32], from: u64, blow: Blow, rate: f32) {
+    let row = key * ROW
+    let groups = table[row].to_u64()
+    for g in 0..OWN {
+        // What still sounds goes on, on strings that may have been changed.
+        let is_new = g >= k.live
+        if is_new { k.modes[g].y = dsp.wide.all(0.0); k.modes[g].v = dsp.wide.all(0.0) }
+        if k.from != from {
+            let (pull, keep) = (group(table, row, g, PULL), group(table, row, g, KEEP))
+            k.modes[g].left = group(table, row, g, LEFT)
+            k.modes[g].right = group(table, row, g, RIGHT)
+            k.modes[g].pull = pull
+            k.modes[g].keep = keep
+            k.contact[g].pull = pull
+            k.contact[g].keep = keep
+            k.contact[g].read = group(table, row, g, READ)
+            k.contact[g].damp = group(table, row, g, DAMP)
+        }
+        k.contact[g].hit = group(table, row, g, HIT) * (1.0 - blow.soft) + group(table, row, g, SOFT_HIT) * blow.soft
+        k.contact[g].push = group(table, row, g, PUSH) * (1.0 - blow.soft) + group(table, row, g, SOFT_PUSH) * blow.soft
+    }
+    if k.from != from {
+        k.iron.pull = group(table, row, IRON, PULL)
+        k.iron.keep = group(table, row, IRON, KEEP)
+        k.iron.left = group(table, row, IRON, LEFT)
+        k.iron.right = group(table, row, IRON, RIGHT)
+        k.pan = (table[row + HEAD + (IRON * FIELDS + LEFT) * 8], table[row + HEAD + (IRON * FIELDS + RIGHT) * 8])
+        k.from = from
+    }
+    k.stretch = group(table, row, IRON, READ) * blow.iron
+    k.is_low = blow.iron > 0.0 && key < 52
+    // A key lifts its damper before the hammer gets anywhere.
+    k.felt = 0.0
+    k.is_loud = k.is_low
+    k.damp()
+    let light = 1.0 / (blow.weight * rate * rate)
+    let gives = dsp.mix(table[row + 1], table[row + 2], blow.soft)
+    // The string may be anywhere right now, and the hammer meets it there.
+    let there = k.place()
+    k.hammer = Hammer { on: true, at: there, speed: blow.speed / rate, firm: blow.firm, bite: blow.bite, light, gives: gives + light, knock: blow.knock, age: 0 }
+    k.live = groups
+}
+/// Where the string is under the hammer.
+priv fn Key.place(k: Key) -> f32 {
+    let sum = dsp.wide.all(0.0)
+    for g in 0..k.live { sum += k.modes[g].y * k.contact[g].read }
+    dsp.wide.sum(sum)
+}
+/// Sets every overtone to how much the damper lets it ring.
+priv fn Key.damp(mut k: Key) {
+    let one = dsp.wide.all(1.0)
+    for g in 0..OWN {
+        let c = k.contact[g]
+        let x = c.damp * k.felt
+        // The part lost each frame, on top of what is lost anyway.
+        let lost = x * (one - x * 0.5)
+        let left = one - lost
+        k.modes[g].pull = lost * (one - c.keep * left) + left * c.pull
+        k.modes[g].keep = c.keep * left * left
+    }
+}
+
+/// Once every [[TICK]] frames: the damper moves, `lift` being how far it's kept off the strings, and overtones that nobody hears any more are left out.
+pub fn Key.tick(mut k: Key, lift: f32, quick: f32) {
+    let to = 1.0 - lift
+    if k.felt != to {
+        let on = k.felt + (to - k.felt) * quick
+        k.felt = if (on - to).abs() < 0.002 { to } else { on }
+        if k.live > 0 { k.damp() }
+    }
+    if k.live == 0 || k.hammer.on { return }
+    let m = k.modes[k.live - 1]
+    let far = (m.y * m.y + m.v * m.v / (m.pull + 1.0e-12)) * (m.left * m.left + m.right * m.right)
+    if k.is_loud && k.motion() < 1.0 {
+        k.is_loud = (k.iron.y * k.iron.y + k.iron.v * k.iron.v / (k.iron.pull + 1.0e-12)).reduce_max() > 1.0e-4
+        if !k.is_loud { k.iron.y = dsp.wide.all(0.0); k.iron.v = dsp.wide.all(0.0) }
+    }
+    if far.reduce_max() < 2.0e-8 { k.live -= 1 }
+}
+pub fn Key.sounds(k: Key) -> bool { k.live > 0 }
+pub fn Key.lifted(k: Key) -> f32 { 1.0 - k.felt }
+/// The same for what its strings catch from others. Those that were struck don't: what they do to the bridge is in how they fade already.
+pub fn Key.lift_for_others(k: Key) -> f32 { if k.live > 0 { 0.0 } else { 1.0 - k.felt } }
+/// How strongly the first overtones move, for the window and for how loud the damper is.
+pub fn Key.motion(k: Key) -> f32 {
+    if k.live == 0 { return 0.0 }
+    let m = k.modes[0]
+    dsp.wide.sum((m.y * m.y + m.v * m.v / (m.pull + 1.0e-12)) * (m.left * m.left + m.right * m.right)).sqrt()
+}
+
+/// Four groups at once, so that none has to wait for its own last step.
+@inline
+priv fn four(mut modes: [Modes], mut out: Bus, frames: u64) {
+    let (a, b, c, d) = (modes[0], modes[1], modes[2], modes[3])
+    for i in 0..frames {
+        a.v = a.v * a.keep - a.y * a.pull
+        b.v = b.v * b.keep - b.y * b.pull
+        c.v = c.v * c.keep - c.y * c.pull
+        d.v = d.v * d.keep - d.y * d.pull
+        a.y += a.v
+        b.y += b.v
+        c.y += c.v
+        d.y += d.v
+        out.left[i] = d.y.fma(d.left, c.y.fma(c.left, b.y.fma(b.left, a.y.fma(a.left, out.left[i]))))
+        out.right[i] = d.y.fma(d.right, c.y.fma(c.right, b.y.fma(b.right, a.y.fma(a.right, out.right[i]))))
+    }
+    modes[0] = a
+    modes[1] = b
+    modes[2] = c
+    modes[3] = d
+}
+/// The next `frames` of a key, added to `out`. `own` is only for working things out in.
+pub fn Key.next(mut k: Key, mut out: Bus, mut own: Bus, frames: u64) {
+    if !k.is_loud { k.swing_on(mut out, frames); return }
+    // The low strings also ring along the wire, and for that it takes what this key does alone.
+    own.clear(frames)
+    k.swing_on(mut own, frames)
+    let m = k.iron
+    for i in 0..frames {
+        let x = dsp.wide.sum(own.left[i]) + dsp.wide.sum(own.right[i])
+        m.v = m.v * m.keep - m.y * m.pull + k.stretch * (x * x)
+        m.y += m.v
+        out.left[i] = out.left[i] + own.left[i] + m.y * m.left
+        out.right[i] = out.right[i] + own.right[i] + m.y * m.right
+    }
+    k.iron = m
+}
+priv fn Key.swing_on(mut k: Key, mut out: Bus, frames: u64) {
+    let i: u64 = 0
+    while k.hammer.on && i < frames { k.touched(mut out, i); i += 1 }
+    if i == frames { return }
+    if i > 0 {
+        // The hammer left in the middle of it. The rest is short, so it needn't be fast.
+        while i < frames { k.free(mut out, i); i += 1 }
+        return
+    }
+    let g: u64 = 0
+    // Those past `live` have nothing to say, and cost nothing here.
+    while g < k.live { four(mut k.modes.items.slice_mut(g, g + 4), mut out, frames); g += 4 }
+}
+priv fn Key.free(mut k: Key, mut out: Bus, i: u64) {
+    let (l, r) = (out.left[i], out.right[i])
+    for g in 0..k.live {
+        let m = k.modes[g]
+        m.v = m.v * m.keep - m.y * m.pull
+        m.y += m.v
+        l = m.y.fma(m.left, l)
+        r = m.y.fma(m.right, r)
+        k.modes[g] = m
+    }
+    out.left[i] = l
+    out.right[i] = r
+}
+/// One frame with the hammer at the string.
+priv fn Key.touched(mut k: Key, mut out: Bus, i: u64) {
+    let (h, under) = (k.hammer, dsp.wide.all(0.0))
+    for g in 0..k.live {
+        let m = k.modes[g]
+        m.v = m.v * m.keep - m.y * m.pull
+        m.y += m.v
+        under = m.y.fma(k.contact[g].read, under)
+        k.modes[g].v = m.v
+        k.modes[g].y = m.y
+    }
+    h.at += h.speed
+    h.age += 1
+    let deep = h.at - dsp.wide.sum(under)
+    let force: f32 = 0.0
+    if deep > 0.0 {
+        // Felt pushes back the harder the more it's squeezed, and that in turn gives way under the push: both at once, by Newton's method.
+        // It can't be squeezed further than it went in, nor further than if the string took none of it.
+        let x = deep.min(dsp.exp2((dsp.log2(deep) - h.firm - dsp.log2(h.gives)) / h.bite))
+        for _ in 0..4 {
+            force = dsp.exp2(h.firm + h.bite * dsp.log2(x.max(1.0e-8)))
+            let slope = h.bite * force / x.max(1.0e-8)
+            x = (x - (x + h.gives * force - deep) / (1.0 + h.gives * slope)).max(0.0)
+        }
+        force = dsp.exp2(h.firm + h.bite * dsp.log2(x.max(1.0e-8))).min(deep / h.gives)
+        h.speed -= force * h.light
+        h.at -= force * h.light
+    } else if h.speed < 0.0 && deep < -0.000_2 { h.on = false }
+    // A hammer that never gets away again is caught.
+    if h.age > 1500 && h.speed <= 0.0 || h.age > 4000 { h.on = false }
+    let (l, r) = (out.left[i], out.right[i])
+    for g in 0..k.live {
+        k.modes[g].v += k.contact[g].hit * force
+        k.modes[g].y += k.contact[g].push * force
+        l = k.modes[g].y.fma(k.modes[g].left, l)
+        r = k.modes[g].y.fma(k.modes[g].right, r)
+    }
+    let thud = force * h.knock
+    out.left[i] = l + thud * k.pan.0
+    out.right[i] = r + thud * k.pan.1
+    k.hammer = h
+}
+
+// --- What the other strings catch
+
+/// All the strings nobody struck. Whichever has no damper on it rings along with whatever shakes the bridge.
+pub struct Halo {
+    /// Two groups for a key, or one from middle C up, and where each key's begin.
+    modes: Vec<Modes>, catch: Vec<simd<f32, 8>>, damp: Vec<f32>, starts: Vec<u64>
+    awake: Vec<bool>
+    from: u64
+}
+pub fn Halo.new() -> Halo {
+    let zero = dsp.wide.all(0.0)
+    let starts: Vec<u64> = Vec.with_capacity(KEYS + 1)
+    let at: u64 = 0
+    for key in 0..KEYS { starts.push(at); at += if key + LOWEST < 60 { 2 } else { 1 } }
+    starts.push(at)
+    Halo { modes: Vec.filled(at, Modes { y: zero, v: zero, pull: zero, keep: zero, left: zero, right: zero }), catch: Vec.filled(at, zero), damp: Vec.filled(KEYS, 0.0f32), starts, awake: Vec.filled(KEYS, false), from: 0 }
+}
+/// Takes its strings from the table when there's a new one.
+pub fn Halo.string_up(mut h: Halo, table: [f32], from: u64) {
+    if h.from == from { return }
+    h.from = from
+    for key in 0..KEYS {
+        let row = key * ROW
+        for g in h.starts[key]..h.starts[key + 1] {
+            let at = HALO + g - h.starts[key]
+            h.modes[g].pull = group(table, row, at, PULL)
+            h.modes[g].keep = group(table, row, at, KEEP)
+            h.modes[g].left = group(table, row, at, LEFT)
+            h.modes[g].right = group(table, row, at, RIGHT)
+            h.catch[g] = group(table, row, at, READ)
+        }
+        h.damp[key] = table[row + HEAD + (HALO * FIELDS + DAMP) * 8]
+    }
+}
+/// Once every [[TICK]] frames: strings wake up when their damper lets go of them while something `shakes` the bridge, and sleep when they are still.
+pub fn Halo.tick(mut h: Halo, key: u64, lift: f32, shakes: bool) {
+    if !h.awake[key] { h.awake[key] = shakes && lift > 0.0; return }
+    if shakes && lift > 0.0 { return }
+    let most: f32 = 0.0
+    for g in h.starts[key]..h.starts[key + 1] { let m = h.modes[g]; most = most.max((m.y * m.y + m.v * m.v / (m.pull + 1.0e-12)).reduce_max()) }
+    if most > 1.0e-8 { return }
+    h.awake[key] = false
+    for g in h.starts[key]..h.starts[key + 1] { h.modes[g].y = dsp.wide.all(0.0); h.modes[g].v = dsp.wide.all(0.0) }
+}
+/// `frames` more of all that are awake, shaken by `x`.
+pub fn Halo.next(mut h: Halo, keys: [Key], x: [f32; 32], mut out: Bus, frames: u64) {
+    let zero = dsp.wide.all(0.0)
+    let still = Modes { y: zero, v: zero, pull: zero, keep: zero, left: zero, right: zero }
+    let (some, catch, from, count) = ([still; 4], [zero; 4], [0u64; 4], 0u64)
+    for key in 0..KEYS {
+        if !h.awake[key] { continue }
+        let lift = keys[key].lift_for_others()
+        let lost = (h.damp[key] * (1.0 - lift)).min(0.5)
+        let left = 1.0 - lost
+        for g in h.starts[key]..h.starts[key + 1] {
+            let m = h.modes[g]
+            if lost > 0.0 { m.pull = dsp.wide.all(lost) * (dsp.wide.all(1.0) - m.keep * left) + m.pull * left; m.keep = m.keep * (left * left) }
+            some[count] = m
+            catch[count] = h.catch[g] * lift
+            from[count] = g
+            count += 1
+            if count == 4 { caught(mut some, catch, x, mut out, frames); h.put_back(some, from, 4); count = 0 }
+        }
+    }
+    if count == 0 { return }
+    for i in count..4 { some[i] = still; catch[i] = zero }
+    caught(mut some, catch, x, mut out, frames)
+    h.put_back(some, from, count)
+}
+@inline
+priv fn Halo.put_back(mut h: Halo, some: [Modes; 4], from: [u64; 4], count: u64) { for i in 0..count { h.modes[from[i]].y = some[i].y; h.modes[from[i]].v = some[i].v } }
+@inline
+priv fn caught(mut some: [Modes; 4], catch: [simd<f32, 8>; 4], x: [f32; 32], mut out: Bus, frames: u64) {
+    let (a, b, c, d) = (some[0], some[1], some[2], some[3])
+    for i in 0..frames {
+        let y = dsp.wide.all(x[i])
+        a.v = a.v.fma(a.keep, y * catch[0] - a.y * a.pull)
+        b.v = b.v.fma(b.keep, y * catch[1] - b.y * b.pull)
+        c.v = c.v.fma(c.keep, y * catch[2] - c.y * c.pull)
+        d.v = d.v.fma(d.keep, y * catch[3] - d.y * d.pull)
+        a.y += a.v
+        b.y += b.v
+        c.y += c.v
+        d.y += d.v
+        out.left[i] = d.y.fma(d.left, c.y.fma(c.left, b.y.fma(b.left, a.y.fma(a.left, out.left[i]))))
+        out.right[i] = d.y.fma(d.right, c.y.fma(c.right, b.y.fma(b.right, a.y.fma(a.right, out.right[i]))))
+    }
+    some[0] = a
+    some[1] = b
+    some[2] = c
+    some[3] = d
+}
+pub fn Halo.is_awake(h: Halo) -> bool { h.awake.contains(true) }
