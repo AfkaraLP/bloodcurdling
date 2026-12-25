@@ -22,7 +22,7 @@ description = "Start a plugin: mise run new tape_echo [effect|instrument]"
 run = [{ task = "tool" }, "bloodcurdling new"]
 
 [api]
-description = "List what the framework has, or show one part of it: mise run api Note"
+description = "List every function of dsp, panel or vst, or show one part: mise run api dsp, mise run api Note"
 run = [{ task = "tool" }, "bloodcurdling api"]
 
 [check]

@@ -12,6 +12,8 @@ mise run install tape_echo         # to where hosts look for plugins
 
 `plugins/tape_echo/src/tape_echo.blood` is the whole plugin. `entry.blood` beside it is fixed glue.
 
+Every function there is, with its signature and a line about it: `mise run api dsp` for sound, `panel` for the window, `vst` for the plugin itself. `mise run api Note` shows all about whatever has that in its name. The sources have nothing more to tell.
+
 ## A plugin
 
 ```blood
@@ -89,7 +91,7 @@ fn presets() -> Vec<vst.Preset> {
 }
 ```
 
-A misspelled name or a value out of range is refused by the compiler.
+A misspelled name or a value out of range is refused by the compiler. `keeps: [..]` sets what [isn't a parameter](#what-isnt-a-parameter). A preset without it brings that back to how it was at first.
 
 ### Notes, sidechain, meters, tempo
 
@@ -117,13 +119,13 @@ A misspelled name or a value out of range is refused by the compiler.
 `sounds: 1` in `Info` gives the plugin a slot for a whole sound: a sample, an impulse response, a wavetable. `prepare` fills it, and may allocate and take its time. While the plugin plays, that is **in the background**. Before it plays the host waits, so that a rendered song has its sounds from the first frame. What would come out the same isn't made twice, and a host that only looks through your plugins never waits:
 
 ```blood
-fn prepare(setup: vst.Setup, slot: u64, params: Params, move file: Option<vst.Sound>) -> vst.Sound {
+fn prepare(setup: vst.Setup, slot: u64, params: Params, kept: [f32], move file: Option<vst.Sound>) -> vst.Sound {
     let s = move file ?? my_own_pluck(setup.rate)
     normalized(s)
 }
 ```
 
-- `file` is the WAV file somebody picked, with its own `rate`, or `None`. A slot needn't be about files at all: a reverb can work out its impulse response there.
+- `file` is the WAV file somebody picked, with its own `rate`, or `None`. A slot needn't be about files at all: a reverb can work out its impulse response there, and a synth its wavetables from the `kept` numbers that somebody drew.
 - `io.sound(0)` is what `prepare` made, in `event` and `process`. `Event.Sound { slot }` says that a new one has arrived. Until then the old one stays, and afterwards `io.sound_before(0)` still has it for about two seconds, to fade from one to the other.
 - A file that changes on the disk is read again when somebody picks it again.
 - `remakes` says which parameters it depends on, and `prepare` runs again when they change. For any other reason, ask with `io.prepare(0)`:
@@ -146,13 +148,17 @@ fn kept_at_first(index: u64) -> f32 { dsp.sine(index.to_f32() / 256.0) }
 
 - The plugin reads `io.kept(i)` or `io.all_kept()`, and writes `io.keep(i, x)`.
 - The window does the same with `ui.kept(i)` and `ui.keep(i, x)`.
-- `Event.Kept` arrives before the first sound, and at the start of a block when the window or a session changed some: the place to work out a table.
+- `Event.Kept { first, count }` arrives before the first sound, and at the start of a block when the window or a session changed some, all of them between those places. The sound waits for what you do there. If it's more than a little, call `io.prepare(0)` and do it in `prepare`, which sees the numbers too.
 
 There can be 262,144 of them, five seconds of mono sound.
 
 ### Sound
 
-`dsp` has filters (`low_pass`, `bell`, shelves...), `Delay`, `Osc`, `Lfo`, `Noise`, `pan`, `Envelope`, `Follower`, `Smooth`, `Limiter`, `Crossover`, `Fft`, `Spectral` for effects on frequencies, and `Twice`/`Four` for oversampling. For a delay that glides over more than a fraction of a second, `Glide` and `delay.read_far` stay exact. `dsp.wide` has the synthesizer parts eight at a time, delays for strings and filters with a frequency each included. `Spectral` hands out frequencies either way: `s.next(x) { bins => ... }`, or, when the change needs the rest of the plugin, `s.step(x)` and then `if s.is_ready() { ... s.bins ... }`. `mise run api` lists everything in `dsp`, `vst` and `panel`, and `mise run api Note` shows the fields and documentation of whatever has that in its name.
+`mise run api dsp` lists it all: filters (`low_pass`, `bell`, shelves...), `Delay`, `Osc`, `Lfo`, `Noise`, `pan`, `Envelope`, `Follower`, `Smooth`, `Limiter`, `Crossover`, `Fft`, and `Twice`/`Four` for oversampling. For a delay that glides over more than a fraction of a second, `Glide` and `delay.read_far` stay exact. `dsp.wide` has the same parts eight at a time.
+
+- **Waves of your own:** `dsp.wavetable(cycles, waves)` in `prepare`, and `dsp.wide.WaveOsc` plays it, fading between the waves, without high notes folding back.
+- **Changing frequencies:** `Spectral` hands them out, `s.next(x) { bins => ... }`, or, when the change needs the rest of the plugin, `s.step(x)` and then `if s.is_ready() { ... s.bins ... }`.
+- **Showing them:** `dsp.Analyzer` turns sound into a row of levels to put in meters, and `ui.level_along` reads such a row as a curve. `dsp.hz_at` and `dsp.place_of_hz` are the graph's scale.
 
 ## Fast by default
 
@@ -160,7 +166,7 @@ The synth that `mise run new my_synth instrument` makes plays 8 notes in about 0
 
 What made the difference, most important first:
 
-1. **Work on eight notes at once.** One note's oscillator, filter and envelope each wait for the step before, so the processor idles. Eight notes don't wait for each other. Make the voice a group: `fn lanes() -> u64 { 8 }`, with fields from `dsp.wide` and `simd<f32, 8>`. The code reads the same: `v.filter.next(tone, v.osc.next(.Saw, step)) * v.env.next(steps)`.
+1. **Work on eight notes at once.** One note's oscillator, filter and envelope each wait for the step before, so the processor idles. Eight notes don't wait for each other. Make the voice a group: `fn lanes() -> u64 { 8 }`, with fields from `dsp.wide` and `simd<f32, 8>`. The code reads the same: `v.filter.next(tone, v.osc.next(.Saw, step)) * v.env.next(steps)`. With unison, the eight can also be the voices of one note.
 2. **Work things out once per block, not per sample.** `Adsr.steps(rate)`, `note_hz`, and filter settings that don't move belong above the frame loop. So do divisions: multiply by `1.0 / rate`. What does move, but slowly, can wait: `if plugin.slow.due(16) { .. }`, with a `dsp.Every` in the plugin, is true on every 16th frame however the host cuts its blocks.
 3. **Use `dsp.sine`, `dsp.exp2`, `dsp.log2`, `dsp.gain`** rather than `sin()`, `exp()`, `ln()` in the loop. They are close to exact for audio, and the compiler checks how close.
 4. **Loop over the voices with `for v in mut plugin.voices.all`,** and skip those where `vst.is_silent(v)`. The loop can use the rest of the plugin, which a closure can't.
@@ -220,7 +226,7 @@ if ui.drag("threshold", graph) is .Some(d) { ui.change(Params.Id.Threshold, d, d
 
 The drag also has `d.at`, the place on the panel, and `d.twice` for a double click, and `ui.mouse()` is where the mouse is when nothing is dragged. Whoever asks first gets a press, so for a background with controls on top of it use `ui.drag_behind(name, rect)`: it gets what nothing else took, wherever in `draw` you ask.
 
-For what no shape can draw, make the pixels yourself: `ui.canvas.image(rect, pixels, width, height)` stretches them over `rect`, and `ui.canvas.pixels_in(rect)` says how many it has. A shaded scene can be made at half of that and will look fine. `panel.eight_pixels(red, green, blue)` packs what `simd` code worked out. All of it runs on one core, on the thread that the host draws its own windows with, so keep the picture in the panel's struct and make it again only when something in it changed. `mise run speed` says how long a drawing takes while the plugin plays, and `mise run profile NAME window` where that goes.
+`ui.canvas.line`, `curve`, `area` (all that is below a curve), `disc`, `arc` and the rest are in `mise run api panel`. For what no shape can draw, make the pixels yourself: `ui.canvas.image(rect, pixels, width, height)` stretches them over `rect`, and `ui.canvas.pixels_in(rect)` says how many it has. A shaded scene can be made at half of that and will look fine. `panel.eight_pixels(red, green, blue)` packs what `simd` code worked out. All of it runs on one core, on the thread that the host draws its own windows with, so keep the picture in the panel's struct and make it again only when something in it changed. `mise run speed` says how long a drawing takes while the plugin plays, and `mise run profile NAME window` where that goes.
 
 `ui.params<Params>()` has all the settings as the plugin sees them, and `ui.rate()` the sample rate, so a filter's curve can be drawn with the code that filters.
 
@@ -240,18 +246,7 @@ test "the graph moves the threshold" {
 
 It also has `click`, `double_click`, `wheel`, `write` (types into the value that was clicked), `load` (a file) and `set`, and `w.edits` is what the host heard. `mise run look` shows what it all looks like.
 
-**Your own UI:** answer `call.editor()` in `entry.blood` yourself. It asks five things (`Size`, `Open`, `Tick`, `Resize`, `Close`) and gives you the host's window and a `vst.Link` to the parameters.
-
-`surface.Surface` goes from there to pixels on every system. It sits in the host's window, tells what the mouse and the keyboard do, and shows a picture you made:
-
-```blood
-while w.surface.next() is .Some(event) {
-    if event is .Press { x, .. } { w.pick(x) }
-}
-w.surface.show(picture(w.surface.width(), w.surface.height()))
-```
-
-`panel` itself is made that way, in `panel/src/window.blood`. A toolkit with windows of its own takes `parent` instead, which is an X11 window, an `HWND` or an `NSView`. There is one source for all systems, so guard what only one of them has with `if std.os.target() is .Windows { .. }` and `@target(os: "windows")` on the C function.
+**Another UI than `panel`:** see [docs/systems.md](docs/systems.md#a-ui-of-your-own).
 
 ## Tools
 
@@ -271,25 +266,9 @@ mise run render my_arp silent.wav notes=C2,G2,C3 sent=arp.mid
 mise run listen my_synth midi=arp.mid
 ```
 
-`mise run validator` fetches and builds Steinberg's validator once, for `validate`.
-
-## Systems
-
-The source is the same everywhere, and so are the commands. What differs:
-
-| | Linux | macOS | Windows |
-|---|---|---|---|
-| runs on | x86-64 | Apple silicon, macOS 15 | x86-64, Windows 10 |
-| besides [mise](https://mise.jdx.dev) and Blood | nothing | Xcode's command line tools: `xcode-select --install` | Visual Studio's C++ build tools, with the Windows SDK |
-| `install` puts it in | `~/.vst3` | `~/Library/Audio/Plug-Ins/VST3` | `%LOCALAPPDATA%\Programs\Common\VST3` |
-| sizes in `vst.Ask` are in | pixels | points | pixels |
-| `why` and `profile` point at | a line | a line | the function it is in, as Blood notes no lines there. A trap in your own code still has its line |
-
 A host that has opened a plugin keeps its code until the host itself ends, so restart the host after you install a new build.
 
-Build on the system you build for. A Mac refuses a downloaded plugin that Apple hasn't seen: to give yours to others, sign it with your own certificate and have it notarized. Blood calls its Windows support experimental.
-
-`.github/workflows/ci.yml` tries the framework, the examples and what `new` makes on all three, and keeps pictures of their windows.
+`mise run validator` fetches and builds Steinberg's validator once, for `validate`.
 
 ## Examples
 
@@ -310,11 +289,13 @@ The tasks take the name of any of them. For a synth with many notes, start with 
 
 - `c.tick(c.cords(x))` is refused when both change `c`. Say `let y = c.cords(x)` first.
 - The larger of two whole numbers is `std.num.max(a, b)`. Only floats have `a.max(b)`.
+- A type with a range isn't a plain number: `(p.low, 1.0)` is not an `(f32, f32)`, and an `if` can't give one or the other. Read it first: `let low: f32 = p.low`.
+- In a closure, `mut` goes before what is changed, `f(mut x)`, and a loop is often simpler: a closure can't change the plugin while it is borrowed.
 - A tuple comes apart, `let (l, r) = pair`, and an array doesn't: use `xs[0]`.
 
 ## Limits
 
-- VST3 only, on the three [systems](#systems) above. Not yet tried in a real DAW.
+- VST3 only, on Linux, macOS and Windows: [docs/systems.md](docs/systems.md). Not yet tried in a real DAW.
 - 32-bit audio, mono or stereo, and mono into stereo: the plugin then starts from the same on both sides. At most 512 meters.
 - Plugins live in this workspace, and their manifest needs `Dep { name: "vst", allow_ffi: true }`, which `new` writes. Blood doesn't let a downloaded package call C.
 - Files are WAV only, picked from a list in the window. They can't be dropped onto it, and a session holds the path, so a moved file has to be picked again.

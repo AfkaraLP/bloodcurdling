@@ -1,6 +1,8 @@
 /// What there is to use: `mise run api`.
 namespace tool
 
+/// The packages a plugin is written with.
+priv const API: [str; 4] = ["vst", "dsp", "panel", "surface"]
 /// The host layer's side of things, which no plugin touches.
 priv const INNER_FILES: [str; 10] = ["how_built", "answer", "board", "depot", "engine", "session", "internal", "facts", "prove", "derive_params"]
 priv const INNER: [str; 13] = ["Board", "Depot", "Stage", "Engine", "Trial", "Call", "Desk", "Described", "Started", "Proven", "Ready", "Slot", "Entry"]
@@ -26,14 +28,17 @@ priv fn Desk.public(d: Desk, package: str, mut out: Vec<Item>) needs { std.sys.F
             let l = if line.starts_with("@") { swap(r"^@\w+(?:\([^)]*\))? (?=pub )", line, "") } else { line.clone() }
             if l.starts_with("pub ") && find(r"^pub (?:linear )?(fn|struct|enum|trait|const|type) ([\w.]+)", l) is .Some(m) {
                 let (kind, name) = (m.groups[1].clone(), m.groups[2].clone())
-                let text: Vec<str> = [if kind == "fn" { swap(r" (?:\{.*|= @.*)$", l, "") } else { l.clone() }]
+                let text: Vec<str> = [if kind == "fn" { swap(r" (?:(?:from |needs )?\{.*|= @.*)$", l, "") } else { l.clone() }]
                 if kind != "fn" && kind != "const" && std.text.count(l, "{") > std.text.count(l, "}") {
+                    let open = std.text.count(l, "{") - std.text.count(l, "}")
                     for n in lines[i + 1..] {
                         if !n.trim().starts_with("priv ") { text.push(n.clone()) }
-                        if n.starts_with("}") { break }
+                        open += std.text.count(n, "{")
+                        open -= std.text.count(n, "}")
+                        if open == 0 { break }
                     }
                 }
-                let hidden = one_of(INNER, name.split(".")[0]) || one_of(INNER_NAMES, name) || name == "Block.hangs" || has(r"^Ui\.(sync|take|wants|draw_|begin_frame|beat|resize)", name)
+                let hidden = one_of(INNER, name.split(".")[0]) || one_of(INNER_NAMES, name) || name == "Block.hangs" || has(r"^Ui\.(new|sync|take|wants|draw_|begin_frame|end_frame|beat|resize|mouse_at|press|release|key|wheel|is_moving|is_typing)", name)
                     || doc.any({ x => x.starts_with("For a format") || x.starts_with("For [[Engine]]") })
                 if !hidden { out.push(Item { package: package.clone(), file: stem.clone(), name: if !name.contains(".") || space != package { "$space.$name" } else { "$package.$name" }, text, doc: doc.clone() }) }
             }
@@ -42,19 +47,56 @@ priv fn Desk.public(d: Desk, package: str, mut out: Vec<Item>) needs { std.sys.F
     }
 }
 
-/// `api` lists everything by name. `api Note` shows whatever has that in its name, with its fields and documentation.
+/// All of an item on one line, or a trait's functions on a line each: what it takes to write a call.
+priv fn Item.brief(x: Item) -> str {
+    let head = swap(r"^(?:@\w+(?:\([^)]*\))? )*pub (?:linear )?(?:fn )?", x.text[0], "")
+    // A method's own type goes without saying, and so do the types that come with it.
+    if find(r"^(\w+)\.\w+(<[^(]*>)?\((?:mut |move )?\w+(: (\w+)(?:<[\w, ]*>)?)[,)]", head) is .Some(m) {
+        if m.groups[1] == m.groups[4] {
+            head = head.replace(m.groups[3], "")
+            if m.groups[3].contains("<") {
+                let own = [f.groups[0].clone() for f in find_all(r"\w+: (?:vst\.)?(?:ParamId|Choice)", m.groups[2])]
+                head = head.replace(m.groups[2], if own.is_empty() { "" } else { "<${std.text.join(own, ", ")}>" })
+            }
+        }
+    }
+    // What is private is nobody's to use.
+    if x.text.len() == 1 { return swap(r"\s*\{[\s,]*\}$", swap(r" priv \w+: (?:[^,<(}]|<[^>]*>+|\([^)]*\))+,?", head, ""), "").replace("pub ", "") }
+    let parts: Vec<str> = []
+    for l in x.text[1..] {
+        let t = swap(r"^pub ", swap(r"\s*//.*$", l.trim(), ""), "")
+        if t.is_empty() || t == "}" { continue }
+        if head.starts_with("trait ") {
+            if t.starts_with("fn ") && l.starts_with("    fn ") { parts.push("\n      ${swap(r" \{.*$", t, "")}") }
+        } else { parts.push(if std.text.count(t, "}") > std.text.count(t, "{") { t[..t.len() - 2].clone() } else { swap(",$", t.replace("pub ", ""), "") }) }
+    }
+    if head.starts_with("trait ") { return "${swap(r"\s*\{$", head, "")}${std.text.join(parts, "")}" }
+    if parts.is_empty() { swap(r"\s*\{$", head, "") } else { "$head${if head.ends_with("{") { " " } else { ", " }}${std.text.join(parts, ", ")} }" }
+}
+/// The first sentence of what is said about it.
+priv fn Item.first(x: Item) -> str { swap(":+$", cut(r"(?<=[.:])\s", "${std.text.join(x.doc, " ").trim()} ")[0], "").trim() }
+
+/// `api` lists every name, `api dsp` a package with its signatures, and `api Note` shows whatever has that in its name,
+/// with its fields and documentation.
 pub fn Desk.api(d: Desk, args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let whole = args.len() > 0 && one_of(API, args[0])
     let items: Vec<Item> = []
-    for p in ["vst", "dsp", "panel", "surface"] { d.public(p, mut items)? }
-    if args.len() == 0 {
-        let last = ""
+    for p in API { if !whole || args[0] == p { d.public(p, mut items)? } }
+    if args.len() == 0 || whole {
+        let (last, names) = ("", "")
         for x in items {
             let file = "${x.package}/src/${x.file}.blood"
-            if file != last { say("\n$file"); last = file }
-            let first = cut(r"(?<=[.:])\s", "${std.text.join(x.doc, " ").trim()} ")[0].clone()
-            say("  ${wide(x.name, 32)} ${starting(swap(":+$", first, ""), 110)}")
+            if file != last {
+                if !names.is_empty() { say(names); names = "" }
+                say("\n$file")
+                last = file
+            }
+            if whole { let first = x.first(); say("  ${x.brief()}${if first.is_empty() { "" } else { "  // $first" }}") }
+            else { names.push("${if names.is_empty() { "  " } else { ", " }}${x.name}") }
         }
-        say("\n`mise run api Note` shows the fields, signature and documentation of everything with Note in its name.")
+        if !names.is_empty() { say(names) }
+        say(if whole { "\n`mise run api Note` shows all the documentation of everything with Note in its name." }
+            else { "\n`mise run api dsp` shows how to call everything in `dsp`, and so for `panel`, `vst` and `surface`. `mise run api Note` shows all\nthere is to know about everything with Note in its name." })
         return
     }
     let word = lower(args[0])
@@ -84,5 +126,14 @@ pub fn Desk.api(d: Desk, args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails 
         }
     }
     if found.is_empty() && inside == 0 { fail Stop { text: "nothing public has `${args[0]}` in its name. `mise run api` lists everything" } }
+}
+
+test "a package is listed as it's called" {
+    let x = Item { package: "p", file: "f", name: "p.D", text: ["pub struct D { priv a: Vec<simd<f32, 8>>, pub b: f32 }"], doc: ["What it is. And more."] }
+    assert x.brief() == "struct D { b: f32 }" && x.first() == "What it is."
+    let z = Item { package: "p", file: "f", name: "p.E", text: ["pub enum E { A, B", "    /// Why.", "    C { x: u8 }", "    D }"], doc: [] }
+    assert z.brief() == "enum E { A, B, C { x: u8 }, D }"
+    let y = Item { package: "p", file: "f", name: "p.D", text: ["@inline pub fn D.at(d: D, x: f32) -> f32"], doc: [] }
+    assert y.brief() == "D.at(d, x: f32) -> f32" && y.first() == ""
 }
 priv fn last_part(name: str) -> str { let parts = name.split("."); parts[parts.len() - 1].clone() }
