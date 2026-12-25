@@ -217,7 +217,7 @@ To listen, there are `vst.peak(xs)`, `vst.loudness(xs)`, `vst.strength(xs, 440.0
 
 ## The window
 
-`panel` is a small immediate-mode UI: `draw` runs when something moved, and `ui.knob(rect, Params.Id.Drive)` is a working knob. Lay out by cutting rectangles. A click on the value under a knob or slider lets people type one. Widgets: `knob`, `slider`, `toggle`, `choice` (buttons, or a menu if they don't fit), `menu`, `control` (picks one), `controls` (all of them), `meter`, `curve`, `file`, `presets`, `text`, `card`, `group` (a card with a heading, whose knobs leave the group's name out). Most have a twin ending in `_at` that takes a number, for loops. `mise run look echo out.png` draws the window to a file, after a second of sound that it watched. `mouse=100,40` clicks first, `mouse=100,40,100,20` drags, and `mouse=100,40,2` turns the wheel. `seconds=5` lets a history or a spectrum fill up.
+`panel` is a small immediate-mode UI: `draw` runs when something moved, and `ui.knob(rect, Params.Id.Drive)` is a working knob. Lay out by cutting rectangles. Clicking the value under a knob or slider is for typing one. Widgets: `knob`, `slider`, `toggle`, `choice` (buttons, or a menu if they don't fit), `menu`, `control` (picks one), `controls` (all of them), `meter`, `curve`, `file`, `presets`, `text`, `card`, `group` (a card with a heading, whose knobs leave the group's name out). Most have a twin ending in `_at` that takes a number, for loops. `mise run look echo out.png` draws the window to a file, after a second of sound that it watched. `mouse=100,40` clicks first, `mouse=100,40,100,20` drags, and `mouse=100,40,2` turns the wheel. `seconds=5` lets a history or a spectrum fill up.
 
 A knob in a group shows the short name if "Bands 2 Threshold" doesn't fit, and then so does the rest of its group. `ui.label(id, "Thresh")` sets another, and `""` none.
 
@@ -262,7 +262,7 @@ mise run render echo drums out.wav "Feedback=80 %"
 mise run render my_synth out.wav notes=48,60,64 velocity=0.3 wheel=1 bend=-1 tempo=90 rate=96000
 ```
 
-`render` says how loud it got and which tones stand out. Instead of a file there is `tone`, `sweep`, `noise`, `click`, `chord` and `drums`. It plays the `notes` one after another and then together, and `notes=none` holds no keys, for one that plays by itself. `side=kick.wav` goes to the sidechain, `preset="Glass"` starts from a preset, `load=kick.wav` (or `load1=`, for the second slot) picks a file, and `keep=1,0,0.5` or `keep=melody.txt` sets what the plugin keeps. `look` takes all of these too: `mise run look echo in.wav out.png`. `speed` plays noise, and takes the rest, `rate=192000` too, and `mouse=20,30,90,30` for what the window costs while somebody drags.
+`render` says how loud it got, which tones stand out, and each octave's level. Instead of a file there is `tone`, `sweep`, `noise`, `click`, `chord` and `drums`. It plays the `notes` one after another and then together, and `notes=none` holds no keys, for one that plays by itself. `side=kick.wav` goes to the sidechain, `preset="Glass"` starts from a preset, `load=kick.wav` (or `load1=`, for the second slot) picks a file, and `keep=1,0,0.5` or `keep=melody.txt` sets what the plugin keeps. `look` takes all of these too: `mise run look echo in.wav out.png`. `speed` plays noise, and takes the rest, `rate=192000` too, and `mouse=20,30,90,30` for what the window costs while somebody drags.
 
 `"Feedback=0 %@1.5"` moves a knob after 1.5 seconds, and `seconds=8` sets the length. Notes can come from a MIDI file and go to one, so an arpeggiator can play a synth:
 
@@ -279,13 +279,13 @@ Hosts keep a plugin's code until they end, so restart them after installing a ne
 
 ## Where Blood is strict
 
-- `c.tick(c.cords(x))` is refused when both change `c`. Say `let y = c.cords(x)` first.
+- `c.tick(c.cords(x))` is refused when both change `c`. First `let y = c.cords(x)`.
 - Only floats have `a.max(b)`. For whole numbers it's `std.num.max(a, b)`.
-- `priv` is for one file. Tests, in theirs, see only what is `pub`.
-- There is no `let line = mut c.lines[i]`. Change `c.lines[i].at`, or pass `mut c.lines[i]` on.
+- `priv` is for one file. Tests in theirs see only `pub`.
+- There is no `let l = mut c.lines[i]`. Change `c.lines[i].at`, or pass `mut c.lines[i]`.
 - Only a tuple comes apart, `let (l, r) = pair`: not an array, nor the pairs in `for x in mut pairs`.
 - `Self` is only for `impl`: `fn Voice.hit(mut v: Voice)`.
-- A list of plain numbers needs a type: `[30.0f32, 60.0]`, `[0.0f32; 128]`, `let pairs: [(u64, f32); 2] = ..`.
+- A list of plain numbers needs a type, `[30.0f32, 60.0]` or `[0.0f32; 128]`, and one that grows says so: `let xs: Vec<f32> = [0.0]`.
 - `xs.pop()` can fail: `if (try xs.pop()) is .Ok(x) { .. }`.
 - In an `if`, a closure goes in the parentheses: `if xs.any({ x => x > 1.0 }) { .. }`.
 
