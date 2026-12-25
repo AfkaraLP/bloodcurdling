@@ -282,12 +282,13 @@ A host that has opened a plugin keeps its code until the host itself ends, so re
 - `c.tick(c.cords(x))` is refused when both change `c`. Say `let y = c.cords(x)` first.
 - The larger of two whole numbers is `std.num.max(a, b)`. Only floats have `a.max(b)`.
 - `priv` is for one file. Tests, in theirs, see only what is `pub`.
-- A type with a range isn't a plain number: `(p.low, 1.0)` is not an `(f32, f32)`, and an `if` can't give one or the other. Read it first: `let low: f32 = p.low`.
-- There is no `let line = mut c.lines[i]`. Change `c.lines[i].at` where it is, or pass `mut c.lines[i]` to a function.
-- A tuple comes apart, `let (l, r) = pair`, and an array doesn't: use `xs[0]`. Nor do the pairs in `for x in mut pairs`.
-- A list of plain numbers needs a type: `for hz in [30.0f32, 60.0]`, `let pairs: [(u64, f32); 2] = ..`.
+- A type with a range isn't a plain number: `(p.low, 1.0)` is not an `(f32, f32)`, and an `if` can't give one or the other. First `let low: f32 = p.low`.
+- There is no `let line = mut c.lines[i]`. Change `c.lines[i].at`, or pass `mut c.lines[i]` on.
+- Only a tuple comes apart, `let (l, r) = pair`: not an array, nor the pairs in `for x in mut pairs`.
+- `Self` is only for `impl`: `fn Voice.hit(mut v: Voice)`.
+- A list of plain numbers needs a type: `[30.0f32, 60.0]`, `[0.0f32; 128]`, `let pairs: [(u64, f32); 2] = ..`.
 - `xs.pop()` can fail: `if (try xs.pop()) is .Ok(x) { .. }`.
-- In an `if`, a closure goes inside the parentheses: `if xs.any({ x => x > 1.0 }) { .. }`.
+- In an `if`, a closure goes in the parentheses: `if xs.any({ x => x > 1.0 }) { .. }`.
 
 ## Limits
 

@@ -25,7 +25,7 @@ pub fn Preset.values(p: Preset, specs: [ParamSpec]) -> Result<Vec<f64>, str> {
     for line in p.set {
         let at = line.find("=") catch { std.NotFound { .. } => return .Err("the preset `${p.name}` says `$line`, which should look like `Drive=12 dB`") }
         let name: str = line[..at].trim()
-        let index: Option<u64> = for i in 0..specs.len() { if specs[i].name == name || specs[i].key == name { break .Some(i) } } else { .None }
+        let index: Option<u64> = for i in 0..specs.len() { if specs[i].is_called(name) { break .Some(i) } } else { .None }
         let .Some(i) = index else { return .Err("the preset `${p.name}` sets `$name`, and there's no such parameter") }
         match specs[i].parse(line[at + 1..].trim()) {
             .Ok(plain) => out[i] = specs[i].normal(plain)

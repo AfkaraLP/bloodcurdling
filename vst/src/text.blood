@@ -26,6 +26,9 @@ priv fn short(x: f64) -> str {
     fixed(x, if a < 9.995 { 2 } else if a < 99.95 { 1 } else { 0 })
 }
 
+/// Whether people mean this parameter by `name`, in any case.
+pub fn ParamSpec.is_called(s: ParamSpec, name: str) -> bool { std.text.eq_ignore_ascii_case(s.name, name) || s.key == name }
+
 /// `plain` as people write it: `-6.0 dB`, `1.50 kHz`, `50 %`, `On`, `Soft Clip`.
 pub fn ParamSpec.show(s: ParamSpec, plain: f32) -> str {
     let x = plain.to_f64()

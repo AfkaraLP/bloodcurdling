@@ -3,7 +3,7 @@ namespace tool
 
 priv fn Desk.validator_at(d: Desk) -> str { "${d.root}/.cache/validator/bin/Release/validator${exe()}" }
 /// Windows opens libraries by their path, and wants its own slashes there.
-pub fn native_path(path: str) -> str { if windows() { path.replace("/", "\\") } else { path.clone() } }
+priv fn native_path(path: str) -> str { if windows() { path.replace("/", "\\") } else { path.clone() } }
 
 /// Both of them, side by side.
 pub fn Desk.validate(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } {
@@ -13,10 +13,11 @@ pub fn Desk.validate(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } 
     let jobs: Vec<Vec<str>> = []
     for n in names {
         let bundle = d.bundle(n)
-        jobs.push([native_path(steinberg), native_path(bundle)])
-        let host: Vec<str> = ["python", "${d.root}/scripts/host.py", bundle, "--window", swap(r"\.vst3$", bundle, ".png")]
+        let host: Vec<str> = ["python", "${d.root}/scripts/host.py", bundle.clone(), "--window", swap(r"\.vst3$", bundle, ".png")]
         if d.says(n, "block_size_matters")? { host.push("--block-size-matters") }
         jobs.push(move host)
+        // Last, as it's the verdict.
+        jobs.push([native_path(steinberg), native_path(bundle)])
     }
     let failed = Mutex.new(false)
     let ran = std.tasks.for_n_bounded(jobs.len(), 3) { i => try_run(jobs[i]) }

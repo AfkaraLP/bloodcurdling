@@ -91,9 +91,9 @@ priv fn read_args<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>, in
     for a in args {
         if !a.starts_with("preset=") { continue }
         let said = a[7..].clone()
-        let found = for i in 0..presets.len() { if presets[i].name == said { break true } } else { false }
+        let found = for i in 0..presets.len() { if std.text.eq_ignore_ascii_case(presets[i].name, said) { break true } } else { false }
         if !found { fail stop(if presets.is_empty() { "this plugin has no presets" } else { "there's no preset called `$said`. There are: ${std.text.join([r.name.clone() for r in presets], ", ")}" }) }
-        for i in 0..presets.len() { if presets[i].name == said { out.preset = i; out.normal = presets[i].normal.clone() } }
+        for i in 0..presets.len() { if std.text.eq_ignore_ascii_case(presets[i].name, said) { out.preset = i; out.normal = presets[i].normal.clone() } }
     }
     for a in args {
         if a.starts_with("preset=") { continue }
@@ -101,7 +101,7 @@ priv fn read_args<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>, in
         let (name, value) = (a[..cut].clone(), a[cut + 1..].clone())
         let found = false
         for i in 0..specs.len() {
-            if specs[i].name == name || specs[i].key == name {
+            if specs[i].is_called(name) {
                 // `Cutoff=200 Hz@1.5` moves it there after 1.5 seconds.
                 let when = value.split("@")
                 let plain = match specs[i].parse(when[0]) { .Ok(x) => x, .Err(why) => fail stop(why) }

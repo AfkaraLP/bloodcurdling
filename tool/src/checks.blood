@@ -116,10 +116,10 @@ priv fn Desk.check_one(d: Desk, name: str, alone: bool) -> Report needs { World,
 }
 
 /// Checks a new plugin in the background and says nothing. The first time, the compiler takes on the whole framework, and it
-/// may as well do that while somebody writes the plugin.
-pub fn Desk.warm(d: Desk, name: str) needs { std.sys.Process, std.sys.Fs } {
-    let me = "${d.root}/.cache/bin/bloodcurdling${exe()}"
-    let _ = try { d.quietly(if windows() { "cmd" } else { "sh" }, if windows() { ["/c", "start /b \"\" \"${native_path(me)}\" check $name >nul 2>&1"] } else { ["-c", "nohup '$me' check $name >/dev/null 2>&1 &"] }, "")? }
+/// may as well do that while somebody writes the plugin. Not on Windows, whose shell doesn't let go of it.
+pub fn Desk.warm(d: Desk, name: str) needs { std.sys.Process } {
+    if windows() { return }
+    let _ = try { d.quietly("sh", ["-c", "nohup '${d.root}/.cache/bin/bloodcurdling' check $name >/dev/null 2>&1 &"], "")? }
 }
 
 /// The compiler repeats what's wrong for every test that needs it.
