@@ -103,6 +103,8 @@ pub struct Ui {
     priv travel: f64
     priv frame: u64
     priv moving: bool
+    /// See [[Ui.redraw_at_most]].
+    priv pace: u64
     priv specs: Vec<vst.ParamSpec>
     priv normal: Vec<f64>
     priv meters: Vec<f32>
@@ -129,7 +131,7 @@ pub enum Edit { Begin { index: u64 }, Set { index: u64, normal: f64 }, End { ind
 pub fn Ui.new(specs: [vst.ParamSpec], size: Size, width: u64, height: u64) -> Ui {
     Ui {
         canvas: Canvas.new(width, height, size), theme: dark(0xFF8A3D), size, mouse: Mouse {}
-        held: 0, held_drawn: false, open: [], keys: [], menu: .None, transport: vst.Transport {}, reads_transport: false, rate: 48000.0, labels: [.None for _ in 0..specs.len()], tight: [false for _ in 0..specs.len()], travel: 0.0, frame: 0, moving: false
+        held: 0, held_drawn: false, open: [], keys: [], menu: .None, transport: vst.Transport {}, reads_transport: false, pace: 1, rate: 48000.0, labels: [.None for _ in 0..specs.len()], tight: [false for _ in 0..specs.len()], travel: 0.0, frame: 0, moving: false
         specs: [s.clone() for s in specs]
         normal: [s.normal(s.default) for s in specs]
         meters: Vec.filled(vst.METERS, 0.0), marks: []
@@ -189,6 +191,7 @@ pub fn Ui.begin_frame(mut ui: Ui) {
     ui.held_drawn = false
     ui.moving = false
     ui.reads_transport = false
+    ui.pace = 1
 }
 /// Forgets the clicks this frame has seen, and returns the edits it made.
 pub fn Ui.end_frame(mut ui: Ui) -> Vec<Edit> {
@@ -221,8 +224,14 @@ pub fn Ui.is_moving(ui: Ui) -> bool { ui.moving }
 pub fn Ui.area(ui: Ui) -> Rect { rect(0.0, 0.0, ui.size.width.to_f32(), ui.size.height.to_f32()) }
 /// Seconds since the window opened. Call [[Ui.animate]] as well to see it move.
 pub fn Ui.time(ui: Ui) -> f32 { ui.frame.to_f32() / 60.0 }
-/// Draws the panel again next frame, even if nothing changed.
+/// Draws the panel again next frame, even if nothing changed: all of it, 60 times a second, on the thread
+/// the host draws its own windows with. So only call it while something moves, and see [[Ui.redraw_at_most]].
 pub fn Ui.animate(mut ui: Ui) { ui.moving = true }
+/// Lets meters and animations draw the panel only so many times a second, for one that is a lot to draw.
+/// The mouse is still followed at once. Call it in every `draw`.
+pub fn Ui.redraw_at_most(mut ui: Ui, times: u64) requires times > 0 { ui.pace = std.num.max(60 / times, 1) }
+/// How many frames apart that is.
+pub fn Ui.pace(ui: Ui) -> u64 { ui.pace }
 
 /// A parameter's value in its own unit. The functions ending in `_at` take a parameter's place
 /// instead of its name, for loops over many of them.

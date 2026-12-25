@@ -7,7 +7,10 @@ pub struct Window<P> {
     priv link: vst.Link
     priv face: P
     priv ui: Ui
+    /// Whether the user did something, or the plugin did, and how many frames the last drawing is ago.
     priv dirty: bool
+    priv stale: bool
+    priv since: u64
     /// Which of the kept numbers' versions is shown.
     priv version: u64
     /// The number of the next mark.
@@ -48,7 +51,7 @@ priv fn open<P: Panel + std.Storable>(parent: vst.Parent, link: vst.Link, width:
     let .Some(s) = move surface.Surface.open(parent, width, height) else { return 0 }
     let specs = [link.spec_at(i) for i in 0..link.count()]
     let ui = Ui.new(specs, Panel.size<P>(), s.width(), s.height())
-    let w = Window<P> { surface: move s, link, face: Panel.new<P>(), ui, version: std.u64.MAX, marked: link.marks_since(std.u64.MAX).1, heard: std.u64.MAX, dirty: true }
+    let w = Window<P> { surface: move s, link, face: Panel.new<P>(), ui, version: std.u64.MAX, marked: link.marks_since(std.u64.MAX).1, heard: std.u64.MAX, dirty: true, stale: false, since: 0 }
     w.ui.sync_presets(link.presets(), link.preset())
     w.tick()
     std.hot.box_new<Box<Window<P>>>(Box.new(move w))
@@ -58,13 +61,16 @@ priv fn open<P: Panel + std.Storable>(parent: vst.Parent, link: vst.Link, width:
 pub fn Window.tick<P: Panel>(mut w: Window<P>) needs { surface.System } {
     w.ui.beat()
     w.sync()
+    w.since += 1
     let drew = false
     // A press and its release can arrive together. Drawing between them lets a click be seen.
     loop {
         let more = w.read_events()
         if w.surface.width() != w.ui.canvas.width || w.surface.height() != w.ui.canvas.height { w.ui.resize(w.surface.width(), w.surface.height()); w.dirty = true }
-        if w.dirty || w.ui.is_moving() {
+        if w.dirty || ((w.stale || w.ui.is_moving()) && w.since >= w.ui.pace()) {
             w.dirty = false
+            w.stale = false
+            w.since = 0
             drew = true
             frame(mut w.face, mut w.ui)
             for e in w.ui.end_frame() {
@@ -97,35 +103,35 @@ pub fn Window.tick<P: Panel>(mut w: Window<P>) needs { surface.System } {
 priv fn Window.sync<P: Panel>(mut w: Window<P>) {
     for i in 0..w.ui.normal.len() {
         let x = w.link.normal_at(i)
-        if x != w.ui.normal[i] { w.ui.normal[i] = x; w.dirty = true }
+        if x != w.ui.normal[i] { w.ui.normal[i] = x; w.stale = true }
     }
-    if w.link.read_meters(mut w.ui.meters) { w.dirty = true }
+    if w.link.read_meters(mut w.ui.meters) { w.stale = true }
     let (marks, next) = w.link.marks_since(w.marked)
     w.marked = next
-    if !marks.is_empty() { w.ui.sync_marks(marks); w.dirty = true }
+    if !marks.is_empty() { w.ui.sync_marks(marks); w.stale = true }
     let version = w.link.kept_version()
     if version != w.version {
         w.version = version
         let limits = w.link.keeps()
         w.ui.sync_kept(limits, [w.link.kept(i) for i in 0..limits.count])
-        w.dirty = true
+        w.stale = true
     }
-    if w.link.preset() != w.ui.preset { w.ui.sync_presets(w.link.presets(), w.link.preset()); w.dirty = true }
+    if w.link.preset() != w.ui.preset { w.ui.sync_presets(w.link.presets(), w.link.preset()); w.stale = true }
     let heard = w.link.sounds_version()
     if heard != w.heard {
         w.heard = heard
         let count = w.link.sounds()
         w.ui.sync_sounds(count)
         for slot in 0..count { w.ui.sync_sound(slot, w.link.path(slot), w.link.file_state(slot), w.link.picture(slot)) }
-        w.dirty = true
+        w.stale = true
     }
     let rate = w.link.rate()
-    if rate != w.ui.rate() { w.ui.sync_rate(rate); w.dirty = true }
+    if rate != w.ui.rate() { w.ui.sync_rate(rate); w.stale = true }
     let t = w.link.transport()
     if t.tempo != w.ui.transport.tempo || t.playing != w.ui.transport.playing || t.beat != w.ui.transport.beat {
         w.ui.sync_transport(t)
         // Most windows don't show where the song is.
-        if w.ui.reads_transport { w.dirty = true }
+        if w.ui.reads_transport { w.stale = true }
     }
 }
 

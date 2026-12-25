@@ -339,9 +339,15 @@ pub fn Canvas.line(mut c: Canvas, from: Point, to: Point, thickness: f32, color:
     let (dx, dy) = (bx - ax, by - ay)
     let long = (dx * dx + dy * dy).max(0.0001)
     let s = c.span(ax.min(bx) - half, ay.min(by) - half, ax.max(bx) + half, ay.max(by) + half)
-    c.ink(s, color) { x, y =>
-        let t = (((x - ax) * dx + (y - ay) * dy) / long).clamp(0.0, 1.0)
-        half - near(x, y, ax + dx * t, ay + dy * t)
+    // Only the pixels around where it crosses each row, or a diagonal would look at its whole box.
+    let slope = if dy.abs() > 0.001 { dx / dy } else { 0.0 }
+    let reach = if dy.abs() > 0.001 { (half + 1.0) * long.sqrt() / dy.abs() + 1.0 } else { 1.0e9 }
+    for y in s.y0..s.y1 {
+        let middle = ax + (y.to_f32() + 0.5 - ay) * slope
+        c.ink(Span { x0: within(middle - reach, s.x0, s.x1), x1: within(middle + reach + 1.0, s.x0, s.x1), y0: y, y1: y + 1 }, color) { x, y =>
+            let t = (((x - ax) * dx + (y - ay) * dy) / long).clamp(0.0, 1.0)
+            half - near(x, y, ax + dx * t, ay + dy * t)
+        }
     }
 }
 

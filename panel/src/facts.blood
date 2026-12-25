@@ -396,3 +396,25 @@ test "light adds up to white, and stays within its radius" {
     c.glow(panel.Point { x: 20.5, y: 20.5 }, 8.0, panel.hex(0x00FF00))
     assert c.pixels[20 * 40 + 20] == 0xFFFF00
 }
+
+@budget(max_steps: 200000000)
+priv fn lines_are_whole() -> bool {
+    let ends: [(f32, f32, f32, f32); 7] = [(3.0, 4.0, 27.0, 25.0), (28.0, 2.0, 5.0, 29.0), (2.0, 15.0, 29.0, 15.0), (2.0, 15.0, 29.0, 15.4), (14.0, 1.0, 14.2, 30.0), (9.0, 9.0, 9.0, 9.0), (-20.0, -9.0, 50.0, 33.0)]
+    for (ax, ay, bx, by) in ends {
+        for thickness in [1.0f32, 5.0] {
+            let c = panel.Canvas.new(32, 32, panel.Size { width: 32, height: 32 })
+            c.line(panel.Point { x: ax, y: ay }, panel.Point { x: bx, y: by }, thickness, panel.hex(0xFFFFFF))
+            let (dx, dy) = (bx - ax, by - ay)
+            for y in 0..32 { for x in 0..32 {
+                let (px, py) = (x.to_f32() + 0.5 - ax, y.to_f32() + 0.5 - ay)
+                let t = ((px * dx + py * dy) / (dx * dx + dy * dy).max(0.0001)).clamp(0.0, 1.0)
+                let (ox, oy) = (px - dx * t, py - dy * t)
+                let cover = (thickness / 2.0 - (ox * ox + oy * oy).sqrt() + 0.5).clamp(0.0, 1.0)
+                if ((c.pixels[y * 32 + x] & 255).to_f32() - cover * 255.0).abs() > 1.5 { return false }
+            } }
+        }
+    }
+    true
+}
+/// A line inks every pixel within half its thickness, at any slope, and no other.
+priv const LINES_ARE_WHOLE: Fact = Fact(lines_are_whole())
