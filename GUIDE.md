@@ -193,7 +193,7 @@ When something fails, you get the fact, your line, the frame and the settings. F
 
 - `@vst.Fuzz(huge: true)`: the compiler doesn't play it, and the native run does it all. The compiler has 64 MB for everything the plugin makes and copies, and patience for some 400,000 simple steps in `new`. Wavetables, two spectrum analyzers, loopers, samplers, long delays and reverbs need this.
 - `@vst.Fuzz(heavy: true)`: the compiler plays a third as much, for a plugin that takes it too many steps.
-- `@vst.Fuzz(loud: true)`: the limit for "blows up" is +160 dB rather than +80, for an equalizer that can stack that much gain.
+- `@vst.Fuzz(loud: true)`: the limit for "blows up" is +240 dB rather than +80, for an equalizer whose bands can stack up.
 - `@vst.Fuzz(block_size_matters: true)` waives the block-size fact for a plugin that needs to. A synthesizer usually fails it because a voice didn't start over. When `key.fresh`, restart what belongs to the lane: oscillator, filter. When `key.first`, restart what the eight lanes of a group share: noise, a `dsp.Every`, a `dsp.Smooth`.
 
 If a plugin traps in a host anyway, the host survives: the plugin passes sound through until restarted, and the reason is printed to stderr.

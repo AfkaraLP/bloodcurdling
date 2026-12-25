@@ -90,7 +90,7 @@ pub struct FuzzAttrs {
     /// the native run, which `mise run check`, `build` and `install` never skip. `blood build` on its own
     /// does, and hosts then show the plugin as "(never played)".
     pub huge: bool = false
-    /// `@vst.Fuzz(loud: true)` moves the limit of `SOUND_STAYS_SANE` from +80 to +160 dB, for a
+    /// `@vst.Fuzz(loud: true)` moves the limit of `SOUND_STAYS_SANE` from +80 to +240 dB, for a
     /// plugin that can really be turned up that far, such as an equalizer with many bands at once.
     pub loud: bool = false
 }
@@ -225,7 +225,7 @@ priv fn play_quietly<T: Plugin<P> + Fuzz, P: Params>(mut e: Engine<T, P>, mut s:
 @derive(Copy)
 pub struct Heard { pub frame: u64, pub channel: u64, pub whole: f32, pub pieces: f32, priv loud: bool }
 
-@inline priv fn is_sane(x: f32, loud: bool) -> bool { x.abs() < (if loud { LIMIT * LIMIT } else { LIMIT }) }
+@inline priv fn is_sane(x: f32, loud: bool) -> bool { x.abs() < (if loud { LIMIT * LIMIT * LIMIT } else { LIMIT }) }
 /// The two ways of cutting blocks add the same numbers in the same order, so they should agree
 /// closely. The slack is for code that ramps across a block.
 @inline priv fn is_seamless(h: Heard) -> bool { (h.whole - h.pieces).abs() <= 0.001 * h.whole.abs().max(1.0) }

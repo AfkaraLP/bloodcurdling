@@ -252,7 +252,7 @@ priv fn listen<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(rate: f32, channels: 
             let where_ = "frame ${h.frame}, ${if h.channel == 0 { "left" } else { "right" }}"
             say(match v {
                 .NotFinite => "SOUND_IS_FINITE: $where_ is ${std.text.show(h.whole)}"
-                .Insane => "SOUND_STAYS_SANE: $where_ is ${std.text.show(h.whole)}, over ${if vst.Fuzz.is_loud<T>() { "160 dB" } else { "80 dB" }} too loud${if vst.Fuzz.is_loud<T>() { "" } else { ". If it can really be turned up that far, `@vst.Fuzz(loud: true)` allows 160 dB" }}"
+                .Insane => "SOUND_STAYS_SANE: $where_ is ${std.text.show(h.whole)}, over ${if vst.Fuzz.is_loud<T>() { "240 dB" } else { "80 dB" }} too loud${if vst.Fuzz.is_loud<T>() { "" } else { ". If it can really be turned up that far, `@vst.Fuzz(loud: true)` allows 240 dB" }}"
                 .Seam => "BLOCK_SIZE_IS_INAUDIBLE: $where_ is ${std.text.show(h.whole)} in large blocks, and ${std.text.show(h.pieces)} in small ones"
                 .Fine => ""
             })

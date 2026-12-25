@@ -10,7 +10,7 @@ pub enum Copied { Fuzz, Draft }
 /// A forgotten derive breaks everything that relies on it, so only the cause is worth reading.
 pub fn missing(text: str) -> Option<str> {
     for (pattern, hint) in [
-        (r"unbound_name: (\w+)_FUZZED", "`{}` needs `@derive(vst.Fuzz)` above it: that's what has the compiler prove it.")
+        (r"unbound_name: (\w+)_FUZZED", "`entry.blood` plays a plugin called `{}`. If yours has another name, call it that. If not, it needs `@derive(vst.Fuzz)` above it.")
         (r"no impl of `vst\.Params` for `([\w.]+)`", "`{}` needs `@derive(Copy, vst.Params)` above it.")
         (r"no impl of `vst\.Choice` for `([\w.]+)`", "`{}` needs `@derive(Copy, vst.Choice)` above it, as every enum does that is a parameter or a list of meters.")
         (r"no impl of `vst\.Plugin<[^`]*>` for `([\w.]+)`", "`{}` needs an `impl vst.Plugin<Params> for` it.")
@@ -132,7 +132,7 @@ pub fn Desk.compile_tool(d: Desk, at: str, name: str, slow: bool) -> (str, Ran) 
 }
 
 test "a forgotten derive is named" {
-    assert missing("x unbound_name: Gain_FUZZED y") == .Some("`Gain` needs `@derive(vst.Fuzz)` above it: that's what has the compiler prove it.")
+    assert missing("x unbound_name: Gain_FUZZED y") == .Some("`entry.blood` plays a plugin called `Gain`. If yours has another name, call it that. If not, it needs `@derive(vst.Fuzz)` above it.")
     assert (missing("no impl of `vst.Params` for `gain.Params`") is .Some(t) && t.starts_with("`Params` needs"))
     assert missing("something else") is .None
     assert hints("`mut` parameter `s` is left moved-out").contains("`s.past[i] = x`") && hints("fine") == ""

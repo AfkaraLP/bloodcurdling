@@ -152,14 +152,39 @@ priv fn Canvas.lay(mut c: Canvas, i: u64, ink: Ink, cover: f32) { c.lay_part(i, 
 /// `a` is how much of it, out of 65536.
 @inline
 priv fn Canvas.lay_part(mut c: Canvas, i: u64, ink: Ink, a: u32) {
-    if a >= 65470 { c.pixels[i] = ink.word; return }
+    c.pixels[i] = if a >= 65470 { ink.word } else { ink.over(c.pixels[i], a) }
+}
+@inline
+priv fn Ink.over(ink: Ink, old: u32, a: u32) -> u32 {
     let keep = 65536 - a
-    let old = c.pixels[i]
     // At most 255 * 65536 + 32768, which fits.
     let r = (((old >> 16) & 255).wrapping_mul(keep)).wrapping_add(ink.red.wrapping_mul(a)).wrapping_add(32768) & 0xFF_0000
     let g = ((((old >> 8) & 255).wrapping_mul(keep)).wrapping_add(ink.green.wrapping_mul(a)).wrapping_add(32768) >> 8) & 0xFF00
     let b = ((old & 255).wrapping_mul(keep)).wrapping_add(ink.blue.wrapping_mul(a)).wrapping_add(32768) >> 16
-    c.pixels[i] = r | g | b
+    r | g | b
+}
+/// Lays it over a row of pixels from `at` on, for each as much as `cover` says, eight at a time.
+priv fn Canvas.lay_row(mut c: Canvas, at: u64, ink: Ink, cover: [f32]) {
+    let row = c.pixels.items.slice_mut(at, at + cover.len())
+    let byte = std.simd.u32x8.splat(255)
+    let i: u64 = 0
+    while i + 8 <= cover.len() {
+        let a = sixteen_bits(std.simd.f32x8.load_slice(cover, i).max(std.simd.f32x8.splat(0.0)).min(std.simd.f32x8.splat(1.0)) * ink.alpha)
+        let (old, keep) = (std.simd.u32x8.load_slice(row, i), std.simd.u32x8.splat(65536) - a)
+        let r = (((old >> 16) & byte) * keep + a * ink.red + 32768) & std.simd.u32x8.splat(0xFF_0000)
+        let g = ((((old >> 8) & byte) * keep + a * ink.green + 32768) >> 8) & std.simd.u32x8.splat(0xFF00)
+        let b = ((old & byte) * keep + a * ink.blue + 32768) >> 16
+        std.simd.u32x8.store_slice(r | g | b, mut row, i)
+        i += 8
+    }
+    while i < cover.len() { row[i] = ink.over(row[i], (cover[i].clamp(0.0, 1.0) * ink.alpha).to_u32()); i += 1 }
+}
+/// Numbers from 0 to 65536 without their fraction, by the trick in [[whole]].
+@inline
+priv fn sixteen_bits(x: simd<f32, 8>) -> simd<u32, 8> {
+    let bytes = [0u8; 32]
+    std.simd.f32x8.store(x + 8_388_608.0, mut bytes, 0)
+    std.simd.u32x8.load(bytes, 0) & std.simd.u32x8.splat(0x1_FFFF)
 }
 
 /// The pixels a shape can touch: its box, one pixel wider, cut to what can be drawn on.
@@ -375,10 +400,9 @@ pub fn Canvas.path(mut c: Canvas, points: [Point], thickness: f32, color: Color)
             }
             if from < to { first = std.num.min(first, from); last = std.num.max(last, to) }
         }
-        for x in first..std.num.max(last, first) {
-            if cover[x - s.x0] > 0.0 { c.lay(y * c.width + x, ink, cover[x - s.x0].min(1.0)) }
-            cover[x - s.x0] = 0.0
-        }
+        if first >= last { continue }
+        c.lay_row(y * c.width + first, ink, cover[first - s.x0..last - s.x0])
+        for i in first - s.x0..last - s.x0 { cover[i] = 0.0 }
     }
 }
 
@@ -396,24 +420,33 @@ pub fn Canvas.polygon(mut c: Canvas, corners: [Point], color: Color) {
     let s = c.span(low.x, low.y, high.x, high.y)
     if s.x1 <= s.x0 { return }
     let ink = Ink.of(color)
-    let (cover, cuts): (Vec<f32>, Vec<f32>) = (Vec.filled(s.x1 - s.x0, 0.0), [])
+    let wide = s.x1 - s.x0
+    // How much of each pixel is inside at the ends of a line, and where whole pixels begin and end.
+    let (cover, whole, cuts): (Vec<f32>, Vec<f32>, Vec<f32>) = (Vec.filled(wide + 1, 0.0), Vec.filled(wide + 1, 0.0), [])
     for y in s.y0..s.y1 {
-        for i in 0..cover.len() { cover[i] = 0.0 }
         // Four lines through each row of pixels, and exactly how much of each pixel they are inside for.
         for line in 0..4 {
             let py = y.to_f32() + 0.125 + 0.25 * line.to_f32()
             cuts.clear()
             for i in 0..ps.len() {
                 let (a, b) = (ps[i], ps[(i + 1) % ps.len()])
-                if (a.y <= py) != (b.y <= py) { cuts.push((a.x + (py - a.y) * (b.x - a.x) / (b.y - a.y) - s.x0.to_f32()).clamp(0.0, cover.len().to_f32())) }
+                if (a.y <= py) != (b.y <= py) { cuts.push((a.x + (py - a.y) * (b.x - a.x) / (b.y - a.y) - s.x0.to_f32()).clamp(0.0, wide.to_f32())) }
             }
             cuts.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
             for i in 0..cuts.len() / 2 {
                 let (from, to) = (cuts[2 * i], cuts[2 * i + 1])
-                for x in from.to_u64()..std.num.min(to.ceil().to_u64(), cover.len()) { cover[x] += 0.25 * (to.min(x.to_f32() + 1.0) - from.max(x.to_f32())) }
+                let (a, b) = (from.to_u64(), to.to_u64())
+                if a == b { cover[a] += 0.25 * (to - from); continue }
+                cover[a] += 0.25 * (a.to_f32() + 1.0 - from)
+                cover[b] += 0.25 * (to - b.to_f32())
+                whole[a + 1] += 0.25
+                whole[b] -= 0.25
             }
         }
-        for i in 0..cover.len() { if cover[i] > 0.0 { c.lay(y * c.width + s.x0 + i, ink, cover[i].min(1.0)) } }
+        let inside: f32 = 0.0
+        for i in 0..wide { inside += whole[i]; cover[i] += inside }
+        c.lay_row(y * c.width + s.x0, ink, cover[0..wide])
+        for i in 0..=wide { cover[i] = 0.0; whole[i] = 0.0 }
     }
 }
 
@@ -463,15 +496,14 @@ pub fn Canvas.area(mut c: Canvas, r: Rect, color: Color, f: (f32) -> f32) {
     for y in ys { top = top.min(y); deep = deep.max(y) }
     let ink = Ink.of(color)
     // How far it is from the curve straight down, and to its nearest point.
+    let cover: Vec<f32> = Vec.filled(s.x1 - s.x0, 0.0)
     let lean = [1.0 / (1.0 + (ys[i + 1] - ys[i]) * (ys[i + 1] - ys[i])).sqrt() for i in 0..s.x1 - s.x0]
     for y in within(top - 1.0, s.y0, s.y1)..s.y1 {
         let (py, row) = (y.to_f32() + 0.5, y * c.width)
         // Below its lowest point there's nothing to work out.
         if py > deep + 1.0 { c.flat(row + s.x0, row + s.x1, color); continue }
-        for i in 0..lean.len() {
-            let cover = ((py - (ys[i] + ys[i + 1]) * 0.5) * lean[i] + 0.5).clamp(0.0, 1.0)
-            if cover > 0.0 { c.lay(row + s.x0 + i, ink, cover) }
-        }
+        for i in 0..cover.len() { cover[i] = (py - (ys[i] + ys[i + 1]) * 0.5) * lean[i] + 0.5 }
+        c.lay_row(row + s.x0, ink, cover)
     }
 }
 
