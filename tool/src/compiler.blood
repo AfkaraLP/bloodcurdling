@@ -38,6 +38,9 @@ pub fn hints(text: str) -> str {
     if has(r"\bvst\.Prove\b|_PROVEN\b", text) {
         out.push("\n\nHint: `vst.Prove` is called `vst.Fuzz` now, and `Gain_PROVEN` in `entry.blood` is `Gain_FUZZED`.")
     }
+    if text.contains("invalid_inout_argument") {
+        out.push("\n\nHint: what is changed has to have a name. `area.inset(6.0).cut_top(18.0)` would take the top off a rectangle that nobody sees again: `let r = area.inset(6.0)`, and then `r.cut_top(18.0)`.")
+    }
     if text.contains("LenderKilled") {
         out.push("\n\nHint: a method that returns a view, `-> [f32]` or `-> view T`, holds on to everything it was given. Make it a function of only what it reads, or read what you need into a `let` first.")
     }

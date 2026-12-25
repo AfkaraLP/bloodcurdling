@@ -267,10 +267,13 @@ priv fn listen<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(rate: f32, channels: 
         if step == 59 {
             let (early, late) = (0.0f32, 0.0f32)
             for i in 0..10 { early = early.max(peaks[20 + i]); late = late.max(peaks[50 + i]) }
-            if late > 4.0 && late > early * 1.7 && !seen.contains(.Insane) {
+            // A long room builds up for as long as it is, and backwards it does so quickly.
+            let most: f32 = if t.lingers() { 16.0 } else { 1.7 }
+            if late > 4.0 && late > early * most && !seen.contains(.Insane) {
                 say("SOUND_STAYS_SANE: it keeps getting louder: ${db(early)} after ${vst.fixed(144000.0 / rate.to_f64(), 1)} s of the same noise, ${db(late)} after ${vst.fixed(288000.0 / rate.to_f64(), 1)} s")
                 say("  in $name, with ${t.settings(index)}")
                 if t.culprits(index) is .Some(few) { say("  it takes no more than $few") }
+                if !t.lingers() { say("  If it's meant to, as a reverb of many seconds is, say how long it goes on in `tail`: .Seconds { length: 10.0 }") }
                 return true
             }
         }

@@ -304,6 +304,8 @@ priv fn Trial.from<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, kind: Case) -
 priv fn Trial.own_kept<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, kind: Case) -> Vec<f32> { if kind is .Preset { index } { t.presets[index].kept.clone() } else { [] } }
 /// How far case `index` is into a stretch of steady noise.
 pub fn Trial.steady<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64) -> Option<u64> { if t.kind(index) is .Steady { at, .. } { .Some(at) } else { .None } }
+/// Whether it says that it goes on for so long after its input that it may still build up after some seconds.
+pub fn Trial.lingers<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>) -> bool { if t.a.tail() is .Seconds { length } { length > 3.0 } else { false } }
 /// A note that the last case sent with one way of cutting blocks and not with the other, and whether
 /// the large blocks sent it. Its frame counts from the start of the case.
 pub fn Trial.stray<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>) -> Option<(Sent, bool)> { t.stray }
