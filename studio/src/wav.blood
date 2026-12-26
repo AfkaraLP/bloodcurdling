@@ -12,22 +12,40 @@ pub fn read_wav(b: [u8]) -> Sound fails { std.Malformed } {
     Sound { rate: s.rate.to_u32(), channels: s.channels, samples: [s.samples[(i % s.channels) * n + i / s.channels] for i in 0..n * s.channels] }
 }
 
-/// Writes 32-bit floats, so nothing is lost and nothing clips.
+/// Writes 24 bits, which everything can read, or 32-bit floats for what is louder than full scale, so that nothing clips.
 pub fn write_wav(s: Sound) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(s.samples.len() * 4 + 64)
-    let size = (s.samples.len() * 4).to_u32()
+    let loud = s.samples.any({ x => !(x.abs() < 1.0) })
+    let each: u64 = if loud { 4 } else { 3 }
+    let out = std.bytes.Bytes.with_capacity(s.samples.len() * each + 64)
+    // With a byte more if it's odd.
+    let size = (s.samples.len() * each).to_u32()
     out.push_str("RIFF")
-    out.push_u32_le(size + 36)
+    out.push_u32_le(size + (size & 1) + 36)
     out.push_str("WAVEfmt ")
     out.push_u32_le(16)
-    out.push_u16_le(3)
+    out.push_u16_le(if loud { 3 } else { 1 })
     out.push_u16_le(s.channels.to_u16())
     out.push_u32_le(s.rate)
-    out.push_u32_le(s.rate * (s.channels * 4).to_u32())
-    out.push_u16_le((s.channels * 4).to_u16())
-    out.push_u16_le(32)
+    out.push_u32_le(s.rate * (s.channels * each).to_u32())
+    out.push_u16_le((s.channels * each).to_u16())
+    out.push_u16_le((each * 8).to_u16())
     out.push_str("data")
     out.push_u32_le(size)
-    for x in s.samples { out.push_u32_le(x.to_bits()) }
+    if loud { for x in s.samples { out.push_u32_le(x.to_bits()) }; return out }
+    for x in s.samples {
+        let n = (x.to_f64() * 8_388_608.0).round().clamp(-8_388_608.0, 8_388_607.0).to_i64() & 0xFF_FFFF
+        out.push_u16_le((n & 0xFFFF).to_u16())
+        out.push_byte((n >> 16).to_u8())
+    }
+    if size & 1 == 1 { out.push_byte(0) }
     out
+}
+
+test "a file has what was written" {
+    for loudest in [0.9f32, 3.0] {
+        let it = Sound { rate: 44_100, channels: 1, samples: [0.0, -loudest, loudest, 0.000_5, -0.25] }
+        let again = read_wav(write_wav(it)) catch { std.Malformed { .. } => silence(1) }
+        assert again.rate == 44_100 && again.channels == 1 && again.samples.len() == 5
+        for i in 0..5 { assert (again.samples[i] - it.samples[i]).abs() < 0.000_000_2 }
+    }
 }

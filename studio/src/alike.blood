@@ -196,6 +196,14 @@ priv fn overtones(a: [f32], b: [f32], rate: f32, key: u8) -> Vec<str> {
     }
     out
 }
+/// The overtones of one note, for whoever has nothing to compare it with.
+pub fn overtones_of(s: Sound, key: u8) -> Option<str> {
+    let ps = partials(from_start(s), s.rate.to_f32(), key)
+    let top = loudest(ps)
+    let said: Vec<str> = []
+    for p in ps { if p is .Some(p) { said.push("${vst.fixed(p.hz.to_f64(), 1)} Hz ${vst.fixed((p.db - top).to_f64(), 1)} dB (${vst.fixed(p.falls.to_f64(), 0)})") } }
+    if said.is_empty() { .None } else { .Some("  overtones of ${vst.note_name(key)}, below the loudest, and how many dB they fall in a second: ${std.text.join(said, ", ")}") }
+}
 priv fn loudest(ps: Vec<Option<Partial>>) -> f32 { let top: f32 = -200.0; for p in ps { if p is .Some(p) { top = top.max(p.db) } }; top }
 priv fn told(p: Option<Partial>, top: f32) -> str {
     let .Some(p) = p else { return right("not there", 32) }

@@ -262,7 +262,7 @@ mise run render echo drums out.wav "Feedback=80 %"
 mise run render my_synth out.wav notes=C3:2,E3+G3v0.3@2.5:1,pedal@2:3 velocity=0.8 wheel=1 bend=-1 tempo=90 rate=96000
 ```
 
-`render` says how loud it got, which tones stand out, and each octave's level. Instead of a file there is `tone`, `sweep`, `noise`, `click`, `chord` and `drums`. `E3+G3v0.3@2.5:1` is two keys, struck at 0.3, 2.5 seconds in, for one second. Plain `notes=48,60,64` come one after another and then together, and `notes=none` is for a plugin that plays by itself. `side=kick.wav` goes to the sidechain, `preset="Glass"` starts from a preset, `load=kick.wav` (or `load1=`, for the second slot) picks a file, and `keep=1,0,0.5` or `keep=melody.txt` sets what the plugin keeps. `look` takes all of these too: `mise run look echo in.wav out.png`. `speed` takes the rest, and `mouse=20,30,90,30` to drag in the window meanwhile.
+`render` says how loud it got, each octave's level, and the overtones of a single note. Instead of a file there is `tone`, `sweep`, `noise`, `click`, `chord` and `drums`. `E3+G3v0.3@2.5:1` is two keys, struck at 0.3, 2.5 seconds in, for one second. Plain `notes=48,60,64` come one after another and then together, and `notes=none` is for a plugin that plays by itself. `side=kick.wav` goes to the sidechain, `preset="Glass"` starts from a preset, `load=kick.wav` (or `load1=`, for the second slot) picks a file, and `keep=1,0,0.5` or `keep=melody.txt` sets what the plugin keeps. `look` takes all of these too: `mise run look echo in.wav out.png`. `speed` takes the rest, and `mouse=20,30,90,30` to drag in the window meanwhile.
 
 `"Feedback=0 %@1.5"` moves a knob after 1.5 seconds, and `seconds=8` sets the length. An arpeggiator can play a synth:
 

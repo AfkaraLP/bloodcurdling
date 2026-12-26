@@ -494,8 +494,8 @@ priv fn read_sound(path: str) -> Sound needs { std.sys.Fs } fails { Stop } {
 
 /// Seconds of silence after which nothing more is expected of a plugin that has nothing left to play.
 priv const LONG_ENOUGH: u64 = 3
-/// What came out, and what the plugin sent. `out` is where it goes, or nothing.
-priv struct Take { made: Sound, sent: Vec<Moment>, out: str, like: Option<Alike> }
+/// What came out, and what the plugin sent. `out` is where it goes, or nothing, and `key` the note if it was only one.
+priv struct Take { made: Sound, sent: Vec<Moment>, out: str, like: Option<Alike>, key: Option<u8> }
 /// Plays what is `asked`, and goes on for a while so that echoes are heard. `quick` is for a table, which needs less.
 priv fn take<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(mut asked: Asked, quick: bool) -> Take needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
     let info = vst.Plugin.info<T>()
@@ -560,9 +560,10 @@ priv fn take<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(mut asked: Asked, quick
     }
     let keys: Vec<u8> = []
     for m in score { if m.event is .NoteOn { note, .. } && !keys.contains(note) { keys.push(note) } }
-    let like: Option<Alike> = if asked.like == "" { .None } else { .Some(alike(made, theirs, if keys.len() == 1 && !quick { .Some(keys[0]) } else { .None })) }
+    let key: Option<u8> = if keys.len() == 1 { .Some(keys[0]) } else { .None }
+    let like: Option<Alike> = if asked.like == "" { .None } else { .Some(alike(made, theirs, if quick { .None } else { key })) }
     if out != "" { save(out, write_wav(made))? }
-    Take { made, sent, out, like }
+    Take { made, sent, out, like, key }
 }
 priv fn peak_of(s: Sound) -> str {
     let peak: f32 = 0.0
@@ -578,6 +579,7 @@ priv fn render<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>) needs
     let rate = t.made.rate.to_f64()
     say("${if t.out == "" { "Not written" } else { t.out }}: ${vst.fixed(t.made.frames().to_f64() / rate, 1)} s, peak ${peak_of(t.made)} dB")
     for l in described(t.made) { say(l) }
+    if t.like is .None && t.key is .Some(key) && overtones_of(t.made, key) is .Some(l) { say(l) }
     if t.like is .Some(a) { say("Next to ${asked.like}: ${std.text.join(a.lines, "\n")}") }
     if t.sent.len() > 0 {
         let first = [sent_text((t.sent[i].at * rate + 0.5).to_u64(), t.sent[i].event) for i in 0..std.num.min(t.sent.len(), 12)]
