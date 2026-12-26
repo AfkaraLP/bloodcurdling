@@ -455,7 +455,11 @@ def main():
             assert e.ticks_alone(), "the editor's own timer doesn't run"
             e.host.mouse("up", *spot); e.beat(2)
         else: print("  no press did anything, so whether the editor's own timer runs is unknown")
-        colors = e.picture(sys.argv[sys.argv.index("--window") + 1]); assert colors > 2, f"the window shows {colors} colors"
+        # Windows sometimes hasn't put a window together yet when it's photographed, and then it's blank.
+        for _ in range(30):
+            if (colors := e.picture(sys.argv[sys.argv.index("--window") + 1])) > 2: break
+            e.beat(2); time.sleep(0.1)
+        assert colors > 2, f"the window shows {colors} colors"
         w, h = e.w, e.h
         if sys.platform != "darwin" and e.zoom(1.5): assert abs(e.w - w * 1.5) <= 1 and abs(e.h - h * 1.5) <= 1 and e.size() == (e.w, e.h), "it should grow with the screen's scale"; e.beat(2); e.zoom(1.0); e.beat(2)
         e.close()
