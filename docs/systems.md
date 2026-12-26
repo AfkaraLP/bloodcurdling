@@ -32,12 +32,14 @@ That is one bundle with a program for each system, and it works on all of them. 
 `mise run new NAME effect gpu` does this by itself. For a plugin that is there already:
 
 1. `Dep { name: "gpu", allow_ffi: true }` in its `package.blood`.
-2. In `entry.blood`, `provide { surface.System, gpu.Wgpu } { gpu.answer<Face>(ask) }` in place of what is there for `panel.answer`.
+2. In `entry.blood`, `provide { surface.System, gpu.Wgpu } { gpu.answer<Face>(ask) }` in place of what is there for `panel.answer`. And in its `main`, for `mise run look`, `provide { std.Unsafe } { provide { gpu.Wgpu } { studio.run_with<Echo, Params, Face>({ c => gpu.picture(c) }) } }` in place of `studio.run<Echo, Params, Face>()`.
 3. In a panel that reads or writes `ui.canvas.pixels`: there are none on a graphics card. `ui.canvas.image` draws a picture of your own, and `ui.canvas.paste` a whole canvas that you kept.
 
-It goes through [wgpu](https://github.com/gfx-rs/wgpu-native): Metal on a Mac, Direct3D 12 or Vulkan on Windows, Vulkan on Linux. Its library, 7 to 9 MB, is fetched once and lies in the bundle beside the plugin. Opening the window takes about a tenth of a second longer.
+It goes through [wgpu](https://github.com/gfx-rs/wgpu-native): Metal on a Mac, Direct3D 12 or Vulkan on Windows, Vulkan on Linux. Its library, 7 to 9 MB, is fetched once and lies in the bundle beside the plugin. Opening the window takes up to a tenth of a second longer.
 
-Where there is no graphics card, or it stops answering, the processor draws the same, and standard error says why. `BLOOD_GPU=off` in the environment asks for that, and a path there is another library to use.
+`mise run look` and `check` have the graphics card draw the picture too, without a window, and say what it has against a shader.
+
+Where there is no graphics card, or it stops answering, the processor draws the window without its shaders, which could take it seconds. Standard error says why, and `gpu.paints(ui)` is false, for drawing something simpler. `BLOOD_GPU=off` in the environment asks for that, `BLOOD_GPU=say` has it say which card draws, and a path there is another library to use.
 
 ## A UI of your own
 

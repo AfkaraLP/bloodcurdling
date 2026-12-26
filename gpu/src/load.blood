@@ -7,6 +7,8 @@ struct Lib {
     create_instance: u64
     request_adapter: u64
     process_events: u64
+    info: u64
+    free_info: u64
     create_surface: u64
     request_device: u64
     capabilities: u64
@@ -35,6 +37,10 @@ struct Lib {
     submit: u64
     write_buffer: u64
     write_texture: u64
+    copy_picture: u64
+    map: u64
+    poll: u64
+    mapped_at: u64
     drop_instance: u64
     drop_adapter: u64
     drop_device: u64
@@ -60,6 +66,8 @@ fn load(path: str) -> Option<Lib> needs { Wgpu } {
         create_instance: find(l, c"wgpuCreateInstance")
         request_adapter: find(l, c"wgpuInstanceRequestAdapter")
         process_events: find(l, c"wgpuInstanceProcessEvents")
+        info: find(l, c"wgpuAdapterGetInfo")
+        free_info: find(l, c"wgpuAdapterInfoFreeMembers")
         create_surface: find(l, c"wgpuInstanceCreateSurface")
         request_device: find(l, c"wgpuAdapterRequestDevice")
         capabilities: find(l, c"wgpuSurfaceGetCapabilities")
@@ -88,6 +96,10 @@ fn load(path: str) -> Option<Lib> needs { Wgpu } {
         submit: find(l, c"wgpuQueueSubmit")
         write_buffer: find(l, c"wgpuQueueWriteBuffer")
         write_texture: find(l, c"wgpuQueueWriteTexture")
+        copy_picture: find(l, c"wgpuCommandEncoderCopyTextureToBuffer")
+        map: find(l, c"wgpuBufferMapAsync")
+        poll: find(l, c"wgpuDevicePoll")
+        mapped_at: find(l, c"wgpuBufferGetConstMappedRange")
         drop_instance: find(l, c"wgpuInstanceRelease")
         drop_adapter: find(l, c"wgpuAdapterRelease")
         drop_device: find(l, c"wgpuDeviceRelease")
@@ -106,7 +118,7 @@ fn load(path: str) -> Option<Lib> needs { Wgpu } {
         drop_command_buffer: find(l, c"wgpuCommandBufferRelease")
     }
     // The newest of those above, and the oldest: another version's library has other structs too.
-    if f.create_instance == 0 || f.free_capabilities == 0 || f.request_device == 0 || f.present == 0 || f.write_texture == 0 { .None } else { .Some(f) }
+    if f.create_instance == 0 || f.free_capabilities == 0 || f.request_device == 0 || f.present == 0 || f.write_texture == 0 || f.info == 0 || f.poll == 0 { .None } else { .Some(f) }
 }
 priv fn open_library(path: str) -> u64 needs { Wgpu } {
     if std.os.target() is .Windows { return Wgpu.win_load(wide(path)) }
@@ -118,7 +130,7 @@ priv fn wide(text: str) -> Vec<u16> {
     out.push(0)
     out
 }
-/// What `BLOOD_GPU` says: `off` to draw without the graphics card, or the library to use.
+/// What `BLOOD_GPU` says: `off` to draw without the graphics card, `say` to hear which one draws, or the library to use.
 fn wish() -> str needs { Wgpu } {
     if std.os.target() is .Windows {
         let room = [0u16; 512]

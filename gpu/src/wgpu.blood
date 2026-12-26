@@ -24,13 +24,16 @@ pub extern service Wgpu {
     // What wgpu calls back.
     @c_symbol("gpu_got_adapter") fn got_adapter() -> std.ffi.CFn<fn(u32, u64, move Text, u64, u64)>
     @c_symbol("gpu_got_device") fn got_device() -> std.ffi.CFn<fn(u32, u64, move Text, u64, u64)>
+    @c_symbol("gpu_mapped") fn mapped() -> std.ffi.CFn<fn(u32, move Text, u64, u64)>
     @c_symbol("gpu_lost") fn lost() -> std.ffi.CFn<fn(u64, u32, move Text, u64, u64)>
     @c_symbol("gpu_wrong") fn wrong() -> std.ffi.CFn<fn(u64, u32, move Text, u64, u64)>
 
     // wgpu's own, each called by the address that [[load]] found.
-    @indirect fn create_instance(f: u64, what: u64) -> Instance
+    @indirect fn create_instance(f: u64, what: InstanceOptions) -> Instance
     @indirect fn request_adapter(f: u64, i: Instance, options: AdapterOptions, move then: Then) -> u64
     @indirect fn process_events(f: u64, i: Instance)
+    @indirect fn info(f: u64, a: Adapter, mut out: Info) -> u32
+    @indirect fn free_info(f: u64, move what: Info)
     @indirect fn create_surface(f: u64, i: Instance, what: Described) -> Shown
     @indirect fn request_device(f: u64, a: Adapter, what: DeviceOptions, move then: Then) -> u64
     @indirect fn capabilities(f: u64, s: Shown, a: Adapter, mut out: Capabilities) -> u32
@@ -61,6 +64,11 @@ pub extern service Wgpu {
     @indirect fn write_numbers(f: u64, q: Queue, b: Buffer, at: u64, @ptr what: [f32], bytes: std.ffi.CSize)
     @indirect fn write_bytes(f: u64, q: Queue, b: Buffer, at: u64, @ptr what: [u8], bytes: std.ffi.CSize)
     @indirect fn write_texture(f: u64, q: Queue, to: TextureSpot, @ptr what: [u32], bytes: std.ffi.CSize, how: Rows, size: Extent)
+    @indirect fn copy_picture(f: u64, e: Encoder, from: TextureSpot, to: Lines, size: Extent)
+    @indirect fn map(f: u64, b: Buffer, how: u64, at: std.ffi.CSize, bytes: std.ffi.CSize, move then: Then) -> u64
+    @indirect fn poll(f: u64, d: Device, wait: u32, until: u64) -> u32
+    @indirect fn mapped_at(f: u64, b: Buffer, at: std.ffi.CSize, bytes: std.ffi.CSize) -> u64
+    fn copy_pixels(@ptr mut to: [u32], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
     @indirect fn release(f: u64, object: u64)
 }
 
@@ -104,6 +112,13 @@ pub struct DeviceOptions { more: u64 = 0, label: Text = Text {}, features: u64 =
 /// `WGPUShaderSourceWGSL`.
 @repr(C) @derive(Copy) pub struct FromWgsl { next: u64 = 0, kind: u32 = 2, pad: u32 = 0, code: Text }
 
+@repr(C) @derive(Copy) pub struct InstanceOptions { more: u64, features: u64 = 0, feature_list: u64 = 0, limits: u64 = 0 }
+/// `WGPUInstanceExtras`: which of the systems' ways to a graphics card to look for.
+@repr(C) @derive(Copy)
+pub struct Through { next: u64 = 0, kind: u32 = 0x30004, pad: u32 = 0, ways: u64, flags: u64 = 0, compiler: u32 = 0, gles: u32 = 0, fences: u32 = 0, pad2: u32 = 0, compiler_at: Text = Text {}, model: u32 = 0, shows: u32 = 0, budget: u64 = 0, last_budget: u64 = 0, display: [u64; 3] = [0; 3] }
+/// `WGPUAdapterInfo`.
+@repr(C) @derive(Copy)
+pub struct Info { more: u64 = 0, vendor: Text = Text {}, architecture: Text = Text {}, device: Text = Text {}, about: Text = Text {}, through: u32 = 0, kind: u32 = 0, vendor_id: u32 = 0, device_id: u32 = 0, least: u32 = 0, most: u32 = 0 }
 @repr(C) @derive(Copy)
 pub struct Capabilities { more: u64 = 0, usages: u64 = 0, formats: u64 = 0, format_list: u64 = 0, modes: u64 = 0, mode_list: u64 = 0, alphas: u64 = 0, alpha_list: u64 = 0 }
 @repr(C) @derive(Copy)
@@ -116,6 +131,8 @@ pub struct Configuration { more: u64 = 0, device: Device, format: u32, pad: u32 
 pub struct TextureOptions { more: u64 = 0, label: Text = Text {}, usage: u64, shape: u32 = 2, size: Extent, format: u32, levels: u32 = 1, samples: u32 = 1, pad: u32 = 0, views: u64 = 0, view_list: u64 = 0 }
 @repr(C) @derive(Copy) pub struct TextureSpot { texture: Texture, level: u32 = 0, x: u32 = 0, y: u32 = 0, z: u32 = 0, aspect: u32 = 1, pad: u32 = 0 }
 @repr(C) @derive(Copy) pub struct Rows { offset: u64 = 0, bytes: u32, rows: u32 }
+/// `WGPUTexelCopyBufferInfo`.
+@repr(C) @derive(Copy) pub struct Lines { how: Rows, buffer: Buffer }
 @repr(C) @derive(Copy)
 pub struct SamplerOptions { more: u64 = 0, label: Text = Text {}, across: u32 = 1, down: u32 = 1, deep: u32 = 1, larger: u32 = 2, smaller: u32 = 2, levels: u32 = 1, from: f32 = 0.0, to: f32 = 32.0, compare: u32 = 0, stretch: u16 = 1, pad: u16 = 0 }
 
@@ -140,8 +157,8 @@ priv type Same = bool where self
 priv const SIZES: Same = Same(
     std.mem.size_of<Described>() == 24 && std.mem.size_of<Then>() == 40 && std.mem.size_of<OnError>() == 32 && std.mem.size_of<AdapterOptions>() == 32 && std.mem.size_of<DeviceOptions>() == 144
     && std.mem.size_of<FromXcb>() == 32 && std.mem.size_of<FromWin32>() == 32 && std.mem.size_of<FromMetal>() == 24 && std.mem.size_of<FromWgsl>() == 32
-    && std.mem.size_of<Capabilities>() == 64 && std.mem.size_of<Configuration>() == 64 && std.mem.size_of<NextTexture>() == 24 && std.mem.size_of<BufferOptions>() == 48
-    && std.mem.size_of<TextureOptions>() == 80 && std.mem.size_of<TextureSpot>() == 32 && std.mem.size_of<Rows>() == 16 && std.mem.size_of<Extent>() == 12 && std.mem.size_of<SamplerOptions>() == 64
+    && std.mem.size_of<InstanceOptions>() == 32 && std.mem.size_of<Through>() == 112 && std.mem.size_of<Info>() == 96 && std.mem.size_of<Capabilities>() == 64 && std.mem.size_of<Configuration>() == 64 && std.mem.size_of<NextTexture>() == 24 && std.mem.size_of<BufferOptions>() == 48
+    && std.mem.size_of<TextureOptions>() == 80 && std.mem.size_of<TextureSpot>() == 32 && std.mem.size_of<Rows>() == 16 && std.mem.size_of<Lines>() == 24 && std.mem.size_of<Extent>() == 12 && std.mem.size_of<SamplerOptions>() == 64
     && std.mem.size_of<Stage>() == 64 && std.mem.size_of<Primitive>() == 32 && std.mem.size_of<Samples>() == 24 && std.mem.size_of<PipelineOptions>() == 168 && std.mem.size_of<Target>() == 32
     && std.mem.size_of<Blend>() == 24 && std.mem.size_of<GroupOptions>() == 48 && std.mem.size_of<Entry>() == 56 && std.mem.size_of<PassOptions>() == 64 && std.mem.size_of<Attachment>() == 72
     && std.mem.size_of<panel.Shape>() == 80

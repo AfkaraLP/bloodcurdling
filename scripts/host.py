@@ -7,10 +7,11 @@
     host.py build/Drive.vst3 --traps    also expect it to trap, and to be survived
     host.py build/Drive.vst3 --window shot.png
                                         open its editor off screen, drag the first knob, take a picture
+    host.py build/Drive.vst3 --both     the graphics card has to draw its window, and as the processor does
     host.py build/Gain.vst3 --type 280 215 "-6 dB"
                                         click on a value there, and type another
 """
-import _ctypes, ctypes as C, math, os, struct, sys, threading, time, zlib
+import faulthandler, _ctypes, ctypes as C, math, os, struct, sys, threading, time, zlib
 
 P, I, U, D, F = C.c_uint64, C.c_int32, C.c_uint32, C.c_double, C.c_float
 
@@ -289,6 +290,7 @@ class Editor:
     """The plugin's editor, in a window that isn't in anybody's way."""
     def __init__(self, plugin):
         self.p, self.log, self.timers, self.unsaved = plugin, [], [], 0
+        plugin.editors = getattr(plugin, "editors", []) + [self]       # it keeps our handler until it's gone itself
         t = C.CFUNCTYPE
         self.handler = HostObject(t(I, P, U)(lambda _, i: self.log.append(("begin", i)) or 0),
                                   t(I, P, U, D)(lambda _, i, v: self.log.append(("set", i, v)) or 0),
@@ -463,6 +465,20 @@ def main():
         w, h = e.w, e.h
         if sys.platform != "darwin" and e.zoom(1.5): assert abs(e.w - w * 1.5) <= 1 and abs(e.h - h * 1.5) <= 1 and e.size() == (e.w, e.h), "it should grow with the screen's scale"; e.beat(2); e.zoom(1.0); e.beat(2)
         e.close()
+    if "--both" in sys.argv:
+        ms = lambda since: (time.perf_counter() - since) * 1000
+        def shown(how):
+            os.environ["BLOOD_GPU"] = how; t = time.perf_counter(); e = Editor(p); opened, took = ms(t), []
+            for _ in range(30): t = time.perf_counter(); e.beat(); took.append(ms(t)); time.sleep(0.02)
+            print(f"  {'the processor' if how == 'off' else 'the graphics card'}: opens in {opened:.0f} ms, a frame takes {sorted(took)[15]:.2f} ms, the slowest {max(took):.1f} ms", flush=True)
+            one = bytes(e.host.pixels()[2]); e.beat(3); two = bytes(e.host.pixels()[2]); e.close(); return one, one == two
+        (card, rests), (hand, _) = shown("say"), shown("off"); del os.environ["BLOOD_GPU"]
+        assert len(set(zip(card[0::4], card[1::4], card[2::4]))) > 2, "the graphics card's window is blank"
+        # A round corner may be a shade off. The fourth byte is nobody's.
+        off = [max(abs(card[i + k] - hand[i + k]) for k in range(3)) for i in range(0, len(card), 4)]
+        far = sum(1 for x in off if x > 12)
+        if rests: print(f"  both look the same: {max(off)} of 255 apart at most, {far} pixels by more than 12"); assert far <= len(off) // 500, "both should look the same"
+        else: print("  it moves by itself, so the two can't be compared")
     if "--type" in sys.argv:
         x, y, text = sys.argv[sys.argv.index("--type") + 1:][:3]; e = Editor(p); e.log.clear()
         e.host.key("1"); e.beat(); assert not e.log, "a key nobody asked for should do nothing"
@@ -473,6 +489,8 @@ def main():
     outlive(p)
 
 if __name__ == "__main__":
+    # Whatever hangs says where.
+    faulthandler.dump_traceback_later(200, exit=True)
     try: main()
     except AssertionError as e:
         if not str(e): raise

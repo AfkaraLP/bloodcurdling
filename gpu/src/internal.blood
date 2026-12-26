@@ -4,6 +4,8 @@ namespace gpu.internal
 pub fn one(x: f32) -> Vec<f32> { [x] }
 pub fn two(p: panel.Point) -> Vec<f32> { [p.x, p.y] }
 pub fn four(c: panel.Color) -> Vec<f32> { [n for n in c.parts()] }
+/// An array, filled up to a multiple of four.
+pub fn row(xs: [f32]) -> Vec<f32> { [if i < xs.len() { xs[i] } else { 0.0 } for i in 0..(xs.len() + 3) / 4 * 4] }
 pub fn gap(n: u64) -> Vec<f32> { Vec.filled(n, 0.0) }
 pub fn join(parts: Vec<Vec<f32>>) -> Vec<f32> {
     let out: Vec<f32> = []

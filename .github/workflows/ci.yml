@@ -79,8 +79,8 @@ jobs:
       # It would look the same without.
       - name: The graphics card draws, or what plays one here
         run: |
-          mise x python@3.14.11 -- python scripts/host.py build/MyEffect.vst3 --window build/MyEffect.png 2>&1 | tee said.txt
-          if grep -q "processor draws" said.txt; then exit 1; fi
+          mise x python@3.14.11 -- python scripts/host.py build/MyEffect.vst3 --both 2>&1 | tee said.txt
+          grep "gpu: .* draws, through" said.txt
         env: { PYTHONUTF8: "1" }
         if: "!cancelled() && steps.ready.outcome == 'success'"
       # Writes into a compiled program, which each system has its own rules for.
@@ -129,9 +129,10 @@ jobs:
             echo "== $plugin"
             "$validator" "$plugin" > said.txt 2>&1 || { bad=1; grep -i "failed\|error" said.txt || tail -20 said.txt; }
             grep "^Result" said.txt || bad=1
-            python scripts/host.py "$plugin" --window "${plugin%.vst3}.png" > said.txt 2>&1 || bad=1
+            if [[ $plugin = *Ectoplasm* ]]; then how=--both; else how=--window; fi
+            python scripts/host.py "$plugin" $how "${plugin%.vst3}.png" > said.txt 2>&1 || bad=1
             cat said.txt
-            if grep -q "processor draws" said.txt; then bad=1; fi
+            [ $how = --window ] || grep -q "gpu: .* draws, through" said.txt || bad=1
             played=$((played + 1))
           done
           [ $bad = 0 ] && [ $played = 6 ]

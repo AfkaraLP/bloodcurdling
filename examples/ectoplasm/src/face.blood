@@ -32,6 +32,8 @@ fn shade(uv: vec2f, px: vec2f) -> vec4f {
     var color = mix(params.night.rgb, params.slime.rgb, smoothstep(0.1, 1.0, thick));
     color += params.slime.rgb * pow(thick, 3.0) * (0.25 + 0.6 * params.level);
     color *= 1.0 - 0.55 * smoothstep(0.3, 0.85, length(p * vec2f(0.8, 1.2)));
+    // Bright things stay green instead of turning white.
+    color = (1.0 - exp(-1.5 * color)) * 0.98;
     return vec4f(color + grain(px, 0.02), 1.0);
 }")
 pub struct Haunting { level: f32, turn: f32, ghosts: f32, drift: f32, slime: panel.Color, night: panel.Color }

@@ -1,6 +1,6 @@
 /// Draws a `panel` with the graphics card, through wgpu: Metal on a Mac, Direct3D 12 or Vulkan on Windows, and Vulkan on
 /// Linux. A plugin that depends on this has wgpu's library in its bundle, about 9 MB for each system. The tool that `mise
-/// run` runs puts it there: `versions` in `tool/src/wgpu.blood`.
+/// run` runs puts it there: `RELEASE` in `tool/src/wgpu.blood`.
 Package {
     name: "gpu"
     src: "src"

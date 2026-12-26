@@ -97,8 +97,10 @@ pub struct Canvas {
     /// Shapes go here instead of into `pixels` if it's `noted`.
     priv tape: Tape
     priv noted: bool
-    /// Nobody will see this frame, so programs aren't worth running by hand.
-    rushed: bool
+    /// Whether the processor may work out programs. It takes seconds for some, so in a window it doesn't.
+    by_hand: bool
+    /// What was wrong with a program.
+    pub complaint: str
 }
 
 /// A canvas of `width` by `height` pixels that shows a drawing of `size` points, as large as fits.
@@ -108,7 +110,7 @@ pub fn Canvas.new(width: u64, height: u64, size: Size) -> Canvas {
         pixels: Vec.filled(width * height, 0), width, height, scale
         left: (width.to_f32() - size.width.to_f32() * scale) / 2.0
         top: (height.to_f32() - size.height.to_f32() * scale) / 2.0
-        open: Span { x0: 0, x1: width, y0: 0, y1: height }, tape: Tape.blank(), noted: false, rushed: false
+        open: Span { x0: 0, x1: width, y0: 0, y1: height }, tape: Tape.blank(), noted: false, by_hand: false, complaint: ""
     }
 }
 /// The same, for something else to paint: it only notes what is drawn, on its [[Canvas.tape]].
@@ -121,6 +123,13 @@ pub fn Canvas.noting(width: u64, height: u64, size: Size) -> Canvas {
     }
 }
 priv fn scale_for(width: u64, height: u64, size: Size) -> f32 { (width.to_f32() / size.width.to_f32()).min(height.to_f32() / size.height.to_f32()).max(0.01) }
+/// One with this picture.
+pub fn Canvas.of_pixels(width: u64, height: u64, move pixels: Vec<u32>) -> Canvas requires pixels.len() == width * height {
+    let c = Canvas.new(0, 0, Size { width: 1, height: 1 })
+    Canvas { pixels: move pixels, width, height, open: Span { x0: 0, x1: width, y0: 0, y1: height }, ..c }
+}
+/// Whether a program would be worked out here by the processor: only for a picture of a window, and not in one.
+pub fn Canvas.is_by_hand(c: Canvas) -> bool { c.by_hand && !c.noted }
 /// Whether it notes shapes down and has no pixels.
 pub fn Canvas.is_noting(c: Canvas) -> bool { c.noted }
 /// What was drawn since the last [[Canvas.clear]], if it [[Canvas.is_noting]].
@@ -153,7 +162,7 @@ pub fn Canvas.is_like(c: Canvas, other: Canvas) -> bool { c.width == other.width
 pub fn Canvas.another(c: Canvas) -> Canvas {
     let new = Canvas.new(0, 0, Size { width: 1, height: 1 })
     let open = Span { x0: 0, x1: c.width, y0: 0, y1: c.height }
-    Canvas { pixels: Vec.filled(c.pixels.len(), 0), width: c.width, height: c.height, scale: c.scale, left: c.left, top: c.top, open, noted: c.noted, ..new }
+    Canvas { pixels: Vec.filled(c.pixels.len(), 0), width: c.width, height: c.height, scale: c.scale, left: c.left, top: c.top, open, noted: c.noted, by_hand: c.by_hand, ..new }
 }
 /// From here on nothing is drawn outside of `r`, until [[Canvas.unclip]].
 pub fn Canvas.clip(mut c: Canvas, r: Rect) {
@@ -645,29 +654,36 @@ priv fn blended(a: u32, b: u32, part: u32) -> u32 {
     let green = (a & 0xFF00).wrapping_mul(keep).wrapping_add((b & 0xFF00).wrapping_mul(part)) >> 8
     (sides & 0xFF_00FF) | (green & 0xFF00)
 }
-/// Has a program paint `r`: what [[gpu.paint]] is made of. `source` is the program, `numbers` are what it's given,
-/// and `by_hand` paints this many pixels across and down where there is no graphics card, as `0xAARRGGBB`.
-pub fn Canvas.program(mut c: Canvas, r: Rect, source: str, numbers: [f32], time: f32, mouse: Point, by_hand: (u64, u64) -> Vec<u32>) {
+/// Has a program paint `r` on a canvas that is noting: what [[gpu.paint]] is made of. `source` is the program, and `numbers`
+/// are what it's given.
+pub fn Canvas.program(mut c: Canvas, r: Rect, source: str, numbers: [f32], time: f32, mouse: Point) requires numbers.len() % 4 == 0 {
     let (w, h) = c.pixels_in(r)
-    if w == 0 || h == 0 { return }
+    let s = c.span_of(r)
+    if w == 0 || h == 0 || s.is_empty() || !c.noted { return }
     let (x0, y0) = ((c.left + r.x * c.scale).round(), (c.top + r.y * c.scale).round())
-    let s = Span { x0: within(x0, c.open.x0, c.open.x1), x1: within(x0 + w.to_f32(), c.open.x0, c.open.x1), y0: within(y0, c.open.y0, c.open.y1), y1: within(y0 + h.to_f32(), c.open.y0, c.open.y1) }
-    if s.is_empty() { return }
-    if !c.noted {
-        if c.rushed { return }
-        let pixels = by_hand(w, h)
-        if pixels.len() != w * h { return }
-        for y in s.y0..s.y1 { for x in s.x0..s.x1 {
-            let p = pixels[(y.to_f32() - y0).to_u64() * w + (x.to_f32() - x0).to_u64()]
-            c.lay(y * c.width + x, Ink { word: p & 0xFF_FFFF, red: (p >> 16) & 255, green: (p >> 8) & 255, blue: p & 255, alpha: 65536.0 }, (p >> 24).to_f32() / 255.0)
-        } }
-        return
-    }
     c.tape.programs.push(Painted { source: source.clone(), within: s.four(), over: rect(x0, y0, w.to_f32(), h.to_f32()), time, scale: c.scale, mouse, first: c.tape.numbers.len(), count: numbers.len() })
     for x in numbers { c.tape.numbers.push(x) }
     c.tape.turns.push(.Program { program: c.tape.programs.len() - 1 })
 }
+/// The same on one that has pixels, from what the program came to: [[Canvas.pixels_in]] of `0xAARRGGBB`.
+pub fn Canvas.lay_over(mut c: Canvas, r: Rect, pixels: [u32]) {
+    let (w, h) = c.pixels_in(r)
+    let s = c.span_of(r)
+    if s.is_empty() || c.noted || pixels.len() != w * h { return }
+    let (x0, y0) = ((c.left + r.x * c.scale).round(), (c.top + r.y * c.scale).round())
+    for y in s.y0..s.y1 { for x in s.x0..s.x1 {
+        let p = pixels[(y.to_f32() - y0).to_u64() * w + (x.to_f32() - x0).to_u64()]
+        c.lay(y * c.width + x, Ink { word: p & 0xFF_FFFF, red: (p >> 16) & 255, green: (p >> 8) & 255, blue: p & 255, alpha: 65536.0 }, (p >> 24).to_f32() / 255.0)
+    } }
+}
+/// The pixels of `r` that can be drawn on.
+priv fn Canvas.span_of(c: Canvas, r: Rect) -> Span {
+    let (w, h) = c.pixels_in(r)
+    let (x0, y0) = ((c.left + r.x * c.scale).round(), (c.top + r.y * c.scale).round())
+    Span { x0: within(x0, c.open.x0, c.open.x1), x1: within(x0 + w.to_f32(), c.open.x0, c.open.x1), y0: within(y0, c.open.y0, c.open.y1), y1: within(y0 + h.to_f32(), c.open.y0, c.open.y1) }
+}
 /// The font: how far inside a letter's outline each point of it is, from 0 to 63. [[Shape.first]] says where a letter begins.
+pub const FONT_TALL: u64 = FONT_ROWS
 pub fn font_field() -> Vec<u8> { std.bytes.of_str(FIELD) }
 
 /// Eight pixels from eight reds, greens and blues between 0 and 255, for making a picture with `simd`.
@@ -739,7 +755,7 @@ priv fn field_at(g: Glyph, x: f32, y: f32) -> f32 {
 
 /// A copy of the canvas.
 pub fn Canvas.clone_pixels(c: Canvas) -> Canvas {
-    Canvas { pixels: c.pixels.clone(), width: c.width, height: c.height, scale: c.scale, left: c.left, top: c.top, open: c.open, tape: c.tape.clone_of(), noted: c.noted, rushed: c.rushed }
+    Canvas { pixels: c.pixels.clone(), width: c.width, height: c.height, scale: c.scale, left: c.left, top: c.top, open: c.open, tape: c.tape.clone_of(), noted: c.noted, by_hand: c.by_hand, complaint: "" }
 }
 
 /// The canvas as a PNG file.

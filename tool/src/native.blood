@@ -54,8 +54,10 @@ pub fn Desk.tool(d: Desk, name: str, command: str, args: [str]) needs { World, s
     defer forget_tries(at, false)
     let all = d.with_paths(rest)?
     if (command == "render" || command == "speed") && is_many(numbers, all) { return d.many(t, command, numbers, all)? }
-    if command == "speed" && d.uses_gpu(name) { all.push("window=gpu") }
-    let r = d.go(d.plainly(d.with_numbers(t, values(numbers)?, 0)?, both([command.clone()], all)), at, .Out)?
+    if (command == "speed" || command == "look") && d.uses_gpu(name) { all.push("window=gpu") }
+    let program = d.with_numbers(t, values(numbers)?, 0)?
+    if command == "look" { d.bring_wgpu(name, here(), program)? }
+    let r = d.go(d.plainly(program, both([command.clone()], all)), at, .Out)?
     if !r.is_fine() { fail Stop { text: r.stderr.trim() } }
 }
 /// Draws its window, and says what it costs.
@@ -64,8 +66,11 @@ pub fn Desk.shown_and_timed(d: Desk, name: str, picture: str) -> str needs { Wor
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
     let program = d.with_numbers(d.draft(at, name, [])?, [], 0)?
-    let look = d.go(d.plainly(program, ["look", picture.clone()]), at, .Nothing)?
-    let cost = d.go(d.plainly(program, ["cost", "window=${if d.uses_gpu(name) { "gpu" } else { "cpu" }}"]), at, .Nothing)?
+    d.bring_wgpu(name, here(), program)?
+    let window = "window=${if d.uses_gpu(name) { "gpu" } else { "cpu" }}"
+    let look = d.go(d.plainly(program, ["look", picture.clone(), window.clone()]), at, .Nothing)?
+    if !look.is_fine() { fail Stop { text: "$name's window can't be drawn:\n${look.stderr.trim()}" } }
+    let cost = d.go(d.plainly(program, ["cost", window.clone()]), at, .Nothing)?
     "${look.stdout.trim()}\n${cost.stdout.trim()}\n${look.stderr}${cost.stderr}"
 }
 /// Where a plugin's time goes, or its window's.

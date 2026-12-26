@@ -22,6 +22,10 @@ priv fn say(line: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.wri
 /// Does what the command line asks with the plugin `T`, whose panel is `F`. Plugins without a panel
 /// of their own use [[panel.Auto]].
 pub fn run<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, vst.vst3.Floats } {
+    run_with<T, P, F>({ _ => .NoCard })
+}
+/// The same for a plugin whose window a graphics card draws: `card` has it draw one, as `gpu.picture` does.
+pub fn run_with<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(card: (panel.Canvas) -> panel.Drawn) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, vst.vst3.Floats } {
     let _ = vst.vst3.skip_tiny_numbers()
     let args = std.os.args()
     if args.len() == 0 { say("What should it do? why, params, speed, render or look"); return 2 }
@@ -42,7 +46,7 @@ pub fn run<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>() -> u8 n
         else if args[0] == "render" { render<T, P>(rest)? }
         else if args[0] == "row" { row<T, P>(rest)? }
         else if args[0] == "choices" { choices<T, P>(rest)? }
-        else if args[0] == "look" { look<T, P, F>(rest)? }
+        else if args[0] == "look" { look<T, P, F>(rest, card)? }
         else { fail stop("there's no `${args[0]}`. Use why, params, speed, render or look") }
         0
     } catch { Stop { why } => { std.sys.Stdio.eprintln(why); 1 } }
@@ -741,7 +745,7 @@ priv fn timed<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(size: u64, asked: Aske
 /// `look out.png Drive="12 dB"` draws the panel to a file, twice as large as it opens, after a
 /// second of noise or a chord so that the meters show something. `look out.png song.wav` plays that
 /// instead, and `seconds=3.5` stops elsewhere.
-priv fn look<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+priv fn look<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: Vec<str>, card: (panel.Canvas) -> panel.Drawn) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
     let info = vst.Plugin.info<T>()
     let instrument = info.role == .Instrument
     let plays = instrument || info.takes_notes
@@ -767,6 +771,7 @@ priv fn look<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: V
     let sounds = world.slots<T, P>(d)
     // The window is open all along, so that what builds up in it does.
     let film = panel.Film.new<F>(vst.Params.specs<P>(), sounds, names, asked.preset, 2)
+    if asked.on_gpu { film.notes_shapes() }
     let blocks = ((if asked.seconds > 0.0 { asked.seconds } else { 1.0 }) * d.setup.rate.to_f64() / 512.0).to_u64() + 1
     for b in 0..blocks {
         next = d.feed(b * 512, 512, sound, side, asked, score, next)
@@ -778,7 +783,6 @@ priv fn look<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: V
         d.play(512)
         // Some fifty times a second, as in a host. And twice at the end: the first drawing is where a
         // panel says what theme it has.
-        film.shows(b + 1 == blocks)
         if b % every == 0 || b + 2 >= blocks { film.frame(d.normal, info.keeps, d.stage.kept(), d.stage.meters(), d.marks, d.stage.transport()); d.marks.clear() }
         // Early, so that what it changes is heard and seen.
         if b == 0 && asked.mouse.len() > 0 {
@@ -789,7 +793,19 @@ priv fn look<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: V
             d.stage.tell_kept()
         }
     }
-    let c = film.picture()
+    let c = film.canvas()
+    if c.is_noting() {
+        match card(c) {
+            .Pixels { pixels } => c = panel.Canvas.of_pixels(c.width, c.height, move pixels)
+            .Refused => fail stop("the graphics card can't draw a `gpu.Look` of this window. What it has against it is above")
+            .NoCard => {
+                film.by_hand()
+                film.frame(d.normal, info.keeps, d.stage.kept(), d.stage.meters(), d.marks, d.stage.transport())
+                if film.complaint() != "" { fail stop("a `gpu.Look` of this window: ${film.complaint()}") }
+                c = film.canvas()
+            }
+        }
+    }
     save(out, c.png())?
     say("$out: ${c.width} x ${c.height}")
 }

@@ -78,9 +78,13 @@ pub fn Film.frame<P: Panel>(mut f: Film<P>, normal: [f64], limits: vst.Kept, kep
     frame(mut f.face, mut f.ui)
     let _ = f.ui.end_frame()
 }
-/// Whether the next frames are looked at. If not, no program of a [[Canvas.program]] runs, which takes long without a
-/// graphics card.
-pub fn Film.shows<P: Panel>(mut f: Film<P>, yes: bool) { f.ui.canvas.rushed = !yes }
+/// Has the processor work out the programs too in what comes next, which can take it many seconds.
+pub fn Film.by_hand<P: Panel>(mut f: Film<P>) { let _ = f.ui.fit(f.ui.canvas.width, f.ui.canvas.height, false); f.ui.canvas.by_hand = true }
+/// What is on the canvas, and what was wrong with a program.
+pub fn Film.canvas<P: Panel>(f: Film<P>) -> Canvas { f.ui.canvas.clone_pixels() }
+pub fn Film.complaint<P: Panel>(f: Film<P>) -> str { f.ui.canvas.complaint.clone() }
+/// What a graphics card made of a canvas that only notes shapes.
+pub enum Drawn { Pixels { pixels: Vec<u32> }, Refused, NoCard }
 /// Has it only note shapes, as in a window that a graphics card draws. There's no picture then.
 pub fn Film.notes_shapes<P: Panel>(mut f: Film<P>) { let _ = f.ui.fit(f.ui.canvas.width, f.ui.canvas.height, true) }
 /// Presses the mouse at one place of the panel and lets go at another, or clicks if they're the same.

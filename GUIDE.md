@@ -243,7 +243,7 @@ pub struct Halo { level: f32, tint: panel.Color }
 gpu.paint(mut ui, rect, Halo { level: ui.level(Meter.Out), tint: ui.theme.accent })  // in draw
 ```
 
-A misspelled name doesn't compile. More in `mise run api gpu`. Without a card the processor draws it, coarsely, as `look` does.
+A misspelled name doesn't compile, and `check` finds the rest. More in `mise run api Look`. Without a card, `gpu.paints(ui)` is false.
 
 `ui.params<Params>()` has all the settings as the plugin sees them, and `ui.rate()` the sample rate, so a filter's curve can be drawn with the code that filters.
 
