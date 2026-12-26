@@ -1,6 +1,6 @@
-/// Grand Guignol: seven pianos made of nothing but physics, with hammers, strings, dampers, pedals, a soundboard and a room.
+/// Grand Guignol: seven pianos made of nothing but physics and one to build yourself, with hammers, strings, dampers, pedals, a soundboard and a room.
 ///
-/// keys and pedals -> hammers and strings (strings.blood, tuned in tuning.blood, built in pianos.blood) -> strings that nobody
+/// keys and pedals -> hammers and strings (strings.blood, tuned in tuning.blood, built in pianos.blood and own.blood) -> strings that nobody
 /// struck, ringing along -> the noises of the action (room.blood) -> soundboard, lid and microphones (board.blood) -> a room.
 /// The window is in face.blood, and what of it never moves in scene.blood.
 namespace guignol
@@ -70,6 +70,8 @@ pub struct Params {
     soft: Percent
     @vst.Params(default: "0 dB")
     level: Level
+    /// The piano from the workshop.
+    own: Own
 }
 
 /// The pedals are how far each is down. From [[SWING]] on, there's how far each key's strings swing, and from [[DOWN]] on how far each key is down.
@@ -131,7 +133,7 @@ pub fn hammer_speed(velocity: f32, dynamics: f32) -> f32 {
 priv fn Guignol.press(mut plugin: Guignol, note: u8, velocity: f32, table: [f32], rate: f32) {
     if note.to_u64() < LOWEST || note.to_u64() >= LOWEST + KEYS { return }
     let (p, key, n) = (plugin.params, note.to_u64() - LOWEST, note.to_f32())
-    let (b, soft) = (p.piano.build(), plugin.soft())
+    let (b, soft) = (p.build(), plugin.soft())
     let t = (n - 60.0) / 24.0
     let uneven = (b.worn + p.age * 1.5) * chance(key, 3)
     // An upright's soft pedal only brings the hammers closer.
@@ -151,6 +153,9 @@ priv fn Guignol.press(mut plugin: Guignol, note: u8, velocity: f32, table: [f32]
 priv const IRON_LEVEL: f32 = 0.0006
 priv const KNOCK: f32 = 0.02
 priv const CLATTER: f32 = 0.12
+/// A monster of a piano can be a thousand times too loud. Up to full scale this changes nothing, and nothing gets past four times that.
+@inline
+priv fn under_roof(x: f32) -> f32 { let over = x - x.clamp(-1.0, 1.0); if over == 0.0 { x } else { x - over + 3.0 * dsp.soft_clip(over / 3.0) } }
 /// Leaves room for ten fingers at once.
 priv const LOUD: f32 = 0.0074
 
@@ -159,7 +164,7 @@ priv fn Guignol.let_go(mut plugin: Guignol, note: u8, velocity: f32) {
     let key = note.to_u64() - LOWEST
     if !plugin.keys[key].is_down { return }
     plugin.keys[key].is_down = false
-    let (p, b, place) = (plugin.params, plugin.params.piano.build(), (note.to_f32() - 64.5) / 43.5)
+    let (p, b, place) = (plugin.params, plugin.params.build(), (note.to_f32() - 64.5) / 43.5)
     let loud = CLATTER * b.knock * p.action * p.action * 4.0
     plugin.noises.make(.KeyUp, place, loud * (0.25 + 0.4 * velocity))
     // Felt on a string that still swings is heard.
@@ -169,7 +174,7 @@ priv fn Guignol.let_go(mut plugin: Guignol, note: u8, velocity: f32) {
 
 /// Once every [[TICK]] frames: pedals and dampers.
 priv fn Guignol.tick(mut plugin: Guignol, rate: f32) {
-    let (p, b) = (plugin.params, plugin.params.piano.build())
+    let (p, b) = (plugin.params, plugin.params.build())
     let pedal = plugin.pedal()
     let is_middle = p.middle || plugin.feet[1] >= 0.5
     if is_middle != plugin.is_caught {
@@ -203,7 +208,7 @@ impl vst.Plugin<Params> for Guignol {
             params, keys: [Key.new() for _ in 0..KEYS], halo: Halo.new(), noises: Noises.new(rate), bus: Bus.new(), own: Bus.new(), rest: Bus.new()
             strung: 1, feet: [0.0; 3], is_caught: false, stood: 0.0, clock: 0
             board: Board.new(rate), files: [dsp.Convolver.new(rate, LONGEST, 0), dsp.Convolver.new(rate, LONGEST, 1)], room: Room.new(rate, params.size)
-            wet: dsp.Smooth.new(rate, 0.03, params.room), width: dsp.Smooth.new(rate, 0.03, params.width), level: dsp.Smooth.new(rate, 0.02, dsp.gain(params.level + params.piano.build().level) * LOUD), sympathy: dsp.Smooth.new(rate, 0.03, params.sympathy * params.sympathy * 4.0 * RINGS)
+            wet: dsp.Smooth.new(rate, 0.03, params.room), width: dsp.Smooth.new(rate, 0.03, params.width), level: dsp.Smooth.new(rate, 0.02, dsp.gain(params.level + params.build().level) * LOUD), sympathy: dsp.Smooth.new(rate, 0.03, params.sympathy * params.sympathy * 4.0 * RINGS)
             hiss: 0.0, hisses: dsp.Noise.new(1962), dark: 0.0, quiet: 1 << 40
         }
     }
@@ -225,6 +230,7 @@ impl vst.Plugin<Params> for Guignol {
     }
     fn remakes(slot: u64, was: Params, now: Params) -> bool {
         if was.piano != now.piano { return true }
+        if now.piano == .Creature && (if slot == BOARD { was.own.has_other_board(now.own) } else { was.own.has_other_strings(now.own) }) { return true }
         if slot == BOARD { return was.lid != now.lid || was.away != now.away }
         was.temper != now.temper || was.tune != now.tune || was.stretch != now.stretch || was.unison != now.unison || was.age != now.age || was.strike != now.strike || was.stiffness != now.stiffness || was.sustain != now.sustain || was.dampers != now.dampers
     }
@@ -252,7 +258,7 @@ impl vst.Plugin<Params> for Guignol {
 
     fn process(mut plugin: Self, mut io: vst.Block) {
         let (p, rate) = (plugin.params, io.rate())
-        let (level, stereo) = (dsp.gain(p.level + p.piano.build().level) * LOUD, io.channels() > 1)
+        let (level, stereo) = (dsp.gain(p.level + p.build().level) * LOUD, io.channels() > 1)
         let ring = p.sympathy * p.sympathy * 4.0 * RINGS
         plugin.halo.string_up(io.sound(STRINGS).channel(0), plugin.strung)
         plugin.room.resize(p.size)
@@ -302,10 +308,10 @@ impl vst.Plugin<Params> for Guignol {
                 }
                 let (middle, side) = ((l + r) * 0.5, (l - r) * 0.5 * plugin.width.next(p.width))
                 let loud = plugin.level.next(level)
-                let (l, r) = ((middle + side) * loud, (middle - side) * loud)
+                let (l, r) = (under_roof((middle + side) * loud), under_roof((middle - side) * loud))
                 loud_l = loud_l.max(l.abs())
                 loud_r = loud_r.max(r.abs())
-                io.add(0, first + i, if stereo { l } else { middle * loud })
+                io.add(0, first + i, if stereo { l } else { under_roof(middle * loud) })
                 if stereo { io.add(1, first + i, r) }
             }
         }
@@ -339,6 +345,8 @@ impl vst.Plugin<Params> for Guignol {
             vst.Preset { name: "Vienna, 1805", set: ["Piano=Revenant", "Temper=Werckmeister", "Tune=430 Hz", "Stretch=60 %", "Room=20 %", "Room Size=50 %"] }
             vst.Preset { name: "Last Call", set: ["Piano=Rattlebones", "Room=14 %", "Room Size=25 %", "Lid=Closed", "Action=45 %", "Level=-2.5 dB"] }
             vst.Preset { name: "Danse Macabre", set: ["Piano=Rattlebones", "Detune=30 %", "Hammers=70 %", "Room=30 %", "Room Size=65 %", "Sympathy=60 %", "Level=-1 dB"] }
+            vst.Preset { name: "Twelve Feet Under", set: ["Piano=Creature", "Own Length=4", "Own Weight=35 %", "Own Hardness=1", "Own Lowest=38 Hz", "Own Ring=160 %", "Own Loudness=3 dB", "Room=22 %", "Room Size=65 %"] }
+            vst.Preset { name: "Toy Coffin", set: ["Piano=Creature", "Own Length=0.9", "Own Stiffness=350 %", "Own Weight=40 %", "Own Hardness=4", "Own Ring=20 %", "Own Lowest=125 Hz", "Own Honk Level=6 dB", "Own Knock=180 %", "Room=8 %", "Room Size=15 %"] }
             vst.Preset { name: "Glass Coffin", set: ["Piano=Leviathan", "Temper=Just", "Strike Point=8 %", "Hammers=66 %", "Stiffness=15 %", "Sustain=90 %", "Room=42 %", "Room Size=95 %", "Sympathy=80 %"] }
         ]
     }

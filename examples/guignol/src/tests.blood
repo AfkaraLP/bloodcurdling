@@ -34,7 +34,7 @@ priv fn tone(xs: [f32], hz: f32) -> f32 {
 }
 /// How much of it is high, in decibels.
 priv fn treble(xs: [f32]) -> f32 { db([xs[i] - 2.0 * xs[i - 1] + xs[i - 2] for i in 2..xs.len()]) - db(xs) }
-priv const ALL: [Piano; 7] = [.Leviathan, .Countess, .Widow, .Shroud, .Revenant, .Rattlebones, .Moth]
+priv const ALL: [Piano; 8] = [.Leviathan, .Countess, .Widow, .Shroud, .Revenant, .Rattlebones, .Moth, .Creature]
 
 test "every piano plays every key, and none is far louder than another" {
     for p in ALL {
@@ -225,8 +225,26 @@ test "each key is under the mouse where it is drawn" {
 
 test "the tabs roll in another piano" {
     let w = window()
-    w.click(220.0 + 720.0 / 7.0 * 4.5, 58.0)
+    w.click(220.0 + 720.0 / 8.0 * 4.5, 58.0)
     assert w.value(Params.Id.Piano) == 4.0
+}
+
+test "the workshop can start from any piano, and has a knob for all that it is made of" {
+    let w = window()
+    w.click(220.0 + 720.0 / 8.0 * 7.5, 58.0)
+    for i in 0..7 {
+        let r = part_from(i)
+        w.click(r.x + 44.0, r.y + 10.0)
+        for (id, _, value) in knobs(ALL[i].build()) { assert (w.value(vst.within(Params.Id.Own, id)) - value).abs() < 0.001 * value.abs().max(1.0) }
+        assert (w.value(vst.within(Params.Id.Own, Own.Id.Shifts)) > 0.5) == ALL[i].build().shifts
+    }
+    // The pedals are behind its door.
+    let (d, r) = (door(), pedal_rect(2))
+    w.click(r.x + 25.0, r.y + 60.0)
+    assert w.value(Params.Id.Pedal) == 0.0
+    w.click(d.x + 100.0, d.y + 10.0)
+    w.click(r.x + 25.0, r.y + 60.0)
+    assert w.value(Params.Id.Pedal) == 1.0
 }
 
 test "a click steps on a pedal and lets go again, and a drag stops halfway" {

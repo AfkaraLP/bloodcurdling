@@ -30,7 +30,7 @@ priv const NUMBERS: u64 = 6
 priv const GRAIN: [u64; 16] = [84, 249, 195, 61, 13, 234, 121, 135, 192, 160, 44, 224, 45, 55, 239, 0]
 /// Works out the board. `away` goes from inside the piano at 0 to a few metres off at 1.
 pub fn board(p: Params, rate: f32) -> Vec<f32> {
-    let b = p.piano.build()
+    let b = p.build()
     let away: f32 = p.away
     let out = Vec.filled(RIBS * NUMBERS * 8, 0.0f32)
     let grown = b.low / 52.0

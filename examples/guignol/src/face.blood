@@ -12,6 +12,8 @@ pub struct Face {
     feet: [f32; 3], from: f32, held_y: f32, is_moved: bool
     /// How hard the mouse plays.
     touch: f32
+    /// Whether the workshop is open, for the piano that has one.
+    is_building: bool
 }
 
 priv const BONE: u32 = 0xF6_E9D6
@@ -176,10 +178,10 @@ priv fn Face.step(mut face: Face, mut ui: panel.Ui, p: Params) {
 
 // --- The controls that stay
 
-priv const PIANOS: [Piano; 7] = [.Leviathan, .Countess, .Widow, .Shroud, .Revenant, .Rattlebones, .Moth]
+priv const PIANOS: [Piano; 8] = [.Leviathan, .Countess, .Widow, .Shroud, .Revenant, .Rattlebones, .Moth, .Creature]
 priv fn choose_piano(mut ui: panel.Ui, p: Params) {
-    let tabs = panel.rect(220.0, 46.0, 720.0, 24.0).columns(7)
-    for i in 0..7 {
+    let tabs = panel.rect(220.0, 46.0, 720.0, 24.0).columns(8)
+    for i in 0..8 {
         let is_on = PIANOS[i] == p.piano
         if ui.clicked_nth("piano", i, tabs[i]) { ui.set(Params.Id.Piano, i.to_f32()) }
         let (name, _) = PIANOS[i].about()
@@ -241,11 +243,42 @@ priv fn from_the_side(mut ui: panel.Ui, p: Params) {
     if is_held { ui.text(panel.rect(s.x + s.width - 120.0, s.y + 4.0, 112.0, 12.0), 8.5, .Right, panel.hex(BONE), "Distance ${ui.shown(Params.Id.Away)}") }
 }
 
-priv fn controls(mut ui: panel.Ui, p: Params) {
+/// A word to click on.
+priv fn word(mut ui: panel.Ui, id: str, nth: u64, r: panel.Rect, side: panel.Align, text: str) -> bool {
+    ui.text(r, 8.5, side, if ui.hovered(r) { panel.hex(0xFF_F4E4) } else { faint() }, text)
+    ui.clicked_nth(id, nth, r)
+}
+/// A knob for every number that a piano is made of.
+priv fn workshop(mut ui: panel.Ui, p: Params) {
+    let r = bench()
+    paint_bench(mut ui.canvas)
+    title(mut ui, r, "WORKSHOP")
+    ui.text(panel.rect(r.x + 100.0, r.y + 6.0, 76.0, 20.0), 8.5, .Left, panel.hex(BONE), "START FROM")
+    for i in 0..7 {
+        let (name, _) = PIANOS[i].about()
+        if word(mut ui, "part", i, part_from(i), .Center, name) {
+            let b = PIANOS[i].build()
+            for (id, _, value) in knobs(b) { ui.set(vst.within(Params.Id.Own, id), value) }
+            ui.set(vst.within(Params.Id.Own, Own.Id.Shifts), if b.shifts { 1.0 } else { 0.0 })
+        }
+    }
+    for (x, text) in [(0.0f32, "HAMMERS"), (3.0, "STRINGS"), (7.0, "SOUNDBOARD")] { ui.text(panel.rect(r.x + 24.0 + 92.0 * x, r.y + 38.0, 90.0, 12.0), 8.5, .Left, panel.hex(BLOOD), text) }
+    let shift = panel.rect(r.x + 92.0, r.y + 38.0, 190.0, 12.0)
+    if word(mut ui, "shifts", 0, shift, .Right, if p.own.shifts { "SOFT PEDAL SHIFTS THEM" } else { "SOFT PEDAL LIFTS THEM" }) { ui.set(vst.within(Params.Id.Own, Own.Id.Shifts), if p.own.shifts { 0.0 } else { 1.0 }) }
+    let all = knobs(p.build())
+    for i in 0..24 { let (id, name, _) = all[i]; dial(mut ui, knob_at(i), 19.0, vst.within(Params.Id.Own, id), name) }
+}
+
+priv fn controls(mut ui: panel.Ui, p: Params, mut is_building: bool) {
     ui.canvas.text(at(16.0, 31.0), 25.0, panel.hex(BLOOD), "GRAND GUIGNOL")
     ui.presets(panel.rect(250.0, 9.0, 280.0, 26.0))
     ui.slider(panel.rect(880.0, 9.0, 264.0, 20.0), Params.Id.Level)
     choose_piano(mut ui, p)
+    if p.piano == .Creature {
+        if is_building { workshop(mut ui, p) }
+        if word(mut ui, "door", 0, door(), .Right, if is_building { "PEDALS, ROOM AND THE REST" } else { "TO THE WORKSHOP" }) { is_building = !is_building }
+        if is_building { return }
+    }
 
     let h = hammer_card()
     title(mut ui, h, "HAMMERS")
@@ -310,7 +343,7 @@ priv fn same(a: [f32], b: [f32]) -> bool {
 impl panel.Panel for Face {
     fn size() -> panel.Size { panel.Size { width: WIDTH.to_u32(), height: HEIGHT.to_u32() } }
     fn new() -> Self {
-        Face { scene: .None, desk: [], shown: [], flash: Vec.filled(KEYS, 0.0f32), was: Vec.filled(KEYS, false), sunk: Vec.filled(KEYS, 0.0f32), feet: [0.0; 3], from: 0.0, held_y: 0.0, is_moved: false, touch: 0.7 }
+        Face { scene: .None, desk: [], shown: [], flash: Vec.filled(KEYS, 0.0f32), was: Vec.filled(KEYS, false), sunk: Vec.filled(KEYS, 0.0f32), feet: [0.0; 3], from: 0.0, held_y: 0.0, is_moved: false, touch: 0.7, is_building: true }
     }
     fn draw(mut face: Self, mut ui: panel.Ui) {
         ui.theme = panel.Theme { back: panel.hex(0xFF_F4E8), card: panel.hex(0x1E_1416), track: panel.hex(0x34_2426), text: panel.hex(BONE), dim: panel.hex(0xB8_9E92), accent: panel.hex(0xC0_1826) }
@@ -323,11 +356,12 @@ impl panel.Panel for Face {
 
         // Drawing the controls takes longer than everything that moves, so while the mouse is elsewhere they are a picture.
         let now = said(ui)
+        now.push(if face.is_building { 1.0 } else { 0.0 })
         let is_same = same(face.shown, now) && face.desk.len() == ui.canvas.pixels.len()
         let is_left_alone = ui.hovered(panel.rect(-1.0e6, -1.0e6, 2.0e6, 2.0e6)) && !ui.is_typing() && (if ui.mouse() is .Some(m) { m.y > 74.0 && m.y < 528.0 } else { true })
         if is_left_alone && is_same { copy(face.desk, mut ui.canvas.pixels) } else {
             if face.scene is .Some(s) { copy(s.still.pixels, mut ui.canvas.pixels) }
-            controls(mut ui, p)
+            controls(mut ui, p, mut face.is_building)
             if is_left_alone {
                 if face.desk.len() != ui.canvas.pixels.len() { face.desk = Vec.filled(ui.canvas.pixels.len(), 0u32) }
                 copy(ui.canvas.pixels, mut face.desk)
@@ -338,7 +372,7 @@ impl panel.Panel for Face {
         ui.meter(panel.rect(880.0, 33.0, 264.0, 3.0), Meter.Left, 0.0, 1.0)
         ui.meter(panel.rect(880.0, 37.5, 264.0, 3.0), Meter.Right, 0.0, 1.0)
         face.works(mut ui, p.piano)
-        face.step(mut ui, p)
+        if p.piano != .Creature || !face.is_building { face.step(mut ui, p) }
         if ui.drag("keys", keyboard()) is .Some(d) {
             // Further down on a key is louder, as with any keyboard for the mouse.
             if key_at(d.at) is .Some(key) {

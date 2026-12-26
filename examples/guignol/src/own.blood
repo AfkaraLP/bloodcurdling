@@ -1,0 +1,122 @@
+/// The piano that somebody builds in the workshop, with a knob for each number of a [[Build]].
+namespace guignol
+
+pub type Hard = f32 where self >= -8.0 && self <= 8.0
+pub type Heft = f32 where self >= 0.3 && self <= 3.0
+pub type Haste = f32 where self >= 0.5 && self <= 1.5
+pub type Bite = f32 where self >= -1.2 && self <= 1.0
+pub type Top = f32 where self >= 0.0 && self <= 8.0
+pub type Spot = f32 where self >= 0.5 && self <= 2.0
+pub type Metres = f32 where self >= 0.9 && self <= 4.0
+pub type Part = f32 where self >= 0.1 && self <= 4.0
+pub type Sour = f32 where self >= 0.0 && self <= 10.0
+pub type Lowest = f32 where self >= 35.0 && self <= 130.0
+pub type Tilt = f32 where self >= -8.0 && self <= 4.0
+pub type Honk = f32 where self >= 150.0 && self <= 3000.0
+pub type Boost = f32 where self >= -18.0 && self <= 12.0
+pub type Clack = f32 where self >= 0.0 && self <= 2.5
+
+/// What a [[Build]] is made of, as parameters. It starts as the grand.
+@derive(Copy, vst.Params)
+pub struct Own {
+    @vst.Params(default: "0", name: "Hardness")
+    hard: Hard
+    @vst.Params(default: "100 %", name: "Weight", curve: .Log)
+    weight: Heft
+    @vst.Params(default: "100 %", name: "Speed")
+    speed: Haste
+    @vst.Params(default: "0", name: "Hardening")
+    bite: Bite
+    @vst.Params(default: "0", name: "Harder Highs")
+    top: Top
+    @vst.Params(default: "100 %", name: "Strike Point", curve: .Log)
+    strike: Spot
+    @vst.Params(default: "1.95", name: "Length", curve: .Log)
+    long: Metres
+    @vst.Params(default: "100 %", name: "Stiffness", curve: .Log)
+    stiff: Part
+    @vst.Params(default: "1 ct", name: "Detune")
+    sour: Sour
+    @vst.Params(default: "25 %", name: "Wear")
+    worn: Percent
+    @vst.Params(default: "100 %", name: "Bridge Drain", curve: .Log)
+    drain: Part
+    @vst.Params(default: "100 %", name: "Ring", curve: .Log)
+    ring: Part
+    @vst.Params(default: "100 %", name: "Dampers", curve: .Log)
+    damp: Part
+    @vst.Params(default: "100 %", name: "Iron")
+    iron: Twice
+    @vst.Params(default: "52 Hz", name: "Lowest", curve: .Log)
+    low: Lowest
+    @vst.Params(default: "100 %", name: "Wood", curve: .Log)
+    wood: Part
+    @vst.Params(default: "0 dB", name: "Brightness")
+    tilt: Tilt
+    @vst.Params(default: "1000 Hz", name: "Honk", curve: .Log)
+    honk: Honk
+    @vst.Params(default: "0 dB", name: "Honk Level")
+    honk_db: Boost
+    @vst.Params(default: "0 dB", name: "Thump")
+    body: Boost
+    @vst.Params(default: "100 %", name: "Thump Length", curve: .Log)
+    boom: Part
+    @vst.Params(default: "100 %", name: "Knock")
+    knock: Clack
+    @vst.Params(default: "42 %", name: "Spread")
+    wide: Percent
+    @vst.Params(default: "0 dB", name: "Loudness")
+    level: Boost
+    /// Whether the soft pedal shifts the hammers to fewer strings. Otherwise it only brings them closer.
+    shifts: bool = true
+}
+pub fn Own.build(o: Own) -> Build {
+    Build {
+        hard: o.hard, weight: o.weight, speed: o.speed, bite: o.bite, top: o.top, strike: o.strike
+        long: o.long, stiff: o.stiff, sour: o.sour, worn: o.worn, drain: o.drain, ring: o.ring
+        damp: o.damp, iron: o.iron, low: o.low, wood: o.wood, tilt: o.tilt, honk: o.honk
+        honk_db: o.honk_db, body: o.body, boom: o.boom, knock: o.knock, wide: o.wide, level: o.level
+        shifts: o.shifts
+    }
+}
+/// Whether the strings have to be worked out again, or the soundboard. The hammers are taken as they are with every stroke.
+pub fn Own.has_other_strings(a: Own, b: Own) -> bool {
+    a.long != b.long || a.stiff != b.stiff || a.strike != b.strike || a.drain != b.drain || a.ring != b.ring
+        || a.sour != b.sour || a.worn != b.worn || a.damp != b.damp || a.wide != b.wide || a.shifts != b.shifts
+}
+pub fn Own.has_other_board(a: Own, b: Own) -> bool {
+    a.low != b.low || a.wood != b.wood || a.tilt != b.tilt || a.honk != b.honk || a.honk_db != b.honk_db || a.body != b.body || a.boom != b.boom
+}
+
+/// The piano that is played, whoever built it.
+pub fn Params.build(p: Params) -> Build { if p.piano == .Creature { p.own.build() } else { p.piano.build() } }
+
+/// Each knob of the workshop, its name, and where it stands for another piano: the hammers, the strings and the board, two rows each.
+pub fn knobs(b: Build) -> [(Own.Id, str, f32); 24] {
+    [
+        (.Hard, "HARDNESS", b.hard)
+        (.Weight, "WEIGHT", b.weight)
+        (.Speed, "SPEED", b.speed)
+        (.Bite, "HARDENING", b.bite)
+        (.Top, "HARDER HIGHS", b.top)
+        (.Strike, "STRIKE POINT", b.strike)
+        (.Long, "LENGTH", b.long)
+        (.Stiff, "STIFFNESS", b.stiff)
+        (.Sour, "DETUNE", b.sour)
+        (.Worn, "WEAR", b.worn)
+        (.Drain, "BRIDGE DRAIN", b.drain)
+        (.Ring, "RING", b.ring)
+        (.Damp, "DAMPERS", b.damp)
+        (.Iron, "IRON", b.iron)
+        (.Low, "LOWEST", b.low)
+        (.Wood, "WOOD", b.wood)
+        (.Tilt, "BRIGHTNESS", b.tilt)
+        (.Honk, "HONK", b.honk)
+        (.HonkDb, "HONK LEVEL", b.honk_db)
+        (.Body, "THUMP", b.body)
+        (.Boom, "THUMP LENGTH", b.boom)
+        (.Knock, "KNOCK", b.knock)
+        (.Wide, "SPREAD", b.wide)
+        (.Level, "LOUDNESS", b.level)
+    ]
+}

@@ -1,4 +1,4 @@
-/// What of the window doesn't move: seven pianos with their lids off, a curtain behind them, the keys, and the cards for the knobs.
+/// What of the window doesn't move: eight pianos with their lids off, a curtain behind them, the keys, and the cards for the knobs.
 /// Made pixel by pixel whenever another piano is rolled in, and then kept.
 namespace guignol
 
@@ -154,6 +154,7 @@ pub fn Piano.finish(p: Piano) -> Finish {
         .Revenant => Finish { dark: 0x6A_3012, light: 0xC8_7A36, figure: 0.55, gloss: 0.5, frame: 0xA8_6A34, board: 0xD8_A868, long: 0x1E_1A18, short: 0xF0_E4CC, ink: 0xFF_E2A8, felt: 0x20_4A34 }
         .Rattlebones => Finish { dark: 0x4A_2A10, light: 0x9C_6A2C, figure: 0.4, gloss: 0.25, frame: 0x3A_3634, board: 0xA8_7840, long: 0xE0_CC9C, short: 0x2A_201A, ink: 0xF6_D890, felt: 0xB0_2A14 }
         .Moth => Finish { dark: 0x38_302A, light: 0x86_7666, figure: 0.6, gloss: 0.18, frame: 0x7A_6C58, board: 0xB4_9874, long: 0xF2_EADA, short: 0x3A_302A, ink: 0xF4_E2C0, felt: 0xB8_A284 }
+        .Creature => Finish { dark: 0x16_2418, light: 0x4C_6A46, figure: 0.8, gloss: 0.35, frame: 0x86_8A74, board: 0x9A_8858, long: 0xDC_DEC4, short: 0x2A_1822, ink: 0xC4_E890, felt: 0x7A_1A2C }
     }
 }
 /// The wood of the case, with its grain along `x`.
@@ -423,6 +424,18 @@ priv fn paint_keyboard(mut c: panel.Canvas, p: Piano) {
     write(mut c, WIDTH * 0.5 + 0.8, b.y + 25.4, 23.0, panel.hex(0).fade(0.7), name)
     write(mut c, WIDTH * 0.5, b.y + 24.0, 23.0, ink, name)
     write(mut c, WIDTH * 0.5, b.y + 38.0, 9.5, ink.fade(0.75), what)
+    if p == .Creature { for x in [214.0f32, 356.0, 812.0, 962.0] { seam(mut c, x, b.y + 3.0, b.height - 8.0) } }
+}
+
+/// Where two pieces of the case were sewn together.
+priv fn seam(mut c: panel.Canvas, x: f32, y: f32, long: f32) {
+    c.line(at(x, y), at(x + 5.0, y + long), 1.6, panel.hex(0).fade(0.75))
+    for i in 0..6 {
+        let t = (i.to_f32() + 0.5) / 6.0
+        let (mid, down) = (x + 5.0 * t, y + long * t)
+        c.line(at(mid - 5.5, down - 1.2), at(mid + 5.5, down + 2.2), 2.4, panel.hex(0).fade(0.5))
+        c.line(at(mid - 5.5, down - 2.0), at(mid + 5.5, down + 1.4), 1.3, panel.hex(0xD8_C8A0))
+    }
 }
 
 priv fn card(mut c: panel.Canvas, r: panel.Rect) {
@@ -431,6 +444,24 @@ priv fn card(mut c: panel.Canvas, r: panel.Rect) {
     shade(mut c, panel.rect(r.x + 2.0, r.y + 2.0, r.width - 4.0, 60.0), panel.hex(0x6A_1820), 0.20, true)
     c.stroke(r, 8.0, 1.0, panel.hex(0x6A_4A34).fade(0.7))
 }
+/// The workshop, which takes the place of all four cards.
+pub fn bench() -> panel.Rect { panel.rect(14.0, 532.0, 1132.0, 236.0) }
+pub fn paint_bench(mut c: panel.Canvas) {
+    let r = bench()
+    card(mut c, r)
+    for col in [3.0f32, 7.0] { c.line(at(r.x + 14.0 + 92.0 * col, r.y + 36.0), at(r.x + 14.0 + 92.0 * col, r.y + r.height - 14.0), 1.0, panel.hex(0x6A_4A34).fade(0.6)) }
+}
+/// Where knob `i` of [[knobs]] is, and where one can start from the numbers of piano `i`.
+pub fn knob_at(i: u64) -> panel.Point {
+    let r = bench()
+    // Three, four and five beside each other.
+    let (col, row) = if i < 6 { (i % 3, i / 3) } else if i < 14 { (3 + (i - 6) % 4, (i - 6) / 4) } else { (7 + (i - 14) % 5, (i - 14) / 5) }
+    at(r.x + 60.0 + 92.0 * col.to_f32(), r.y + 86.0 + 90.0 * row.to_f32())
+}
+pub fn part_from(i: u64) -> panel.Rect { let r = bench(); panel.rect(r.x + 178.0 + 88.0 * i.to_f32(), r.y + 6.0, 88.0, 20.0) }
+/// Leads from the workshop to the other controls and back.
+pub fn door() -> panel.Rect { let r = bench(); panel.rect(r.x + r.width - 160.0, r.y + 6.0, 148.0, 20.0) }
+
 /// The box the pedals come out of.
 pub fn lyre() -> panel.Rect { let r = pedal_card(); panel.rect(r.x + 12.0, r.y + 62.0, r.width - 24.0, 40.0) }
 priv fn paint_lyre(mut c: panel.Canvas, f: Finish) {

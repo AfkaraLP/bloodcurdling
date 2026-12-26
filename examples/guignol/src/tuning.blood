@@ -252,7 +252,7 @@ priv fn string_up(mut t: Vec<f32>, p: Params, b: Build, key: u64, rate: f64) {
 /// The whole piano.
 pub fn strung(p: Params, rate: f32) -> Vec<f32> {
     let t = Vec.filled(KEYS * ROW, 0.0f32)
-    let b = p.piano.build()
+    let b = p.build()
     for key in 0..KEYS { string_up(mut t, p, b, key, rate.to_f64()) }
     t
 }
