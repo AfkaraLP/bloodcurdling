@@ -1,0 +1,59 @@
+/// Notes with their times, written on a command line.
+///
+/// `C3+E3v0.3@0.5:2` is two keys together, struck at 0.3 of the hardest, half a second in, and held for two. What isn't said
+/// comes from the note before: it starts when that one ends. `pedal@1:3` holds the sustain pedal.
+namespace studio
+
+/// Whether `notes=` says more than which.
+priv fn is_timed(text: str) -> bool { ["@", ":", "+", "v", "pedal"].any { m => text.contains(m) } }
+priv fn is_mark(c: u8) -> bool { c == '@' || c == ':' || c == 'v' }
+
+priv fn key_of(name: str) -> u8 fails { Stop } { if vst.note_number(name) is .Some(key) { key } else { number("notes", name, 0.0, 127.0)?.to_u8() } }
+priv fn note_on(note: u8, velocity: f32) -> vst.Event { .NoteOn { note, velocity, channel: 0, id: -1 } }
+priv fn note_off(note: u8) -> vst.Event { .NoteOff { note, velocity: 0.5, channel: 0, id: -1 } }
+
+/// Everything in it, in order. Notes that don't say how hard they are struck are at `velocity`.
+priv fn rhythm(text: str, velocity: f32) -> Vec<Moment> fails { Stop } {
+    let out: Vec<Moment> = []
+    let next: f64 = 0.0
+    for part in text.split(",") {
+        let p = part.trim()
+        let end: u64 = 0
+        while end < p.len() && !is_mark(p.byte(end)) { end += 1 }
+        let names = p[..end].trim().clone()
+        let (at, length, loud) = (next, 0.5f64, velocity)
+        while end < p.len() {
+            let (mark, from) = (p.byte(end), end + 1)
+            end = from
+            while end < p.len() && !is_mark(p.byte(end)) { end += 1 }
+            let said = p[from..end].trim()
+            if mark == '@' { at = number("@", said, 0.0, 3600.0)? } else if mark == ':' { length = number(":", said, 0.001, 3600.0)? } else { loud = number("v", said, 0.0, 1.0)?.to_f32() }
+        }
+        if names == "pedal" {
+            out.push(Moment { at, event: .Sustain { down: true } })
+            out.push(Moment { at: at + length, event: .Sustain { down: false } })
+            continue
+        }
+        for name in names.split("+") {
+            let note = key_of(name.trim())?
+            out.push(Moment { at, event: note_on(note, loud) })
+            out.push(Moment { at: at + length, event: note_off(note) })
+        }
+        next = at + length
+    }
+    // A key has to come up before it goes down again, and the pedal before a key that it should hold.
+    out.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { turn(a.event).cmp(turn(b.event)) } }
+    out
+}
+priv fn turn(e: vst.Event) -> u8 { match e { .NoteOff { .. } => 0, .NoteOn { .. } => 2, _ => 1 } }
+
+test "notes with times" {
+    let played = rhythm("C3v0.3:1,C3,E3+G3@4:2,pedal@1:3", 0.8) catch { Stop { .. } => [] }
+    let is: [(f64, vst.Event); 10] = [
+        (0.0, note_on(60, 0.3)), (1.0, note_off(60)), (1.0, vst.Event.Sustain { down: true }), (1.0, note_on(60, 0.8)), (1.5, note_off(60))
+        (4.0, vst.Event.Sustain { down: false }), (4.0, note_on(64, 0.8)), (4.0, note_on(67, 0.8)), (6.0, note_off(64)), (6.0, note_off(67))
+    ]
+    assert played.len() == is.len()
+    for i in 0..is.len() { assert played[i].at == is[i].0 && played[i].event == is[i].1 }
+    assert (try rhythm("C3v2", 0.8)) is .Err(_) && (try rhythm("H3@1", 0.8)) is .Err(_) && !is_timed("C2,60,none")
+}

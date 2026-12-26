@@ -1,0 +1,240 @@
+/// Rendering many at once: `"Amp=Glass|Stack"` and `"preset=*"` make a table, and `"Tone=0 %..100 %"` searches for what is closest
+/// to the recording in `like=`. `speed` measures one after the other, as they would slow each other down.
+namespace tool
+
+/// What is played, and what it should be like. With several recordings, the first of these goes with the first of them.
+priv const TAKES: [str; 6] = ["notes", "velocity", "midi", "like", "side", "seconds"]
+priv const MOST: u64 = 512
+/// As many programs as there are threads on most computers.
+priv const AT_ONCE: u64 = 8
+
+priv fn split(a: str) -> (str, str) { if find(r"^([^=]*)=(.*)$", a) is .Some(m) { (m.groups[1].clone(), m.groups[2].clone()) } else { ("", a.clone()) } }
+priv fn is_range(key: str, value: str) -> bool { !has(r"^(midi|sent|side|like|load\d*|keep|notes|)$", key) && has(r"^[^|]+\.\.[^|]+$", value) }
+priv fn is_several(key: str, value: str) -> bool { !key.is_empty() && (value == "*" || value.contains("|")) }
+pub fn is_many(numbers: Vec<(str, str)>, args: Vec<str>) -> bool {
+    for a in args { let (key, value) = split(a); if is_range(key, value) || is_several(key, value) { return true } }
+    numbers.any { n => is_range(n.0, n.1) || is_several(n.0, n.1) }
+}
+
+/// Something to try different values of. A number of the source goes into the program, and anything else is an argument.
+priv struct Axis { key: str, values: Vec<str>, number: bool }
+/// One thing to render.
+priv struct Render { args: Vec<str>, numbers: Vec<(str, f64)> }
+/// What `row` in `studio` says of it: how loud, its peak, ten octaves, for how long it is heard, and how far it is from the
+/// recording.
+priv struct Row { x: Vec<f64>, came_to: Vec<str> }
+priv fn Row.apart(r: Row) -> f64 { r.x[13] }
+
+pub fn Desk.many(d: Desk, t: Draft, command: str, numbers: Vec<(str, str)>, args: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } {
+    let (fixed, axes, ranges): (Render, Vec<Axis>, Vec<Axis>) = (Render { args: [], numbers: [] }, [], [])
+    let all: Vec<(str, str, bool)> = [(n.0.clone(), n.1.clone(), true) for n in numbers]
+    for a in args { let (key, value) = split(a); all.push((key, value, false)) }
+    for (key, value, number) in all {
+        if is_range(key, value) { ranges.push(Axis { key: key.clone(), values: cut(r"\.\.", value), number }) }
+        else if is_several(key, value) {
+            let values = if value == "*" { d.every(t, key)? } else { [v.trim().clone() for v in value.split("|")] }
+            axes.push(Axis { key: key.clone(), values, number })
+        }
+        else if number { fixed.numbers.push(values([(key.clone(), value.clone())])?[0].clone()) }
+        else { fixed.args.push(if key.is_empty() { value.clone() } else { "$key=$value" }) }
+    }
+    // Several recordings are one after the other what the same settings should sound like.
+    let takes: Vec<Vec<str>> = [[]]
+    let names: Vec<str> = []
+    if axes.any({ a => a.key == "like" }) {
+        let several = [a.clone() for a in axes if one_of(TAKES, a.key)]
+        axes = [a.clone() for a in axes if !one_of(TAKES, a.key)]
+        let n = several[0].values.len()
+        for a in several { if a.values.len() != n { fail Stop { text: "each recording in `like=` goes with one of `${a.key}=`, so there have to be as many of both" } } }
+        takes = [["${a.key}=${a.values[k]}" for a in several] for k in 0..n]
+        for a in several { if a.key == "like" { for v in a.values { names.push(std.text.strip_suffix(leaf(v), ".wav") ?? leaf(v)) } } }
+    }
+    if command == "speed" {
+        if !ranges.is_empty() { fail Stop { text: "`speed` measures values that you name, as in `${ranges[0].key}=A|B|C`, or `${ranges[0].key}=*`" } }
+        let settings = combined(fixed, axes)?
+        let width = widest([s.1.clone() for s in settings])
+        for (job, said) in settings {
+            let r = d.go(d.plainly(d.with_numbers(t, job.numbers, 0)?, both(["cost"], job.args)), t.at, .Nothing)?
+            if !r.is_fine() { fail Stop { text: r.stderr.trim() } }
+            say("${wide(std.text.join(said, ", "), width)}${std.text.strip_prefix(r.stdout.trim(), "cost: ") ?? ""}")
+        }
+        return
+    }
+    if ranges.is_empty() { return d.compare_all(t, fixed, axes, takes, names)? }
+    if !axes.is_empty() { fail Stop { text: "a range, as in `${ranges[0].key}`, is searched for what is closest to `like=`. Try one `${axes[0].key}` at a time with it" } }
+    if !args.any({ a => a.starts_with("like=") }) { fail Stop { text: "a range, as in `${ranges[0].key}`, is searched for what is closest to a recording: add `like=RECORDING.wav`. Several values are `A|B|C`" } }
+    d.search_in(t, fixed, ranges, takes, names)?
+}
+/// What `NAME=*` is.
+priv fn Desk.every(d: Desk, t: Draft, key: str) -> Vec<str> needs { World } fails { Stop } {
+    let r = d.go(d.plainly(t.program, ["choices", key.clone()]), t.at, .Nothing)?
+    if !r.is_fine() { fail Stop { text: r.stderr.trim() } }
+    r.stdout.trim().lines()
+}
+
+/// Renders them side by side.
+priv fn Desk.rows(d: Desk, t: Draft, jobs: Vec<Render>) -> Vec<Row> needs { World, std.tasks.Tasks } fails { Stop } {
+    let out: Vec<Row> = []
+    let from: u64 = 0
+    while from < jobs.len() {
+        let n = std.num.min(jobs.len() - from, AT_ONCE)
+        // All of them before the first one starts, as a program that is being written can't run.
+        let programs = [d.with_numbers(t, jobs[from + k].numbers, k)? for k in 0..n]
+        let ran = std.tasks.for_n_bounded(n, AT_ONCE) { k =>
+            try { d.go(d.plainly(programs[k], both(["row"], jobs[from + k].args)), t.at, .Nothing)? } catch { Stop { text, .. } => Ran { code: 2, stdout: "", stderr: text } }
+        }
+        for r in ran {
+            if !r.is_fine() { fail Stop { text: r.stderr.trim() } }
+            let lines = r.stdout.lines()
+            let x = [value_of(w) ?? 0.0 for w in lines[0].split(" ")]
+            if x.len() != 14 { fail Stop { text: "can't read what was rendered: ${r.stdout}" } }
+            out.push(Row { x, came_to: if lines.len() > 1 && !lines[1].is_empty() { lines[1].split("\t") } else { [] } })
+        }
+        from += n
+    }
+    out
+}
+
+/// Every combination, and what is special about each.
+priv fn combined(fixed: Render, axes: Vec<Axis>) -> Vec<(Render, Vec<str>)> fails { Stop } {
+    let settings: Vec<(Render, Vec<str>)> = [(fixed.clone(), [])]
+    for a in axes {
+        let more: Vec<(Render, Vec<str>)> = []
+        for (job, said) in settings { for v in a.values {
+            let next = job.clone()
+            if a.number { next.numbers.push(values([(a.key.clone(), v.clone())])?[0].clone()) } else { next.args.push("${a.key}=$v") }
+            more.push((move next, both(said, [leaf(v)])))
+        } }
+        settings = move more
+        if settings.len() > MOST { fail Stop { text: "that's more than $MOST combinations" } }
+    }
+    settings
+}
+priv fn widest(said: Vec<Vec<str>>) -> u64 {
+    let most: u64 = 12
+    for s in said { most = std.num.max(most, std.text.join(s, ", ").len() + 2) }
+    most
+}
+/// Every combination, in a table. The closest to the recording comes first.
+priv fn Desk.compare_all(d: Desk, t: Draft, fixed: Render, axes: Vec<Axis>, takes: Vec<Vec<str>>, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } {
+    let settings = combined(fixed, axes)?
+    let jobs: Vec<Render> = []
+    for (job, said) in settings { for k in 0..takes.len() {
+        let name = if names.is_empty() { said.clone() } else { both(said, [names[k].clone()]) }
+        jobs.push(Render { args: both(both(job.args, takes[k]), ["as=${in_a_name(name)}"]), numbers: job.numbers.clone() })
+    } }
+    let rows = d.rows(t, jobs)?
+    let like = rows[0].apart() >= 0.0
+    // The settings, how far each is on average, and where its rows begin.
+    let order: Vec<(str, f64, u64)> = []
+    for i in 0..settings.len() {
+        let sum: f64 = 0.0
+        for k in 0..takes.len() { sum += rows[i * takes.len() + k].apart() }
+        order.push((if settings[i].1.is_empty() { "these" } else { std.text.join(settings[i].1, ", ") }, sum / takes.len().to_f64(), i * takes.len()))
+    }
+    if like { order.sort_by { a, b => if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal } } }
+    let width = widest([s.1.clone() for s in settings])
+    if like {
+        let head = "${wide("dB apart", width)}  average"
+        if names.len() > 1 { for n in names { head.push(to_right(starting(n, 9), 11)) } }
+        say(head)
+        for (name, apart, at) in order {
+            let line = "${wide(name, width)}${to_right(fixed_to(apart), 9)}"
+            if names.len() > 1 { for k in 0..names.len() { line.push(to_right(fixed_to(rows[at + k].apart()), 11)) } }
+            say(line)
+        }
+        return
+    }
+    say("${wide("dB", width)}    all   peak  lasts |   31   63  125  250  500   1k   2k   4k   8k  16k Hz")
+    for (name, _, at) in order {
+        let x = rows[at].x
+        let line = "${wide(name, width)}${to_right(fixed_to(x[0]), 7)}${to_right(fixed_to(x[1]), 7)}${to_right(fixed_to(x[12]), 5)} s |"
+        for k in 2..12 { line.push(to_right("${x[k].to_i64()}", 5)) }
+        say(line)
+    }
+}
+priv fn to_right(text: str, width: u64) -> str {
+    let out = ""
+    for _ in text.len()..width { out.push(" ") }
+    out.push(text)
+    out
+}
+/// With one decimal.
+priv fn fixed_to(x: f64) -> str {
+    let n = (x.abs() * 10.0 + 0.5).floor().to_u64()
+    "${if x < 0.0 && n > 0 { "-" } else { "" }}${n / 10}.${n % 10}"
+}
+/// `-Glass-C4`, for the name of a file.
+priv fn in_a_name(words: Vec<str>) -> str { std.text.join(["-${swap(r"[^\w.+-]+", swap(r"[^\w.+-]+$", w, ""), "_")}" for w in words], "") }
+
+/// How long to look, in nanoseconds, and how many to try in each round.
+priv const PATIENCE: u64 = 60_000_000_000
+priv const ROUND: u64 = 16
+/// Looks for the values in between that come closest to the recordings: all over at first, and then ever closer around the best.
+priv fn Desk.search_in(d: Desk, t: Draft, fixed: Render, ranges: Vec<Axis>, takes: Vec<Vec<str>>, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } {
+    let begun = std.sys.Clock.now()
+    let quiet = [a.clone() for a in fixed.args if !a.starts_with("sent=")]
+    let (best, least, width, tried): (Vec<f64>, f64, f64, u64) = ([0.5 for _ in ranges], 1.0e9, 0.25, 0)
+    let seed: u64 = 1
+    let round: u64 = 0
+    // Nobody hears a tenth of a decibel.
+    while width > 0.004 && least > 0.1 && std.sys.Clock.now() - begun < PATIENCE {
+        let places: Vec<Vec<f64>> = []
+        for k in 0..ROUND {
+            let place: Vec<f64> = []
+            let only = (uniform(mut seed) * ranges.len().to_f64()).to_u64()
+            for i in 0..ranges.len() {
+                let (x, y) = (uniform(mut seed), uniform(mut seed))
+                // Two rounds of anything. After that, half of them move only one of the values.
+                place.push(if round < 2 { if k == 0 && round == 0 { 0.5 } else { x } } else if k % 2 == 0 && i != only { best[i] } else { (best[i] + (x + y - 1.0) * 2.0 * width).clamp(0.0, 1.0) })
+            }
+            places.push(move place)
+        }
+        let jobs: Vec<Render> = []
+        for p in places { for take in takes { jobs.push(at_place(Render { args: quiet.clone(), numbers: fixed.numbers.clone() }, ranges, p, take)?) } }
+        let rows = d.rows(t, jobs)?
+        let before = least
+        for k in 0..places.len() {
+            let sum: f64 = 0.0
+            for j in 0..takes.len() { sum += rows[k * takes.len() + j].apart() }
+            if sum / takes.len().to_f64() < least { least = sum / takes.len().to_f64(); best = places[k].clone() }
+        }
+        tried += jobs.len()
+        round += 1
+        if round > 2 { width *= if least < before * 0.99 { 0.9 } else { 0.6 } }
+    }
+    let last = at_place(fixed, ranges, best, [])?
+    let shown = d.rows(t, [Render { args: both(last.args, takes[0]), numbers: last.numbers.clone() }])?[0].came_to.clone()
+    for (name, x) in last.numbers { if ranges.any({ r => r.number && r.key == name }) { shown.push("$name=${std.text.show(x)}") } }
+    say("The closest of $tried, after ${fixed_to((std.sys.Clock.now() - begun).to_f64() / 1.0e9)} s, is ${fixed_to(least)} dB apart: ${std.text.join(["\"$s\"" for s in shown], " ")}")
+    for i in 0..ranges.len() { if best[i] < 0.01 || best[i] > 0.99 { say("${ranges[i].key} is at the ${if best[i] < 0.5 { "low" } else { "high" }} end of its range, so there may be something better beyond it") } }
+    if names.len() > 1 { return d.compare_all(t, last, [], takes, names)? }
+    let r = d.go(d.plainly(d.with_numbers(t, last.numbers, 0)?, both(["render"], both(last.args, takes[0]))), t.at, .Out)?
+    if !r.is_fine() { fail Stop { text: r.stderr.trim() } }
+}
+/// The job with each value so far along its range.
+priv fn at_place(job: Render, ranges: Vec<Axis>, place: Vec<f64>, take: Vec<str>) -> Render fails { Stop } {
+    let out = Render { args: both(job.args, take), numbers: job.numbers.clone() }
+    for i in 0..ranges.len() {
+        let r = ranges[i].clone()
+        if !r.number { out.args.push("${r.key}=${r.values[0]}..${r.values[1]}~${std.text.show(place[i])}"); continue }
+        let ends = values([(r.key.clone(), r.values[0].clone()), (r.key.clone(), r.values[1].clone())])?
+        out.numbers.push((r.key.clone(), between(ends[0].1, ends[1].1, place[i])))
+    }
+    out
+}
+/// In even steps, or in even factors if one end is many times the other. Three digits are enough.
+priv fn between(low: f64, high: f64, at: f64) -> f64 {
+    let x = if low > 0.0 && high > low * 5.0 { low * (at * (high / low).ln()).exp() } else { low + (high - low) * at }
+    if x == 0.0 { return x }
+    let (scale, digits) = (1.0f64, 3 - x.abs().log10().floor().to_i64())
+    for _ in 0..digits.abs() { scale *= 10.0 }
+    if digits > 0 { (x * scale).round() / scale } else { (x / scale).round() * scale }
+}
+priv fn uniform(mut seed: u64) -> f64 { (random(mut seed) + 1.0) * 0.5 }
+
+test "what is a list and what is a range" {
+    assert is_range("Tone", "0 %..100 %") && !is_range("like", "../a.wav") && !is_range("Tone", "5 %") && is_several("Amp", "A|B") && is_several("preset", "*") && !is_several("", "a|b")
+    assert between(0.0, 10.0, 0.5) == 5.0 && (between(0.001, 0.1, 0.5) - 0.01).abs() < 0.00001 && between(-1.0, 1.0, 0.5) == 0.0
+    assert in_a_name(["1/8 D", "80 %"]) == "-1_8_D-80" && fixed_to(-12.34) == "-12.3" && fixed_to(-0.01) == "0.0"
+}

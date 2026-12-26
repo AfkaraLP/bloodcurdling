@@ -161,17 +161,17 @@ There can be 1,048,576 of them, ten seconds of stereo sound.
 `mise run api dsp` lists it all: filters (`low_pass`, `bell`, shelves...), `Delay`, `Osc`, `Lfo`, `Noise`, `pan`, `Envelope`, `Follower`, `Smooth`, `Limiter`, `Crossover`, `Fft`, and `Twice`/`Four` for oversampling. For a delay that glides over more than a fraction of a second, `Glide` and `delay.read_far` stay exact. `dsp.wide` has the same parts eight at a time.
 
 - **Waves of your own:** `dsp.wavetable(cycles, waves)` in `prepare`, and `dsp.wide.WaveOsc` plays it, fading between the waves, without high notes folding back.
-- **A room or a cabinet:** `dsp.response(xs, file.rate, setup.rate)` in `prepare`, and a `dsp.Convolver.new(setup.rate, 10.0, ch)` for each channel plays up to ten seconds of it, or any other length, without latency, fading from one to the next. `dsp.resampled` gets any other file to the plugin's rate.
+- **A room or a cabinet:** `dsp.response(xs, file.rate, setup.rate)` in `prepare`, and a `dsp.Convolver.new(setup.rate, 10.0, ch)` for each channel plays up to ten seconds of it, or any other length, without latency. `dsp.resampled` gets any other file to the plugin's rate.
 - **Changing frequencies:** `Spectral` hands them out, `s.next(x) { bins => ... }`, or, when the change needs the rest of the plugin, `s.step(x)` and then `if s.is_ready() { ... s.bins ... }`.
 - **Showing them:** `dsp.Analyzer` turns sound into a row of levels to put in meters, `ui.levels` gets the row back in the window, and `panel.along` reads it as a curve. `dsp.hz_at` and `dsp.place_of_hz` are the graph's scale.
 
 ## Fast by default
 
-The synth that `mise run new my_synth instrument` makes plays 8 notes in about 0.2 % of one core of an i5-1135G7. An FM synth went from 9.6 % to 1.4 % with this list, most important first:
+The synth that `mise run new my_synth instrument` makes plays 8 notes in about 0.2 % of one core. Most important first:
 
-1. **Work on eight notes at once.** One note's oscillator, filter and envelope each wait for the step before, so the processor idles. Eight notes don't wait for each other. Make the voice a group: `fn lanes() -> u64 { 8 }`, with fields from `dsp.wide` and `simd<f32, 8>`. It reads the same: `v.filter.next(tone, v.osc.next(.Saw, step)) * v.env.next(steps)`. With unison, the eight can also be the voices of one note.
+1. **Work on eight notes at once.** One note's oscillator, filter and envelope each wait for the step before, so the processor idles. Eight notes don't wait for each other. Make the voice a group: `fn lanes() -> u64 { 8 }`, with fields from `dsp.wide` and `simd<f32, 8>`. With unison, the eight can also be the voices of one note.
 2. **Work things out once per block, not per sample.** `Adsr.steps(rate)`, `note_hz`, and filter settings that don't move belong above the frame loop. So do divisions: multiply by `1.0 / rate`. What does move, but slowly, can wait: `if plugin.slow.due(16) { .. }`, with a `dsp.Every` in the plugin, is true on every 16th frame however the host cuts its blocks.
-3. **Use `dsp.sine`, `dsp.exp2`, `dsp.log2`, `dsp.gain`** rather than `sin()`, `exp()`, `ln()` in the loop. They are close to exact for audio, and the compiler checks how close.
+3. **Use `dsp.sine`, `dsp.exp2`, `dsp.log2`, `dsp.gain`** rather than `sin()`, `exp()`, `ln()` in the loop. The compiler checks how close they are.
 4. **Loop over the voices with `for v in mut plugin.voices.all`,** and skip those where `vst.is_silent(v)`. The loop can use the rest of the plugin, which a closure can't.
 5. **In your own `simd` code,** avoid `.to_i32()`, `.floor()` and `if` per lane. `dsp.wide.pick(a < b, x, y)` chooses without a branch, and `a.fma(b, c)` does `a * b + c` in one step. `x.lane(i)` reads one of the eight, `x.to_array()` all of them, and `std.simd.f32x8.load_slice(xs, at)` takes eight in a row from a list.
 6. **Make every buffer in `new`, and change it in place.** `check` refuses a plugin that allocates later. `let held = plugin.held[ch]` is free to read from, but changing `held` copies all of it: pass `mut plugin.held[ch]` to a function instead.
@@ -182,21 +182,21 @@ The synth that `mise run new my_synth instrument` makes plays 8 notes in about 0
 
 **By types and effects, for every input:** a plugin does no I/O, takes no lock, reads no clock, and never sees a parameter out of range.
 
-**By playing it:** it didn't allocate or trap, made no NaN or infinity, didn't blow up, sounded the same however blocks were cut, and saved what it loaded. That happens twice:
+**By playing it:** it didn't allocate or trap, made no NaN or infinity, didn't blow up, sounded the same however blocks were cut, and saved what it loaded. Twice:
 
 - The *compiler* plays 6 ms: three sets of parameters, noise, a chord, a pedal. A plugin that fails can't be built, by any command.
-- *`mise run check`, `build` and `install`* also play it natively for a minute of sound or so, with every pair of parameters at its extremes, settings at random, what it [keeps](#what-isnt-a-parameter) at its limits, blocks from 1 to 4096 frames, 24 keys at once, and a song that stops and jumps back. **`blood check` and `blood build` on their own skip this one, so ship with `mise run build` or `install`.** Hosts show what `blood build` makes as "Gain (not fully checked)".
+- *`mise run check`, `build` and `install`* also play it natively for a minute of sound or so, with every pair of parameters at its extremes, settings at random, what it [keeps](#what-isnt-a-parameter) at its limits, blocks from 1 to 4096 frames, 24 keys at once, and a song that stops and jumps back. **`blood check` and `blood build` on their own skip this one, so ship with `mise run build` or `install`.**
 
 When something fails, you get the fact, your line, the frame and the settings. Each fact is a constant, such as `Gain_BLOCK_SIZE_IS_INAUDIBLE`: `.Holds`, `.NotPlayed` with `huge`, or `.Waived`.
 
-**It is evidence, not a proof,** and nothing here knows what your plugin should sound like. Clicks and wrong pitches pass, so listen, and [test](#testing-your-own-plugin) what matters. `check` also warns, without refusing, about a `tail` or `latency` that doesn't match the sound, notes that never end, and notes or a sidechain that `Info` forgot to ask for.
+**It is evidence, not a proof,** and clicks and wrong pitches pass, so listen, and [test](#testing-your-own-plugin) what matters. `check` also warns about a wrong `tail` or `latency`, notes that never end, and what `Info` forgot to ask for.
 
 - `@vst.Fuzz(huge: true)`: the compiler doesn't play it, and the native run does it all. The compiler has 64 MB for everything the plugin makes and copies, and patience for some 400,000 simple steps in `new`. Wavetables, two spectrum analyzers, loopers, samplers, long delays and reverbs need this.
 - `@vst.Fuzz(heavy: true)`: the compiler plays a third as much, for a plugin that takes it too many steps.
 - `@vst.Fuzz(loud: true)`: the limit for "blows up" is +240 dB rather than +80, for an equalizer whose bands can stack up.
 - `@vst.Fuzz(block_size_matters: true)` waives the block-size fact for a plugin that needs to. A synthesizer usually fails it because a voice didn't start over. When `key.fresh`, restart what belongs to the lane: oscillator, filter. When `key.first`, restart what the eight lanes of a group share: noise, a `dsp.Every`, a `dsp.Smooth`.
 
-If a plugin traps in a host anyway, the host survives: the plugin passes sound through until restarted, and the reason is printed to stderr.
+If a plugin traps in a host, it passes sound through until restarted, and the reason is on stderr.
 
 ## Testing your own plugin
 
@@ -213,15 +213,15 @@ test "12 dB is four times as loud" {
 
 For a sidechain, `r.play_with_side(4800, { frame, channel => 0.5 }) { frame, channel => 1.0 }`. **The song plays from the start unless you say `r.song_plays(false)`**, at 120 in 4/4. `tempo`, `time_signature(3, 4)`, `song_at(beat)` and `song_loops(from, to)` change that. It also has `press`, `release`, `event`, `bypass`, `watch`, `sent`, `meter`, `keep`, `kept`, `load` (a sound for a slot), `latency` and `tail`, and `Rehearsal.in_blocks` for blocks longer or shorter than 256.
 
-To listen, there are `vst.peak(xs)`, `vst.loudness(xs)`, `vst.strength(xs, 440.0, rate)` for how much there is of one frequency, and `vst.cents_off(xs, 440.0, rate)` for how far out of tune it is.
+To measure: `vst.peak(xs)`, `vst.loudness(xs)`, `vst.strength(xs, 440.0, rate)` for one frequency, and `vst.cents_off(xs, 440.0, rate)` for how far out of tune it is.
 
 ## The window
 
-`panel` is a small immediate-mode UI: `draw` runs when something moved, and `ui.knob(rect, Params.Id.Drive)` is a working knob. Lay out by cutting rectangles. Clicking the value under a knob or slider is for typing one. Widgets: `knob`, `slider`, `toggle`, `choice` (buttons, or a menu if they don't fit), `menu`, `control` (picks one), `controls` (all of them), `meter`, `curve`, `file`, `presets`, `text`, `card`, `group` (a card with a heading, whose knobs leave the group's name out). Most have a twin ending in `_at` that takes a number, for loops. `mise run look echo out.png` draws the window to a file, after a second of sound that it watched. `mouse=100,40` clicks first, `mouse=100,40,100,20` drags, and `mouse=100,40,2` turns the wheel. `seconds=5` lets a history or a spectrum fill up.
+`panel` is a small immediate-mode UI: `draw` runs when something moved, and `ui.knob(rect, Params.Id.Drive)` is a working knob. Lay out by cutting rectangles. Widgets: `knob`, `slider`, `toggle`, `choice` (buttons, or a menu if they don't fit), `menu`, `control` (picks one), `controls` (all of them), `meter`, `curve`, `file`, `presets`, `text`, `card`, `group` (a card with a heading, whose knobs leave the group's name out). Most have a twin ending in `_at` that takes a number, for loops. `mise run look echo out.png` draws the window to a file, after a second of sound that it watched. `mouse=100,40` clicks first, `mouse=100,40,100,20` drags, and `mouse=100,40,2` turns the wheel. `seconds=5` lets a history or a spectrum fill up.
 
 A knob in a group shows the short name if "Bands 2 Threshold" doesn't fit, and then so does the rest of its group. `ui.label(id, "Thresh")` sets another, and `""` none.
 
-Build your own from `ui.canvas`. Between `ui.clip(rect)` and `ui.unclip()` nothing is drawn outside of `rect`. `ui.turn(rect, id)` makes any rectangle behave like a knob, with fine drag, wheel and double click, and `ui.normal(id)` says how far it's turned. `ui.scrolled(rect)` is the wheel on its own. `ui.drag` is for anything else, with a name for each, and `ui.drag_within` for a small handle on a large graph:
+Build your own from `ui.canvas`. Between `ui.clip(rect)` and `ui.unclip()` nothing is drawn outside of `rect`. `ui.turn(rect, id)` makes any rectangle behave like a knob, with fine drag, wheel and double click, and `ui.normal(id)` says how far it's turned. `ui.drag` is for anything else, with a name for each, and `ui.drag_within` for a small handle on a large graph:
 
 ```blood
 if ui.drag("threshold", graph) is .Some(d) { ui.change(Params.Id.Threshold, d, d.x * 60.0 - 60.0) }
@@ -229,13 +229,13 @@ if ui.drag("threshold", graph) is .Some(d) { ui.change(Params.Id.Threshold, d, d
 
 The drag also has `d.at`, the place on the panel, and `d.twice` for a double click, and `ui.mouse()` is where the mouse is when nothing is dragged. Whoever asks first gets a press, so for a background with controls on top of it use `ui.drag_behind(name, rect)`: it gets what nothing else took, wherever in `draw` you ask.
 
-`ui.canvas.line`, `path` (through many points), `curve`, `area` (all that is below a curve), `polygon`, `glow` (light that adds up), `disc`, `arc` and the rest are in `mise run api panel`. For what no shape can draw, make the pixels yourself: `ui.canvas.image(rect, pixels, width, height)` stretches them over `rect`, and `ui.canvas.pixels_in(rect)` says how many it has. `panel.eight_pixels(red, green, blue)` packs what `simd` code worked out. It all runs on the thread that the host draws its own windows with, so keep the picture in the panel's struct and make it again only when something in it changed. `mise run speed` says how long a drawing takes while the plugin plays, and `mise run profile NAME window` where that goes.
+`ui.canvas.line`, `path`, `curve`, `area` (below a curve), `polygon`, `glow`, `disc`, `arc` and the rest are in `mise run api panel`. For what no shape can draw, make the pixels yourself: `ui.canvas.image(rect, pixels, width, height)` stretches them over `rect`, and `ui.canvas.pixels_in(rect)` says how many it has. `panel.eight_pixels(red, green, blue)` packs what `simd` code worked out. It all runs on the thread that the host draws its own windows with, so keep the picture in the panel's struct and make it again only when something in it changed. `mise run profile NAME window` shows where the time goes.
 
 `ui.params<Params>()` has all the settings as the plugin sees them, and `ui.rate()` the sample rate, so a filter's curve can be drawn with the code that filters.
 
 Whenever a meter changes or `ui.animate()` asks for it, the whole window is drawn again, up to 60 times a second. `ui.redraw_at_most(30)` halves that for a window that is a lot to draw.
 
-`ui.follow(id, d, d.x)` puts the parameter where the mouse is, along its own curve. One drag may move several parameters, as when painting over a row of steps. `ui.set` is for clicks. `ui.play(36, 0.8)` holds a key down for as long as it's called, for hearing a drum by pressing its name.
+`ui.follow(id, d, d.x)` puts the parameter where the mouse is, along its own curve. `ui.set` is for clicks. `ui.play(36, 0.8)` holds a key down for as long as it's called, for hearing a drum by pressing its name.
 
 **Testing it:** `panel.Rehearsal` is the window without a screen. Places are the ones `draw` lays out with:
 
@@ -249,7 +249,7 @@ test "the graph moves the threshold" {
 }
 ```
 
-It also has `click`, `double_click`, `wheel`, `write` (types into the value that was clicked), `load` (a file) and `set`, and `w.edits` is what the host heard.
+It also has `click`, `double_click`, `wheel`, `write` (types into a clicked value), `load` (a file) and `set`, and `w.edits` is what the host heard.
 
 **Another UI than `panel`:** see [docs/systems.md](docs/systems.md#a-ui-of-your-own).
 
@@ -259,17 +259,28 @@ It also has `click`, `double_click`, `wheel`, `write` (types into the value that
 
 ```sh
 mise run render echo drums out.wav "Feedback=80 %"
-mise run render my_synth out.wav notes=48,60,64 velocity=0.3 wheel=1 bend=-1 tempo=90 rate=96000
+mise run render my_synth out.wav notes=C3:2,E3+G3v0.3@2.5:1,pedal@2:3 velocity=0.8 wheel=1 bend=-1 tempo=90 rate=96000
 ```
 
-`render` says how loud it got, which tones stand out, and each octave's level. Instead of a file there is `tone`, `sweep`, `noise`, `click`, `chord` and `drums`. It plays the `notes` one after another and then together, and `notes=none` holds no keys, for one that plays by itself. `side=kick.wav` goes to the sidechain, `preset="Glass"` starts from a preset, `load=kick.wav` (or `load1=`, for the second slot) picks a file, and `keep=1,0,0.5` or `keep=melody.txt` sets what the plugin keeps. `look` takes all of these too: `mise run look echo in.wav out.png`. `speed` plays noise, and takes the rest, `rate=192000` too, and `mouse=20,30,90,30` for what the window costs while somebody drags.
+`render` says how loud it got, which tones stand out, and each octave's level. Instead of a file there is `tone`, `sweep`, `noise`, `click`, `chord` and `drums`. `E3+G3v0.3@2.5:1` is two keys, struck at 0.3, 2.5 seconds in, for one second. Plain `notes=48,60,64` come one after another and then together, and `notes=none` is for a plugin that plays by itself. `side=kick.wav` goes to the sidechain, `preset="Glass"` starts from a preset, `load=kick.wav` (or `load1=`, for the second slot) picks a file, and `keep=1,0,0.5` or `keep=melody.txt` sets what the plugin keeps. `look` takes all of these too: `mise run look echo in.wav out.png`. `speed` takes the rest, and `mouse=20,30,90,30` to drag in the window meanwhile.
 
-`"Feedback=0 %@1.5"` moves a knob after 1.5 seconds, and `seconds=8` sets the length. Notes can come from a MIDI file and go to one, so an arpeggiator can play a synth:
+`"Feedback=0 %@1.5"` moves a knob after 1.5 seconds, and `seconds=8` sets the length. An arpeggiator can play a synth:
 
 ```sh
 mise run render my_arp silent.wav notes=C2,G2,C3 sent=arp.mid
 mise run listen my_synth midi=arp.mid
 ```
+
+**Compare and search with one command, not a loop.** `|` and `*` render side by side and print a table. Without out.wav, that's all:
+
+```sh
+mise run render my_synth out.wav "preset=*" notes=C3:2       # out-Glass.wav, ...
+mise run render my_synth notes=C3:2 "Tone=0 %|50 %" "BITE=2|3|4"
+mise run render my_synth out.wav notes=C3:3 like=real.wav "Tone=0 %..100 %" BITE=1..6
+mise run speed my_synth "preset=*"
+```
+
+`BITE` is any `const BITE: f32 = 3.4` in your source. After the first time, neither new values nor edits of it compile anything. `like=` shows how far you are from a recording: octaves over time, overtones, how they fade, width. A range is searched for what comes closest, also to several: `"notes=C1:3|C5:3" "like=low.wav|high.wav"`.
 
 Hosts keep a plugin's code until they end, so restart them after an install.
 

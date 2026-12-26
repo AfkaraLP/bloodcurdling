@@ -38,7 +38,7 @@ priv fn made_up(name: str) -> Vec<f64> {
 }
 priv fn sine(turns: f64) -> f64 { ((turns % 1.0) * std.f64.TAU).sin() }
 /// From -1 to 1.
-priv fn random(mut seed: u64) -> f64 {
+pub fn random(mut seed: u64) -> f64 {
     seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
     seed.to_f64() / 1_073_741_824.0 - 1.0
 }

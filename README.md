@@ -213,6 +213,8 @@ Want something polyphonic? `mise run new my_synth instrument` digs up a synth wi
 ```sh
 mise run render echo in.wav out.wav "Feedback=80 %"       # curse a sound file
 mise run listen beep notes=48,60,64                        # summon a chord
+mise run render beep "Release=*" notes=C2:1,C3v0.3:2       # line up the suspects
+mise run render beep b.wav notes=C3:2 like=real.wav "Release=10 ms..2 s" # clone a voice from beyond
 mise run look tremolo bat.png                              # photograph the beast
 mise run speed beep                                        # take its pulse
 mise run profile beep                                      # perform the autopsy

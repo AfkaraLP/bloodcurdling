@@ -34,12 +34,14 @@ pub fn run<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>() -> u8 n
         }
         if args[0] == "params" { params<T, P>() }
         else if args[0] == "speed" { speed<T, P, F>(rest)? }
-        else if args[0] == "cost" { cost<T, P, F>()? }
+        else if args[0] == "cost" { cost<T, P, F>(rest)? }
         else if args[0] == "draw" {
             let asked = read_args<T, P>(rest, true)?
             say("${drawing<T, P, F>(asked, world_of<T, P>(asked)?).0} ms")
         }
         else if args[0] == "render" { render<T, P>(rest)? }
+        else if args[0] == "row" { row<T, P>(rest)? }
+        else if args[0] == "choices" { choices<T, P>(rest)? }
         else if args[0] == "look" { look<T, P, F>(rest)? }
         else { fail stop("there's no `${args[0]}`. Use why, params, speed, render or look") }
         0
@@ -54,6 +56,14 @@ priv struct Asked {
     files: Vec<str>
     normal: Vec<f64>
     notes: Vec<u8>
+    /// `notes=` as it was written, if it says when: see [[rhythm]].
+    timed: str
+    /// `like=piano.wav`, the recording to compare with.
+    like: str
+    /// `as=-Glass`, which goes into the name of the file that is written. The tool sets it when it renders many.
+    suffix: str
+    /// What `"Drive=0 dB..12 dB~0.3"` came to, which is how the tool asks for a value 0.3 of the way.
+    came_to: Vec<str>
     /// `notes=none`.
     quiet: bool
     tempo: f64
@@ -82,9 +92,10 @@ priv fn number(name: str, text: str, low: f64, high: f64) -> f64 fails { Stop } 
     if !(x >= low && x <= high) { fail stop("`$name` goes from $low to $high, not $text") }
     x
 }
+priv fn normal_of(s: vst.ParamSpec, text: str) -> f64 fails { Stop } { match s.parse(text.trim()) { .Ok(x) => s.normal(x), .Err(why) => fail stop(why) } }
 priv fn read_args<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>, instrument: bool) -> Asked fails { Stop } {
     let specs = vst.Params.specs<P>()
-    let out = Asked { files: [], normal: [s.normal(s.default) for s in specs], notes: [], quiet: false, tempo: 120.0, velocity: 0.8, wheel: 0.0, bend: 0.0, rate: 48000, seconds: 0.0, moves: [], midi: "", sent: "", loads: [], keep: "", side: "", mouse: [], preset: 0 }
+    let out = Asked { files: [], normal: [s.normal(s.default) for s in specs], notes: [], timed: "", like: "", suffix: "", came_to: [], quiet: false, tempo: 120.0, velocity: 0.8, wheel: 0.0, bend: 0.0, rate: 48000, seconds: 0.0, moves: [], midi: "", sent: "", loads: [], keep: "", side: "", mouse: [], preset: 0 }
     let sidechain = vst.Plugin.info<T>().sidechain
     let presets = vst.ready_presets<T, P>()
     // First, so that what else is asked for changes it.
@@ -102,12 +113,19 @@ priv fn read_args<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>, in
         let found = false
         for i in 0..specs.len() {
             if specs[i].is_called(name) {
+                found = true
+                if value.contains("..") && (try value.find("~")) is .Ok(cut) {
+                    let ends = value[..cut].clone().split("..")
+                    let (low, high) = (normal_of(specs[i], ends[0])?, normal_of(specs[i], ends[ends.len() - 1])?)
+                    let plain = specs[i].plain(low + (high - low) * number(name, value[cut + 1..], 0.0, 1.0)?)
+                    out.normal[i] = specs[i].normal(plain)
+                    out.came_to.push("${specs[i].name}=${specs[i].show(plain)}")
+                    continue
+                }
                 // `Cutoff=200 Hz@1.5` moves it there after 1.5 seconds.
                 let when = value.split("@")
-                let plain = match specs[i].parse(when[0]) { .Ok(x) => x, .Err(why) => fail stop(why) }
-                if when.len() > 1 { out.moves.push((i, specs[i].normal(plain), number(name, when[1].trim(), 0.0, 3600.0)?)) }
-                else { out.normal[i] = specs[i].normal(plain) }
-                found = true
+                let normal = normal_of(specs[i], when[0])?
+                if when.len() > 1 { out.moves.push((i, normal, number(name, when[1].trim(), 0.0, 3600.0)?)) } else { out.normal[i] = normal }
             }
         }
         if found { continue }
@@ -119,6 +137,8 @@ priv fn read_args<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>, in
         else if name == "seconds" { out.seconds = number(name, value, 0.01, 3600.0)? }
         else if name == "midi" { out.midi = value.clone() }
         else if name == "sent" { out.sent = value.clone() }
+        else if name == "like" { out.like = value.clone() }
+        else if name == "as" { out.suffix = value.clone() }
         else if name == "keep" { out.keep = value.clone() }
         else if name == "mouse" {
             let at: Vec<f32> = []
@@ -135,9 +155,12 @@ priv fn read_args<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>, in
         else if name == "notes" {
             if !instrument { fail stop("this plugin takes no notes: its `Info` says neither `role: .Instrument` nor `takes_notes: true`") }
             if value.trim() == "" || value.trim() == "none" { out.quiet = true; continue }
-            for n in value.split(",") { out.notes.push(if vst.note_number(n.trim()) is .Some(key) { key } else { number("notes", n.trim(), 0.0, 127.0)?.to_u8() }) }
+            if is_timed(value) {
+                out.timed = value.clone()
+                for m in rhythm(value, 0.8)? { if m.event is .NoteOn { note, .. } && !out.notes.contains(note) { out.notes.push(note) } }
+            } else { for n in value.split(",") { out.notes.push(key_of(n.trim())?) } }
         } else {
-            fail stop("There's no parameter called `$name`. There are: ${std.text.join([s.name.clone() for s in specs], ", ")}. Besides those: tempo, notes, velocity, wheel, bend, rate, seconds, midi, sent, side, load, keep, mouse and preset")
+            fail stop("There's no parameter called `$name`. There are: ${std.text.join([s.name.clone() for s in specs], ", ")}. Besides those: tempo, notes, velocity, wheel, bend, rate, seconds, midi, sent, side, load, keep, mouse, like and preset")
         }
     }
     out
@@ -469,34 +492,45 @@ priv fn read_sound(path: str) -> Sound needs { std.sys.Fs } fails { Stop } {
     }
 }
 
-/// `render song.wav out.wav Drive="12 dB"` for an effect, and `render out.wav notes=60,64,67` for
-/// an instrument. Both play on for a while, so that echoes are heard.
-priv fn render<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+/// Seconds of silence after which nothing more is expected of a plugin that has nothing left to play.
+priv const LONG_ENOUGH: u64 = 3
+/// What came out, and what the plugin sent. `out` is where it goes, or nothing.
+priv struct Take { made: Sound, sent: Vec<Moment>, out: str, like: Option<Alike> }
+/// Plays what is `asked`, and goes on for a while so that echoes are heard. `quick` is for a table, which needs less.
+priv fn take<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(mut asked: Asked, quick: bool) -> Take needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
     let info = vst.Plugin.info<T>()
     let instrument = info.role == .Instrument
     let plays = instrument || info.takes_notes
-    let asked = read_args<T, P>(args, plays)?
+    let count = asked.files.len()
     // Something that only needs notes can go without a sound file.
-    let alone = instrument || (plays && asked.files.len() == 1)
+    let alone = instrument || (plays && count == 1)
     let most: u64 = if instrument { 1 } else { 2 }
-    if asked.files.len() == 0 || asked.files.len() > most || (!alone && asked.files.len() < 2) {
-        let files = "${if instrument { "" } else if plays { "[IN.wav] " } else { "IN.wav " }}OUT.wav${if info.sidechain { " [side=KICK.wav]" } else { "" }}"
-        let notes: str = if plays { " [notes=60,64,67 | midi=IN.mid] [sent=OUT.mid]" } else { "" }
+    if count > most || (!alone && count == 0) {
+        let files = "${if instrument { "" } else if plays { "[IN.wav] " } else { "IN.wav " }}[OUT.wav]${if info.sidechain { " [side=KICK.wav]" } else { "" }}"
+        let notes: str = if plays { " [notes=60,64,67 | notes=C3:2,E3+G3v0.3@0.5:1.5 | midi=IN.mid] [sent=OUT.mid]" } else { "" }
         let more = "${if info.sounds > 0 { " [load=SOUND.wav]" } else { "" }}${if info.keeps.count > 0 { " [keep=1,0,0.5 | keep=./numbers.txt]" } else { "" }}"
-        fail stop("usage: render $files$notes$more [\"Drive=12 dB\"] [\"Drive=0 dB@1.5\"] [seconds=8${if plays { " velocity=0.3 wheel=1 bend=-1" } else { "" }} tempo=90${if instrument { " rate=96000" } else { "" }}]")
+        fail stop("usage: render $files$notes$more [\"Drive=12 dB\"] [\"Drive=0 dB@1.5\"] [\"Drive=0 dB|6 dB\"] [like=RECORDING.wav] [seconds=8${if plays { " velocity=0.3 wheel=1 bend=-1" } else { "" }} tempo=90${if instrument { " rate=96000" } else { "" }}]")
     }
-    let out = if alone { asked.files[0].clone() } else { asked.files[1].clone() }
+    let out = if alone { if count > 0 { asked.files[0].clone() } else { "" } } else if count > 1 { asked.files[1].clone() } else { "" }
+    if asked.suffix != "" && out != "" { let stem = std.text.strip_suffix(out, ".wav") ?? out; out = "$stem${asked.suffix}.wav" }
+    let theirs = if asked.like != "" { read_sound(asked.like)? } else { silence(asked.rate) }
+    if asked.like != "" {
+        if instrument && asked.midi == "" && asked.notes.is_empty() && !asked.quiet { fail stop("say what is played in the recording, such as `notes=C3:2.5`, or `notes=none`") }
+        if theirs.samples.is_empty() { fail stop("there's nothing in ${asked.like}") }
+        if instrument { asked.rate = theirs.rate }
+    }
     let beside = asked.side != ""
     let side = if beside { read_sound(asked.side)? } else { silence(asked.rate) }
     let sound = if alone { silence(if beside { side.rate } else { asked.rate }) } else { read_sound(asked.files[0])? }
     if beside && side.rate != sound.rate { fail stop("the sidechain has another rate: ${side.rate} Hz, not ${sound.rate} Hz") }
-    if sound.channels > 2 || side.channels > 2 { fail stop("only mono and stereo files") }
+    if asked.like != "" && theirs.rate != sound.rate { fail stop("the recording to compare with has another rate: ${theirs.rate} Hz, not ${sound.rate} Hz") }
+    if sound.channels > 2 || side.channels > 2 || theirs.channels > 2 { fail stop("only mono and stereo files") }
     let setup = vst.Setup { rate: sound.rate.to_f32(), max_frames: 512, channels: sound.channels, offline: true }
     let d = deck_in<T, P>(setup, asked.normal, asked.tempo, world_of<T, P>(asked)?)
     let rate = sound.rate.to_u64()
     let late = d.engine.latency().to_u64()
     let score = if plays { score_of<T, P>(asked, !instrument)? } else { [] }
-    if plays && !instrument && !asked.quiet && asked.notes.len() == 0 && asked.midi.len() == 0 { say("It holds C2, C3, E3, G3 and C4, since it takes notes. `notes=C3,E3` holds others, and `notes=none` none") }
+    if !quick && plays && !instrument && !asked.quiet && asked.notes.len() == 0 && asked.midi.len() == 0 { say("It holds C2, C3, E3, G3 and C4, since it takes notes. `notes=C3,E3` holds others, and `notes=none` none") }
     let ends = if score.len() > 0 { score[score.len() - 1].at } else { 0.0 }
     let length = if asked.seconds > 0.0 { (asked.seconds * rate.to_f64()).to_u64() } else { std.num.max(std.num.max(sound.frames(), if instrument { side.frames() } else { 0 }), (ends * rate.to_f64()).to_u64() + (if plays { rate / 2 } else { 0 })) }
     let tail = match d.engine.tail() { .None => if instrument { rate } else { 0 }, .Seconds { length: s } => (s.clamp(0.0, 20.0) * sound.rate.to_f32()).to_u64(), .Endless => rate * 5 }
@@ -504,11 +538,12 @@ priv fn render<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>) needs
     d.stage.push(0, .Event { event: .Wheel { amount: asked.wheel } })
     d.stage.push(0, .Event { event: .Bend { amount: asked.bend } })
     let sent: Vec<Moment> = []
-    let next: u64 = 0
-    let peak: f32 = 0.0
-    let at: u64 = 0
+    let (next, at, heard) = (0u64, 0u64, 0u64)
     let end = length + tail + late
-    while at < end {
+    // Only what will be compared.
+    if quick && instrument && asked.like != "" { end = std.num.min(end, late + ((if score.is_empty() { 0.0 } else { score[0].at }) * rate.to_f64()).to_u64() + fades_at(theirs.samples) / theirs.channels + rate / 4) }
+    // The end of a tail is mostly silence.
+    while at < end && (at < length + late || at < heard + LONG_ENOUGH * rate) {
         let n = std.num.min(end - at, 512)
         next = d.feed(at, n, sound, side, asked, score, next)
         d.play(n)
@@ -517,23 +552,66 @@ priv fn render<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>) needs
             if at + i < late { continue }
             for ch in 0..setup.channels {
                 let y = d.stage.whole(ch, n)[i]
-                peak = peak.max(y.abs())
+                if y.abs() > 0.00001 { heard = at + i }
                 made.samples.push(y)
             }
         }
         at += n
     }
-    save(out, write_wav(made))?
-    say("$out: ${vst.fixed(made.frames().to_f64() / sound.rate.to_f64(), 1)} s, peak ${vst.fixed((20.0 * std.f32.log10(peak.max(0.000001))).to_f64(), 1)} dB")
-    for l in described(made) { say(l) }
-    if sent.len() > 0 {
-        let first = [sent_text((sent[i].at * rate.to_f64() + 0.5).to_u64(), sent[i].event) for i in 0..std.num.min(sent.len(), 12)]
-        say("It sent ${sent.len()} notes and other events. The first ones, by frame: ${std.text.join(first, ", ")}")
+    let keys: Vec<u8> = []
+    for m in score { if m.event is .NoteOn { note, .. } && !keys.contains(note) { keys.push(note) } }
+    let like: Option<Alike> = if asked.like == "" { .None } else { .Some(alike(made, theirs, if keys.len() == 1 && !quick { .Some(keys[0]) } else { .None })) }
+    if out != "" { save(out, write_wav(made))? }
+    Take { made, sent, out, like }
+}
+priv fn peak_of(s: Sound) -> str {
+    let peak: f32 = 0.0
+    for y in s.samples { peak = peak.max(y.abs()) }
+    vst.fixed((20.0 * std.f32.log10(peak.max(0.000001))).to_f64(), 1)
+}
+
+/// `render song.wav out.wav Drive="12 dB"` for an effect, and `render out.wav notes=60,64,67` for
+/// an instrument.
+priv fn render<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let asked = read_args<T, P>(args, vst.Plugin.info<T>().role == .Instrument || vst.Plugin.info<T>().takes_notes)?
+    let t = take<T, P>(mut asked, false)?
+    let rate = t.made.rate.to_f64()
+    say("${if t.out == "" { "Not written" } else { t.out }}: ${vst.fixed(t.made.frames().to_f64() / rate, 1)} s, peak ${peak_of(t.made)} dB")
+    for l in described(t.made) { say(l) }
+    if t.like is .Some(a) { say("Next to ${asked.like}: ${std.text.join(a.lines, "\n")}") }
+    if t.sent.len() > 0 {
+        let first = [sent_text((t.sent[i].at * rate + 0.5).to_u64(), t.sent[i].event) for i in 0..std.num.min(t.sent.len(), 12)]
+        say("It sent ${t.sent.len()} notes and other events. The first ones, by frame: ${std.text.join(first, ", ")}")
     }
     if asked.sent.len() > 0 {
-        save(asked.sent, write_midi(sent, asked.tempo))?
+        save(asked.sent, write_midi(t.sent, asked.tempo))?
         say(asked.sent)
     }
+}
+/// The same as one line of numbers, for the tool to make a table or a search of: how loud it is, its peak, its octaves,
+/// for how many seconds it is heard, and how far it is from the recording, or -1. Below it is what the values in between came to.
+priv fn row<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let asked = read_args<T, P>(args, vst.Plugin.info<T>().role == .Instrument || vst.Plugin.info<T>().takes_notes)?
+    let t = take<T, P>(mut asked, true)?
+    let xs = from_start(t.made)
+    let numbers: Vec<str> = [vst.fixed(level(xs, xs.len()).to_f64(), 1), peak_of(t.made)]
+    let spread: [f32; 10] = if t.like is .None { by_octave(xs, t.made.rate.to_f32(), xs.len(), [0.0, 1.0e6])[0] } else { [0.0; 10] }
+    for x in spread { numbers.push(vst.fixed(x.to_f64(), 0)) }
+    numbers.push(vst.fixed(fades_at(xs).to_f64() / t.made.rate.to_f64(), 2))
+    numbers.push(if t.like is .Some(a) { vst.fixed(a.apart.to_f64(), 3) } else { "-1" })
+    say(std.text.join(numbers, " "))
+    say(std.text.join(asked.came_to, "\t"))
+}
+/// What `NAME=*` stands for: every preset or choice, or five values from one end to the other.
+priv fn choices<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(names: Vec<str>) needs { std.sys.Stdio } fails { Stop } {
+    let name = if names.is_empty() { "" } else { names[0].clone() }
+    if name == "preset" { for r in vst.ready_presets<T, P>() { say(r.name) }; return }
+    for s in vst.Params.specs<P>() {
+        if !s.is_called(name) { continue }
+        if s.labels.len() > 0 { for l in s.labels { say(l) } } else { for k in 0..5 { say(s.show(s.plain(k.to_f64() / 4.0))) } }
+        return
+    }
+    fail stop("`$name=*` tries every preset, or every value of a parameter, and there's no parameter called `$name`")
 }
 /// What to play: a MIDI file, or a few notes one after the other and then all together. An effect on
 /// notes is easier to follow when they are `held` all the time.
@@ -543,6 +621,7 @@ priv fn score_of<T: vst.Plugin<P>, P>(asked: Asked, held: bool) -> Vec<Moment> n
         return try { read_midi(bytes, vst.Plugin.info<T>().controllers)? } catch { std.Malformed { .. } => fail stop("${asked.midi} isn't a MIDI file this can read") }
     }
     if asked.quiet { return [] }
+    if asked.timed != "" { return rhythm(asked.timed, asked.velocity)? }
     let notes: Vec<u8> = if asked.notes.len() > 0 { asked.notes.clone() } else { [48u8, 60, 64, 67, 72] }
     let each = 2.0 / notes.len().to_f64()
     let out: Vec<Moment> = []
@@ -583,14 +662,15 @@ priv fn speed<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: 
     let (drawn, slowest, often) = drawing<T, P, F>(asked, world)
     say("drawing the window at normal pixel density while it plays${if asked.mouse.is_empty() { "" } else { " and the mouse drags" }}: $drawn ms, the slowest $slowest ms, up to $often times a second")
 }
-/// The two numbers that matter most, for `check`.
-priv fn cost<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>() needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stop } {
+/// The two numbers that matter most, for `check`, and for `speed` with several settings.
+priv fn cost<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stop } {
     let instrument = vst.Plugin.info<T>().role == .Instrument
     let plays = instrument || vst.Plugin.info<T>().takes_notes
-    let asked = read_args<T, P>([], plays)?
+    let asked = read_args<T, P>(args, plays)?
+    let notes: Vec<u8> = if !plays || asked.quiet { [] } else if asked.notes.len() > 0 { asked.notes.clone() } else { [48u8, 55, 60, 63, 67, 70, 74, 79] }
     let world = world_of<T, P>(asked)?
-    let (usual, _, worst) = timed<T, P>(64, asked, world, instrument, if plays { [48, 55, 60, 63, 67, 70, 74, 79] } else { [] }, true, true)
-    say("cost: ${if instrument { "8 notes" } else { "sound" }} $usual % of one core in blocks of 64, the slowest $worst % of its time. The window ${drawing<T, P, F>(asked, world).0} ms a drawing")
+    let (usual, _, worst) = timed<T, P>(64, asked, world, instrument, notes, true, true)
+    say("cost: ${if instrument { "${notes.len()} notes" } else { "sound" }} $usual % of one core in blocks of 64, the slowest $worst % of its time. The window ${drawing<T, P, F>(asked, world).0} ms a drawing")
 }
 /// The middle one and the slowest of 100 drawings in milliseconds, a sixtieth of a second of sound apart, so
 /// that the meters move as they do in a host.

@@ -116,7 +116,11 @@ priv fn rename(from: str, to: str) needs { std.sys.Fs } fails { Stop } {
 pub fn Desk.finish(d: Desk, at: str) needs { std.sys.Fs, std.sys.Process } fails { Stop } {
     if !mac() { return }
     describe(at)?
-    // Signed by nobody in particular, which is enough on the Mac it was built on.
+    d.sign(at)?
+}
+/// Signs something for macOS, by nobody in particular, which is enough on the Mac it was built on.
+pub fn Desk.sign(d: Desk, at: str) needs { std.sys.Process } fails { Stop } {
+    if !mac() { return }
     let r = d.quietly("codesign", ["--force", "--sign", "-", at.clone()], "")?
     if !r.is_fine() { fail Stop { text: "codesign refused $at:\n${r.stderr}" } }
 }

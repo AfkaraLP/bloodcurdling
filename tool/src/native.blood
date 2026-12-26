@@ -6,9 +6,11 @@ priv fn Desk.with_paths(d: Desk, args: [str]) -> Vec<str> needs { std.sys.Fs } f
     let out: Vec<str> = []
     for a in args {
         let .Some(m) = find(r"^([^=]*)=(.*)$", a) else { out.push(d.sound_at(a)?); continue }
-        let (key, file) = (m.groups[1].clone(), d.sound_at(m.groups[2])?)
-        let is_file = has(r"^(midi|sent|side|load\d*)$", key) || (key == "keep" && exists(file) && !is_folder(file))
-        out.push(if is_file { "$key=$file" } else { a.clone() })
+        let key = m.groups[1].clone()
+        // Several to try have a `|` between them.
+        let all = [d.sound_at(f)? for f in m.groups[2].split("|")]
+        let is_file = has(r"^(midi|sent|side|like|load\d*)$", key) || (key == "keep" && all.all({ f => exists(f) && !is_folder(f) }))
+        out.push(if is_file { "$key=${std.text.join(all, "|")}" } else { a.clone() })
     }
     out
 }
@@ -17,24 +19,42 @@ priv fn Desk.sound_at(d: Desk, path: str) -> str needs { std.sys.Fs } fails { St
     if SOUNDS.any({ s => s == path }) && !exists("${d.here}/$path") { return d.sound(path)? }
     whole(d.here, path)
 }
-/// Compiles the plugin's tools. What is wrong with it is the text.
-priv fn Desk.fresh_tool(d: Desk, at: str, name: str) -> str needs { World } fails { Stop } {
+/// Compiles the plugin's tools as the source is now, with these of its numbers `wanted` in the table. What is wrong with it is
+/// the text.
+priv fn Desk.draft(d: Desk, at: str, name: str, wanted: Vec<str>) -> Draft needs { World } fails { Stop } {
+    forget_tries(at, true)
+    if !wanted.is_empty() { d.ask_for(at, name, wanted)? }
+    d.refresh(at, name, .Draft)?
     let (out, r) = d.compile_tool(at, name, false)?
-    if r.is_fine() { return out }
+    if r.is_fine() { return d.draft_of(at, name, out)? }
+    if d.forget_numbers(at)? {
+        // Without the table it may be fine: some numbers have to be known while compiling.
+        d.refresh(at, name, .Draft)?
+        let (again, clean) = d.compile_tool(at, name, false)?
+        r = clean
+        if r.is_fine() {
+            if wanted.is_empty() { return d.draft_of(at, name, again)? }
+            fail Stop { text: "${std.text.join(wanted, ", ")} can't be set from here: the compiler has to know the number, as for the length of an array" }
+        }
+    }
     let text = "${r.stderr}${r.stdout}".trim()
     if missing(text) is .Some(cause) { text = cause }
     fail Stop { text: "$text${hints(text)}" }
 }
 
 /// Runs one of the plugin's tools, such as `params` or `render`.
-pub fn Desk.tool(d: Desk, name: str, command: str, args: [str]) needs { World } fails { Stop } {
+pub fn Desk.tool(d: Desk, name: str, command: str, args: [str]) needs { World, std.tasks.Tasks } fails { Stop } {
     let at = d.place(name, .Draft)
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
-    d.refresh(at, name, .Draft)?
-    let all: Vec<str> = [command.clone()]
-    for a in d.with_paths(args)? { all.push(a.clone()) }
-    let r = d.go(d.plainly(d.fresh_tool(at, name)?, all), at, .Out)?
+    let (numbers, rest) = d.numbers_in(name, args)?
+    let t = d.draft(at, name, [n.0.clone() for n in numbers])?
+    // Others can use it at the same time.
+    let _ = try std.sys.Fs.lock(mine, .Shared)
+    defer forget_tries(at, false)
+    let all = d.with_paths(rest)?
+    if (command == "render" || command == "speed") && is_many(numbers, all) { return d.many(t, command, numbers, all)? }
+    let r = d.go(d.plainly(d.with_numbers(t, values(numbers)?, 0)?, both([command.clone()], all)), at, .Out)?
     if !r.is_fine() { fail Stop { text: r.stderr.trim() } }
 }
 /// Draws its window, and says what it costs.
@@ -42,8 +62,7 @@ pub fn Desk.shown_and_timed(d: Desk, name: str, picture: str) -> str needs { Wor
     let at = d.place(name, .Draft)
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
-    d.refresh(at, name, .Draft)?
-    let program = d.fresh_tool(at, name)?
+    let program = d.with_numbers(d.draft(at, name, [])?, [], 0)?
     let look = d.go(d.plainly(program, ["look", picture.clone()]), at, .Nothing)?
     let cost = d.go(d.plainly(program, ["cost"]), at, .Nothing)?
     "${look.stdout.trim()}\n${cost.stdout.trim()}\n${look.stderr}${cost.stderr}"
@@ -53,11 +72,11 @@ pub fn Desk.profile_of(d: Desk, name: str, args: [str]) needs { World } fails { 
     let at = d.place(name, .Draft)
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
-    d.refresh(at, name, .Draft)?
     let window = args.any({ a => a == "window" })
+    let (numbers, rest) = d.numbers_in(name, args)?
     let all: Vec<str> = [if window { "draw" } else { "speed" }]
-    for a in d.with_paths([a.clone() for a in args if a != "window"])? { all.push(a.clone()) }
-    let program = d.fresh_tool(at, name)?
+    for a in d.with_paths([a.clone() for a in rest if a != "window"])? { all.push(a.clone()) }
+    let program = d.with_numbers(d.draft(at, name, [n.0.clone() for n in numbers])?, values(numbers)?, 0)?
     let start = d.watched(.Samples, at, program, all)?
     let samples = "$at/.made/samples"
     let r = d.go(start, at, .Out)?
@@ -82,8 +101,7 @@ pub fn Desk.why(d: Desk, name: str) -> Verdict needs { World, std.tasks.Tasks } 
     let at = d.place(name, .Draft)
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
-    d.refresh(at, name, .Draft)?
-    let program = try { d.fresh_tool(at, name)? } catch { Stop { text, .. } => return Verdict { wrong: true, text } }
+    let program = try { d.with_numbers(d.draft(at, name, [])?, [], 0)? } catch { Stop { text, .. } => return Verdict { wrong: true, text } }
     let done = std.tasks.for_n_bounded(PARTS, 4) { i => let k = ORDER[i]; try { d.go(d.plainly(program, ["why", "$k"]), at, .Nothing)? } catch { Stop { text, .. } => Ran { code: 2, stdout: "", stderr: text } } }
     let ran: Vec<Ran> = []
     for k in 0..PARTS { for i in 0..PARTS { if ORDER[i] == k { ran.push(done[i].clone()) } } }
@@ -92,7 +110,7 @@ pub fn Desk.why(d: Desk, name: str) -> Verdict needs { World, std.tasks.Tasks } 
         if ran[k].code >= 0 && ran[k].code < 2 && !ran[k].stderr.contains("blood trap:") { continue }
         let r = ran[k].clone()
         // Optimizing merges the places a program can stop at. So once more without.
-        let (slow, built) = d.compile_tool(at, name, true)?
+        let (slow, built) = d.slow_draft(at, name)?
         if built.is_fine() && r.stderr.contains("blood trap:") {
             r = d.go(if linux() { d.plainly(slow, ["why", "$k"]) } else { d.watched(.Nan, at, slow, ["why", "$k"])? }, at, .Nothing)?
             program = slow
@@ -106,7 +124,7 @@ pub fn Desk.why(d: Desk, name: str) -> Verdict needs { World, std.tasks.Tasks } 
         let text = ran[k].stdout.clone()
         if find(r"(?m)^SOUND_IS_FINITE: frame (\d+).*", text) is .Some(m) && !said.any({ s => s.contains("SOUND_IS_FINITE") }) {
             // Optimizing moves lines into each other.
-            let (slow, built) = d.compile_tool(at, name, true)?
+            let (slow, built) = d.slow_draft(at, name)?
             let exact = if built.is_fine() { slow } else { program.clone() }
             let h = d.go(d.watched(.Nan, at, exact, ["why", "$k", "${number(m.groups[1]) / 4800}"])?, at, .Nothing)?
             if d.plugin_line(h.stderr, exact)? is .Some(line) {
@@ -118,6 +136,11 @@ pub fn Desk.why(d: Desk, name: str) -> Verdict needs { World, std.tasks.Tasks } 
     let lines = once_each(said)
     if !bad { lines.push("Every fact holds.") }
     Verdict { wrong: bad, text: std.text.join(lines, "\n") }
+}
+/// The one that has every line where it was, for finding out which it is.
+priv fn Desk.slow_draft(d: Desk, at: str, name: str) -> (str, Ran) needs { World } fails { Stop } {
+    let (out, r) = d.compile_tool(at, name, true)?
+    (if r.is_fine() { d.with_numbers(d.draft_of(at, name, out)?, [], 1)? } else { out }, r)
 }
 /// What the parts found, without the cases they played. A fact that fails in several is told once.
 priv fn once_each(said: Vec<str>) -> Vec<str> {
@@ -177,7 +200,7 @@ priv fn Desk.trapped(d: Desk, r: Ran, lines: Vec<str>, kind: str, rest: str, pro
 /// What follows `from frame 480: `.
 priv fn settings(l: str) -> str { let at = l.find(": ") ?? return l.clone(); l[at + 2..].clone() }
 
-pub fn Desk.listen(d: Desk, name: str, args: [str]) needs { World } fails { Stop } {
+pub fn Desk.listen(d: Desk, name: str, args: [str]) needs { World, std.tasks.Tasks } fails { Stop } {
     let out = "${d.work}/.cache/listen-${std.sys.Process.pid()}.wav"
     defer remove_quietly(out)
     let all = [a.clone() for a in args if !a.contains("=")]

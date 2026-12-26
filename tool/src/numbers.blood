@@ -1,0 +1,162 @@
+/// Named numbers of a plugin, such as `const BITE: f32 = 3.4`, set like its parameters: `BITE=3.1`.
+///
+/// Compiling again for every value takes seconds. So in the draft, a number that somebody asked for is read from a table from then
+/// on, and a new value is written into that table in the compiled program. Nothing that leaves `.cache` has one.
+namespace tool
+
+/// One in the table: `built` is what it was when it was compiled, and `now` what the source says.
+pub struct Number { pub name: str, pub kind: str, pub built: str, pub now: str }
+
+/// What the table begins with, to find it in the program. No plugin has these three in a row.
+priv const MARKS: [f64; 3] = [7.0710678e77, -3.1415927e88, 2.7182818e99]
+/// How long it is, a power of two.
+priv const ROOM: u64 = 64
+
+priv const NUMBER: str = r"(?m)^[ \t]*(?:pub |priv )?const ([A-Z][A-Z0-9_]*): (f32|f64|u64) = (-?[\d_.]+(?:e[+-]?\d+)?)[ \t]*(?://.*)?$"
+/// Every number in the source that has a name.
+priv fn named(text: str) -> Vec<Number> { [Number { name: m.groups[1].clone(), kind: m.groups[2].clone(), built: m.groups[3].clone(), now: m.groups[3].clone() } for m in find_all(NUMBER, text)] }
+pub fn value_of(text: str) -> Option<f64> { try { .Some(std.num.parse_f64(text.trim().replace("_", ""))?) } catch { std.Malformed { .. } => .None } }
+
+/// The lines of a source, each with the constant it belongs to.
+priv fn by_constant(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let (inside, depth) = ("", 0i64)
+    for l in text.lines() {
+        if inside.is_empty() && find(r"^\s*(?:pub |priv )?const (\w+)", l) is .Some(m) { inside = m.groups[1].clone() }
+        out.push((l.clone(), inside.clone()))
+        if inside.is_empty() { continue }
+        for c in swap("//.*$", l, "").chars() { if c == '[' || c == '(' || c == '{' { depth += 1 } else if c == ']' || c == ')' || c == '}' { depth -= 1 } }
+        if depth <= 0 { inside = ""; depth = 0 }
+    }
+    out
+}
+/// The source with `numbers` read from the table. Constants are worked out while compiling, so those stay as they are.
+pub fn tabled(text: str, package: str, numbers: Vec<Number>) -> str {
+    let any = numbers.any { n => text.contains(n.name) }
+    if !any { return text.clone() }
+    let out: Vec<str> = []
+    for (line, inside) in by_constant(text) {
+        let l = line.clone()
+        // Its own line stays as it was compiled, so that changing it there takes no compiling either.
+        for n in numbers { if inside == n.name { l = swap(r"(?<= = )-?[\d_.]+(?:e[+-]?\d+)?", l, n.built) } }
+        if inside.is_empty() { for i in 0..numbers.len() {
+            if !l.contains(numbers[i].name) { continue }
+            let to = match numbers[i].kind { "f64" => "", kind => ".to_$kind()" }
+            l = swap(r"(?:\bPACKAGE\.|(?<![\w.]))NAME\b".replace("PACKAGE", package).replace("NAME", numbers[i].name), l, "vst.tabled($i)$to")
+        } }
+        out.push(l)
+    }
+    "${std.text.join(out, "\n")}\n"
+}
+/// What goes into the framework's `how_built.blood` for them.
+pub fn table(numbers: Vec<Number>) -> str {
+    if numbers.is_empty() { return "" }
+    let all: Vec<str> = [std.text.show(m) for m in MARKS]
+    for n in numbers { all.push(if n.built.contains(".") || n.built.contains("e") { n.built.clone() } else { "${n.built}.0" }) }
+    while all.len() < ROOM { all.push("0.0") }
+    "\n/// Numbers that `mise run` may change in the compiled program.\npriv const TABLE: [f64; $ROOM] = [${std.text.join(all, ", ")}]\n@inline pub fn tabled(slot: u64) -> f64 { TABLE[(slot + ${MARKS.len()}).black_box() & ${ROOM - 1}] }\n"
+}
+
+priv fn list_of(at: str) -> str { "$at/.made/numbers" }
+/// Those in the table of a draft that the source still has.
+pub fn Desk.numbers(d: Desk, at: str, name: str) -> Vec<Number> needs { std.sys.Fs } fails { Stop } {
+    let out: Vec<Number> = []
+    if !exists(list_of(at)) { return out }
+    let there = named(std.text.join([s.1.clone() for s in d.sources(name)?], "\n"))
+    for l in read(list_of(at))?.lines() {
+        let part = l.split(" ")
+        for n in there { if part.len() == 3 && n.name == part[0] && n.kind == part[1] { out.push(Number { built: part[2].clone(), ..n.clone() }); break } }
+    }
+    out
+}
+/// Leaves the table empty. Returns whether there was something in it.
+pub fn Desk.forget_numbers(d: Desk, at: str) -> bool needs { std.sys.Fs } fails { Stop } {
+    if !exists(list_of(at)) { return false }
+    remove(list_of(at))?
+    true
+}
+/// Puts more of them into the table.
+pub fn Desk.ask_for(d: Desk, at: str, name: str, wanted: Vec<str>) needs { std.sys.Fs } fails { Stop } {
+    let numbers = d.numbers(at, name)?
+    let before = numbers.len()
+    for (file, text) in d.sources(name)? { for n in named(text) {
+        if !wanted.contains(n.name) || numbers.any({ o => o.name == n.name }) { continue }
+        for (_, other) in d.sources(name)? { for (l, inside) in by_constant(other) {
+            if !inside.is_empty() && inside != n.name && has(r"\bNAME\b".replace("NAME", n.name), l) { fail Stop { text: "`${n.name}` can't be set from here, as `$inside` is made from it. Set that, if it's a number" } }
+        } }
+        numbers.push(n.clone())
+    } }
+    if numbers.len() > ROOM - MARKS.len() { fail Stop { text: "that's too many numbers to change" } }
+    if numbers.len() > before { write(list_of(at), std.text.join(["${n.name} ${n.kind} ${n.built}" for n in numbers], "\n"))? }
+}
+/// Which of the arguments set a number in the source: those, and the rest.
+pub fn Desk.numbers_in(d: Desk, name: str, args: [str]) -> (Vec<(str, str)>, Vec<str>) needs { std.sys.Fs } fails { Stop } {
+    let (mine, rest): (Vec<(str, str)>, Vec<str>) = ([], [])
+    let there: Vec<Number> = if args.any({ a => has("^[A-Z][A-Z0-9_]*=", a) }) { named(std.text.join([s.1.clone() for s in d.sources(name)?], "\n")) } else { [] }
+    for a in args {
+        if find("^([A-Z][A-Z0-9_]*)=(.*)$", a) is .Some(m) && there.any({ n => n.name == m.groups[1] }) { mine.push((m.groups[1].clone(), m.groups[2].clone())) } else { rest.push(a.clone()) }
+    }
+    (mine, rest)
+}
+
+pub fn values(set: Vec<(str, str)>) -> Vec<(str, f64)> fails { Stop } {
+    let out: Vec<(str, f64)> = []
+    for (name, text) in set { if value_of(text) is .Some(x) { out.push((name.clone(), x)) } else { fail Stop { text: "`$name=$text` should be a number" } } }
+    out
+}
+
+/// A compiled draft, and where in the file its table is.
+pub struct Draft { pub at: str, pub program: str, pub numbers: Vec<Number>, priv place: u64 }
+pub fn Desk.draft_of(d: Desk, at: str, name: str, program: str) -> Draft needs { std.sys.Fs } fails { Stop } {
+    let numbers = d.numbers(at, name)?
+    let place: u64 = 0
+    if !numbers.is_empty() {
+        let b = read_bytes(program)?
+        let marks = std.bytes.Bytes.new()
+        for m in MARKS { marks.push_u64_le(m.to_bits()) }
+        place = std.bytes.find(b, 0, b.len(), marks)
+        if place >= b.len() { fail Stop { text: "the table of numbers isn't in $program" } }
+        place += marks.len()
+    }
+    Draft { at: at.clone(), program: program.clone(), numbers, place }
+}
+/// The program with these values, and what the source says for the others. It's a copy, the `k`th of this command's, unless
+/// that is how it was compiled.
+pub fn Desk.with_numbers(d: Desk, t: Draft, set: Vec<(str, f64)>, k: u64) -> str needs { std.sys.Fs, std.sys.Process } fails { Stop } {
+    let (bytes, same) = (std.bytes.Bytes.new(), true)
+    for n in t.numbers {
+        let x = value_of(n.now) ?? 0.0
+        for (name, value) in set { if name == n.name { x = value } }
+        if n.kind == "u64" && (x < 0.0 || x != x.floor()) { fail Stop { text: "`${n.name}` is a whole number" } }
+        if x != (value_of(n.built) ?? 0.0) { same = false }
+        bytes.push_u64_le(x.to_bits())
+    }
+    if same { return t.program.clone() }
+    let out = "${t.at}/.made/try${std.sys.Process.pid()}-$k${exe()}"
+    // macOS remembers what it knows of a program that ran, so there it's a new file each time.
+    if mac() { remove_quietly(out) }
+    try {
+        if !exists(out) { let _ = std.sys.Fs.copy_file(t.program, out)? }
+        let file = std.sys.Fs.open(out, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move file)
+        let _ = std.sys.Fs.write_at(file, t.place, bytes)?
+    } catch { std.sys.IoError { kind, .. } => fail Stop { text: "can't write $out: ${kind.message()}" } }
+    d.sign(out)?
+    out
+}
+/// Removes the copies of this command, or of every one if nobody else is at work.
+pub fn forget_tries(at: str, all: bool) needs { std.sys.Fs, std.sys.Process } {
+    let mine = if all { "try" } else { "try${std.sys.Process.pid()}-" }
+    for f in files("$at/.made") { if f.starts_with(mine) { remove_quietly("$at/.made/$f") } }
+}
+
+test "numbers in the source" {
+    let text = "/// Doc.\npriv const BITE: f32 = 3.4  // how hard\npub const SIZE: u64 = 48\nconst ALL: [f32; 2] = [\n    BITE,\n    1.0\n]\nfn f(x: f32) -> f32 { x * BITE + a.BITE - p.BITE + BITES }\n"
+    let numbers = named(text)
+    assert numbers.len() == 2 && numbers[0].name == "BITE" && numbers[1].now == "48"
+    let out = tabled(text, "p", numbers)
+    assert out == tabled(text.replace("= 3.4 ", "= 0.5e-3 "), "p", numbers)
+    assert out.contains("x * vst.tabled(0).to_f32() + a.BITE - vst.tabled(0).to_f32() + BITES }") && out.contains("const BITE: f32 = 3.4") && out.contains("\n    BITE,\n")
+    assert out.lines().len() == text.lines().len() && table(numbers).contains(" 3.4, 48.0, 0.0")
+    assert [l.1.clone() for l in by_constant(text)] == ["", "BITE", "SIZE", "ALL", "ALL", "ALL", "ALL", ""]
+}

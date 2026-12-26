@@ -1,0 +1,225 @@
+/// How far a sound is from the recording it should be like, for whoever can't listen to them.
+namespace studio
+
+/// Seconds after the attack. The first few are where a hammer, a pick or a stick is heard.
+priv const EDGES: [f64; 8] = [0.0, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0]
+/// Octaves, the first around 31 Hz.
+priv const BANDS: u64 = 10
+/// Decibels below the loudest place where nobody listens any more.
+priv const DEEP: f32 = 70.0
+
+/// What came of it: one number to make smaller, and the rest in words.
+pub struct Alike { pub apart: f32, pub lines: Vec<str> }
+
+/// Compares them from where each begins to where the recording has faded, as loud as each other. `key` is the note that is played,
+/// if it's only one.
+pub fn alike(mine: Sound, theirs: Sound, key: Option<u8>) -> Alike {
+    let rate = theirs.rate.to_f32()
+    let (a, whole) = (from_start(mine), from_start(theirs))
+    let b = whole[..fades_at(whole)]
+    let (x, y) = (by_octave(a, rate, b.len(), EDGES), by_octave(b, rate, b.len(), EDGES))
+    let first = std.num.min(b.len(), theirs.rate.to_u64())
+    let louder = level(a, first) - level(b, first)
+    let top: f32 = -200.0
+    for row in y { for v in row { top = top.max(v) } }
+    let floor = top - DEEP
+    let (sum, weight) = (0.0f32, 0.000_001f32)
+    let lines: Vec<str> = ["  yours minus the recording in dB, by octave (down) and seconds since the attack (across), `.` where neither is heard:"]
+    let head = "        "
+    for t in 0..y.len() { head.push(right(name_of(t), 11)) }
+    lines.push(move head)
+    for k in 0..BANDS {
+        let line = right(OCTAVES[k], 8)
+        for t in 0..y.len() {
+            let (m, r) = ((x[t][k] - louder).max(floor), y[t][k].max(floor))
+            // What is loud counts for more.
+            let w = (m.max(r) - floor) / DEEP
+            sum += w * (m - r) * (m - r)
+            weight += w
+            line.push(right(if w <= 0.0 { "." } else { signed(m - r, 0) }, 11))
+        }
+        lines.push(move line)
+    }
+    if key is .Some(key) { for l in overtones(a, b, rate, key) { lines.push(l.clone()) } }
+    if mine.channels == 2 && theirs.channels == 2 { lines.push("  the sides are ${vst.fixed(narrow(mine).to_f64(), 1)} dB below the middle, and ${vst.fixed(narrow(theirs).to_f64(), 1)} dB in the recording") }
+    let apart = (sum / weight).sqrt()
+    let _ = try lines.insert(0, "${vst.fixed(apart.to_f64(), 1)} dB apart on average. Yours is ${vst.fixed(louder.abs().to_f64(), 1)} dB ${if louder < 0.0 { "quieter" } else { "louder" }}, which isn't counted")
+    Alike { apart, lines: move lines }
+}
+priv const OCTAVES: [str; 10] = ["31 Hz", "63 Hz", "125 Hz", "250 Hz", "500 Hz", "1 kHz", "2 kHz", "4 kHz", "8 kHz", "16 kHz"]
+priv fn name_of(t: u64) -> str { "${plain(EDGES[t])}-${plain(EDGES[t + 1])}" }
+priv fn plain(x: f64) -> str { vst.fixed(x, if x == x.floor() { 0 } else if x < 0.1 { 2 } else { 1 }) }
+priv fn right(text: str, width: u64) -> str {
+    let out = ""
+    for _ in text.len()..width { out.push(" ") }
+    out.push(text)
+    out
+}
+priv fn signed(x: f32, decimals: u32) -> str { let text = vst.fixed(x.to_f64(), decimals); if x > 0.0 && text != vst.fixed(0.0, decimals) { "+$text" } else { text } }
+
+/// The middle of a sound, from two milliseconds before it is first heard.
+priv fn from_start(s: Sound) -> Vec<f32> {
+    let (n, step) = (s.frames(), std.num.max(s.rate.to_u64() / 1000, 1))
+    let middle: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { let x: f32 = 0.0; for ch in 0..s.channels { x += s.samples[i * s.channels + ch] }; middle.push(x / s.channels.to_f32()) }
+    let peak: f32 = 0.0
+    for x in middle { peak = peak.max(x.abs()) }
+    let at: u64 = 0
+    // 36 dB below the peak, as a recording has some noise before the note.
+    while at < n && middle[at].abs() <= peak * 0.016 { at += 1 }
+    // Also if the file begins right there.
+    let out: Vec<f32> = [0.0 for _ in at..2 * step]
+    for i in at.saturating_sub(2 * step)..n { out.push(middle[i]) }
+    out
+}
+/// Where nothing louder than [[DEEP]] below the peak is left.
+pub fn fades_at(xs: [f32]) -> u64 {
+    let peak: f32 = 0.0
+    for x in xs { peak = peak.max(x.abs()) }
+    let (n, least) = (xs.len(), peak * dsp.gain(-DEEP))
+    while n > 0 && xs[n - 1].abs() <= least { n -= 1 }
+    n
+}
+priv fn level(xs: [f32], n: u64) -> f32 {
+    let sum: f64 = 0.0
+    for i in 0..std.num.min(n, xs.len()) { sum += xs[i].to_f64() * xs[i].to_f64() }
+    dsp.decibels((sum / std.num.max(n, 1).to_f64()).sqrt().to_f32())
+}
+/// Decibels in each octave between those `edges`, in seconds. `n` frames count, with silence where there are fewer. The last
+/// piece is left out if there's less than a third of it.
+priv fn by_octave(xs: [f32], rate: f32, n: u64, edges: [f64]) -> Vec<[f32; 10]> {
+    let ends: Vec<u64> = []
+    for t in 1..edges.len() {
+        let (from, to) = (edges[t - 1] * rate.to_f64(), edges[t] * rate.to_f64())
+        if t > 1 && n.to_f64() < from + (to - from) / 3.0 { break }
+        ends.push(std.num.min(to.to_u64(), n))
+    }
+    let out: Vec<[f32; 10]> = [[-120.0f32; 10] for _ in ends]
+    // Eight octaves at a time.
+    for first in [0u64, 8] {
+        let (above, below) = (dsp.low_pass(1.0, 1.0, rate).wide(), dsp.low_pass(1.0, 1.0, rate).wide())
+        for k in first..std.num.min(first + 8, BANDS) {
+            let hz = 31.25 * (1u64 << k).to_f32()
+            above.put(k - first, dsp.high_pass(hz * 0.7071, 0.7071, rate))
+            below.put(k - first, dsp.low_pass(hz * 1.4142, 0.7071, rate))
+        }
+        // Steep, so that an octave isn't heard in its neighbours too.
+        let steps: [dsp.wide.Filter; 4] = [dsp.wide.Filter.new(); 4]
+        let at: u64 = 0
+        for t in 0..ends.len() {
+            let (sums, from) = ([0.0f64; 8], at)
+            while at < ends[t] {
+                // In small sums first, as a long one of `f32` gets coarse.
+                let (sum, to) = (dsp.wide.all(0.0), std.num.min(at + 512, ends[t]))
+                while at < to {
+                    let y = dsp.wide.all(if at < xs.len() { xs[at] } else { 0.0 })
+                    y = steps[0].next(above, y)
+                    y = steps[1].next(above, y)
+                    y = steps[2].next(below, y)
+                    y = steps[3].next(below, y)
+                    sum += y * y
+                    at += 1
+                }
+                for i in 0..8 { sums[i] += sum.lane(i).to_f64() }
+            }
+            for k in first..std.num.min(first + 8, BANDS) {
+                if 31.25 * (1u64 << k).to_f32() < rate * 0.45 { out[t][k] = dsp.decibels((sums[k - first] / std.num.max(at - from, 1).to_f64()).sqrt().to_f32()) }
+            }
+        }
+    }
+    out
+}
+/// How far the sides are below the middle.
+priv fn narrow(s: Sound) -> f32 {
+    let (middle, side) = (0.0f64, 0.0f64)
+    for i in 0..s.frames() {
+        let (l, r) = (s.samples[i * 2].to_f64(), s.samples[i * 2 + 1].to_f64())
+        middle += (l + r) * (l + r)
+        side += (l - r) * (l - r)
+    }
+    dsp.decibels((middle / side.max(middle * 1.0e-9).max(1.0e-12)).sqrt().to_f32())
+}
+
+priv const LONG: u64 = 32_768
+/// An overtone: where it is, how loud, and how many decibels it falls in a second.
+@derive(Copy)
+priv struct Partial { hz: f32, db: f32, falls: f32 }
+
+/// The first ten overtones of a note, each looked for where the two before it say, so that stiff strings are followed too.
+priv fn partials(xs: [f32], rate: f32, key: u8) -> Vec<Option<Partial>> {
+    let skip = (rate * 0.03).to_u64()
+    let out: Vec<Option<Partial>> = []
+    if xs.len() < skip + LONG { return out }
+    // Half a second apart, or less for a short note.
+    let gap = std.num.min(xs.len() - skip - LONG, (rate * 0.5).to_u64())
+    let (early, late) = (spectrum(xs[skip..skip + LONG]), spectrum(xs[skip + gap..skip + gap + LONG]))
+    let step = rate / LONG.to_f32()
+    let base = dsp.note_hz(key.to_f32())
+    let (before, last) = (0.0f32, 0.0f32)
+    let top: f32 = -200.0
+    for k in 0..10u64 {
+        let hz = if k == 0 { base } else if k == 1 { last * 2.0 } else { 2.0 * last - before }
+        let reach = if k == 0 { 0.045 } else { 0.2 }
+        let (from, to) = (((hz - reach * base) / step).to_u64(), ((hz + reach * base) / step).to_u64() + 1)
+        if to + 2 >= early.len() || hz > rate * 0.45 { break }
+        let at = std.num.max(from, 2)
+        for i in at..=to { if early[i] > early[at] { at = i } }
+        let (a, c) = (early[at - 1], early[at + 1])
+        let off = if a + c - 2.0 * early[at] < 0.0 { (0.5 * (a - c) / (a - 2.0 * early[at] + c)).clamp(-0.5, 0.5) } else { 0.0 }
+        let found = (at.to_f32() + off) * step
+        top = top.max(early[at])
+        let there = early[at] > top - DEEP && early[at] > a && early[at] >= c
+        let then: f32 = -200.0
+        for i in at - 2..=at + 2 { then = then.max(late[i]) }
+        let falls = if gap * 10 > rate.to_u64() { (early[at] - then) * rate / gap.to_f32() } else { 0.0 }
+        out.push(if there { .Some(Partial { hz: found, db: early[at] - 0.25 * (a - c) * off, falls }) } else { .None })
+        before = last
+        last = if there { found } else { hz }
+    }
+    out
+}
+priv fn spectrum(xs: [f32]) -> Vec<f32> {
+    let (fft, bins) = (dsp.RealFft.new(LONG), dsp.Bins.new(LONG))
+    let windowed: Vec<f32> = [xs[i] * (0.5 - 0.5 * dsp.sine((0.25 + i.to_f32() / LONG.to_f32()) % 1.0)) for i in 0..LONG]
+    fft.forward(windowed, mut bins)
+    [dsp.decibels(bins.size(k) * 4.0 / LONG.to_f32()) for k in 0..=LONG / 2]
+}
+priv fn overtones(a: [f32], b: [f32], rate: f32, key: u8) -> Vec<str> {
+    let (mine, theirs) = (partials(a, rate, key), partials(b, rate, key))
+    if mine.is_empty() || theirs.is_empty() { return [] }
+    let (x, y) = (loudest(mine), loudest(theirs))
+    let out: Vec<str> = ["  overtones of ${vst.note_name(key)}, yours and the recording's, in dB below each one's loudest and how much they fall in a second:"]
+    for k in 0..std.num.min(mine.len(), theirs.len()) {
+        if mine[k] is .None && theirs[k] is .None { continue }
+        let cents: str = if mine[k] is .Some(m) && theirs[k] is .Some(t) { "${signed(1200.0 * dsp.log2(m.hz / t.hz), 0)} cents" } else { "" }
+        out.push("  ${right("${k + 1}", 4)}  ${told(mine[k], x)}  |${told(theirs[k], y)}  ${right(cents, 11)}")
+    }
+    out
+}
+priv fn loudest(ps: Vec<Option<Partial>>) -> f32 { let top: f32 = -200.0; for p in ps { if p is .Some(p) { top = top.max(p.db) } }; top }
+priv fn told(p: Option<Partial>, top: f32) -> str {
+    let .Some(p) = p else { return right("not there", 32) }
+    "${right(vst.fixed(p.hz.to_f64(), 1), 8)} Hz ${right(vst.fixed((p.db - top).to_f64(), 1), 6)} dB ${right(vst.fixed(p.falls.to_f64(), 0), 4)} dB/s"
+}
+
+/// One second of a decaying note with its octave, for the tests.
+priv fn plucked(hz: f32, second: f32, late: u64) -> Sound {
+    let xs: Vec<f32> = [0.0 for _ in 0..late]
+    for i in 0..72_000 {
+        let t = i.to_f32() / 48_000.0
+        xs.push(0.3 * (-2.0 * t).exp() * (dsp.sine((hz * t) % 1.0) + second * dsp.sine((2.0 * hz * t) % 1.0)))
+    }
+    Sound { rate: 48_000, channels: 1, samples: move xs }
+}
+test "alike is what sounds alike" {
+    let (it, later) = (plucked(220.0, 0.5, 0), plucked(220.0, 0.5, 9000))
+    assert alike(it, later, .None).apart < 0.1
+    let quiet = Sound { rate: 48_000, channels: 1, samples: [x * 0.1 for x in it.samples] }
+    let same = alike(quiet, it, .Some(57))
+    assert same.apart < 0.1 && same.lines[0].contains("20.0 dB quieter")
+    let dull = alike(plucked(220.0, 0.05, 0), it, .Some(57))
+    assert dull.apart > 1.5 && dull.apart > alike(plucked(220.0, 0.25, 0), it, .None).apart
+    // It falls by 17.4 dB a second, and its octave is 26 dB down instead of 6.
+    let second = for l in dull.lines { if l.starts_with("     2  ") { break l.clone() } } else { "" }
+    assert second.contains("440.0 Hz  -25.9 dB   17 dB/s") && second.contains("440.0 Hz   -5.9 dB   17 dB/s")
+}

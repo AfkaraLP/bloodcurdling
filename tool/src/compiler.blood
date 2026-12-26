@@ -71,16 +71,18 @@ pub fn Desk.blood_with(d: Desk, args: Vec<str>, cwd: str, options: str) -> Ran n
 }
 
 /// The framework's `how_built.blood` for a copy. `Fuzzed` keeps what is built in the one that fuzzes until the long run is done.
-priv fn how_built(kind: Copied) -> str {
+priv fn how_built(kind: Copied, numbers: Vec<Number>) -> str {
     let yes = kind == .Fuzz
-    "/// Written by the tool that `mise run` runs.\nnamespace vst\n\npub const PLAY: bool = $yes\npub const LONG_RUN: bool = $yes\n"
+    "/// Written by the tool that `mise run` runs.\nnamespace vst\n\npub const PLAY: bool = $yes\npub const LONG_RUN: bool = $yes\n${table(numbers)}"
 }
 /// Copies what changed, and removes what's gone, so the compiler only redoes what it has to. Returns whether anything did.
-priv fn copy_tree(from: str, to: str, told: str) -> bool needs { std.sys.Fs } fails { Stop } {
+priv fn copy_tree(from: str, to: str, told: str, numbers: Vec<Number>) -> bool needs { std.sys.Fs } fails { Stop } {
     let changed = false
     let keep: Set<str> = []
     for f in files_below(from) {
-        let bytes = if f == "src/how_built.blood" && from.ends_with("/vst") { std.bytes.of_str(told) } else { read_bytes("$from/$f")? }
+        let bytes = if f == "src/how_built.blood" && from.ends_with("/vst") { std.bytes.of_str(told) }
+            else if !numbers.is_empty() && f.ends_with(".blood") { std.bytes.of_str(tabled(read("$from/$f")?, leaf(from), numbers)) }
+            else { read_bytes("$from/$f")? }
         if !exists("$to/$f") || read_bytes("$to/$f")? != bytes { write_bytes("$to/$f", bytes)?; changed = true }
         let _ = keep.insert(f.clone())
     }
@@ -104,7 +106,9 @@ pub fn Desk.refresh(d: Desk, at: str, name: str, kind: Copied) needs { std.sys.F
         for m in find_all(r#"Dep \{ name: "([\w.-]+)""#, read("${d.work}/$home/package.blood")?) { want.push(m.groups[1].clone()) }
     }
     let changed = false
-    for (home, from) in copied { if copy_tree(from, "$at/$home", how_built(kind))? { changed = true } }
+    let numbers: Vec<Number> = if kind == .Draft { d.numbers(at, name)? } else { [] }
+    let told = how_built(kind, numbers)
+    for (home, from) in copied { if copy_tree(from, "$at/$home", told, if home == d.home(name) { numbers.clone() } else { [] })? { changed = true } }
     // One that moved to the other folder would be there twice.
     for h in HOMES { for there in folders("$at/$h") {
         if !copied.any({ c => c.0 == "$h/$there" }) { let _ = try std.sys.Fs.remove_tree("$at/$h/$there"); changed = true }
