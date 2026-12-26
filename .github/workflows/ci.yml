@@ -7,6 +7,8 @@ on:
     branches: [main]
     paths: &differs
       - "surface/**"
+      - "gpu/**"
+      - "package.lock"
       - "vst/src/vst3/**"
       - "vst/src/editor.blood"
       - "vst/package.blood"
@@ -57,7 +59,7 @@ jobs:
       - name: A screen, on Linux
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -q && sudo apt-get install -qy xvfb libx11-6 libxcomposite1 libxcb1
+          sudo apt-get update -q && sudo apt-get install -qy xvfb libx11-6 libxcomposite1 libxcb1 mesa-vulkan-drivers
           Xvfb :99 -screen 0 1280x1024x24 +extension Composite &
           echo DISPLAY=:99 >> "$GITHUB_ENV"
       # Saved right away, so that a run that fails later doesn't build it again.
@@ -69,10 +71,17 @@ jobs:
       - uses: actions/cache/save@v4
         if: steps.validator.outputs.cache-hit != 'true'
         with: { path: .cache/validator/bin, key: "validator-${{ matrix.os }}-${{ hashFiles('scripts/vst3sdk.version') }}" }
-      - run: mise run new my_synth instrument && mise run new my_effect
+      - run: mise run new my_synth instrument && mise run new my_effect effect gpu
       - run: mise run validate
         if: "!cancelled() && steps.ready.outcome == 'success'"
       - run: mise run test
+        if: "!cancelled() && steps.ready.outcome == 'success'"
+      # It would look the same without.
+      - name: The graphics card draws, or what plays one here
+        run: |
+          mise x python@3.14.11 -- python scripts/host.py build/MyEffect.vst3 --window build/MyEffect.png 2>&1 | tee said.txt
+          if grep -q "processor draws" said.txt; then exit 1; fi
+        env: { PYTHONUTF8: "1" }
         if: "!cancelled() && steps.ready.outcome == 'success'"
       # Writes into a compiled program, which each system has its own rules for.
       - run: |
@@ -85,7 +94,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: "!cancelled()"
         with: { name: "windows-of-the-plugins-${{ matrix.os }}", path: "build/*.png", retention-days: 7 }
-      - run: mise run export beep xy_filter
+      - run: mise run export beep ectoplasm
         if: "!cancelled() && steps.ready.outcome == 'success'"
       - uses: actions/upload-artifact@v4
         if: "!cancelled()"
@@ -110,7 +119,7 @@ jobs:
       - name: A screen, on Linux
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -q && sudo apt-get install -qy xvfb libx11-6 libxcomposite1 libxcb1
+          sudo apt-get update -q && sudo apt-get install -qy xvfb libx11-6 libxcomposite1 libxcb1 mesa-vulkan-drivers
           Xvfb :99 -screen 0 1280x1024x24 +extension Composite &
           echo DISPLAY=:99 >> "$GITHUB_ENV"
       - run: |
@@ -120,7 +129,9 @@ jobs:
             echo "== $plugin"
             "$validator" "$plugin" > said.txt 2>&1 || { bad=1; grep -i "failed\|error" said.txt || tail -20 said.txt; }
             grep "^Result" said.txt || bad=1
-            python scripts/host.py "$plugin" --window "${plugin%.vst3}.png" || bad=1
+            python scripts/host.py "$plugin" --window "${plugin%.vst3}.png" > said.txt 2>&1 || bad=1
+            cat said.txt
+            if grep -q "processor draws" said.txt; then bad=1; fi
             played=$((played + 1))
           done
           [ $bad = 0 ] && [ $played = 6 ]
