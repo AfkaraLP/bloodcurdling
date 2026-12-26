@@ -1,4 +1,13 @@
-/// A look: a struct that is a program for the graphics card.
+/// Looks: programs for the graphics card. See [[Look]].
+namespace gpu
+
+pub struct LookAttrs {
+    /// `fn shade(uv: vec2f, px: vec2f) -> vec4f`, and whatever it calls. `uv` goes from 0 to 1 and `px` counts pixels, both
+    /// from the top left. It returns red, green, blue and how much of them. `frame` has `resolution`, `time`, `dpr` and
+    /// `pointer`.
+    pub wgsl: str = ""
+}
+/// A struct that is a program for the graphics card.
 ///
 /// ```blood
 /// @derive(Copy, gpu.Look)
@@ -15,16 +24,36 @@
 ///
 /// The compiler reads the program too, and refuses one that names a field that isn't there. `mise run look` and `check`
 /// have the graphics card read it, which finds whatever else is wrong. All the loops of a pixel together end after 256
-/// turns. There are no arrays, matrices or structs of its own in one, but it can call `hash12`, `vnoise`, `gnoise`, `fbm`, `rot2`, `mix_oklab`,
-/// `palette`, `grain`, `sd_round_box` and the others in [[HELPERS]].
-namespace gpu
-
-pub struct LookAttrs {
-    /// `fn shade(uv: vec2f, px: vec2f) -> vec4f`, and whatever it calls. `uv` goes from 0 to 1 and `px` counts pixels, both
-    /// from the top left. It returns red, green, blue and how much of them. `frame` has `resolution`, `time`, `dpr` and
-    /// `pointer`.
-    pub wgsl: str = ""
-}
+/// turns. A program has no arrays, matrices or structs of its own, but besides WGSL's functions, `PI` and `TAU` there are:
+///
+/// ```wgsl
+/// hash12(p: vec2f) -> f32
+/// hash22(p: vec2f) -> vec2f
+/// hash32(p: vec2f) -> vec3f
+/// hash11(x: f32) -> f32
+/// hash13(p: vec3f) -> f32
+/// hash33(p: vec3f) -> vec3f
+/// vnoise(p: vec2f) -> f32
+/// gnoise(p: vec2f) -> f32
+/// gnoise3(p: vec3f) -> f32
+/// fbm(p0: vec2f, octaves: i32) -> f32
+/// rot2(p: vec2f, a: f32) -> vec2f
+/// aspect_uv(px: vec2f) -> vec2f
+/// srgb_to_linear(c: vec3f) -> vec3f
+/// linear_to_srgb(c: vec3f) -> vec3f
+/// linear_to_oklab(c: vec3f) -> vec3f
+/// oklab_to_linear(c: vec3f) -> vec3f
+/// srgb_to_oklab(c: vec3f) -> vec3f
+/// oklab_to_srgb(c: vec3f) -> vec3f
+/// mix_oklab(a: vec3f, b: vec3f, t: f32) -> vec3f
+/// palette(t: f32, a: vec3f, b: vec3f, c: vec3f, d: vec3f) -> vec3f
+/// luma(c: vec3f) -> f32
+/// ign(px: vec2f) -> f32
+/// bayer4(px: vec2f) -> f32
+/// bayer8(px: vec2f) -> f32
+/// grain(px: vec2f, amount: f32) -> f32
+/// sd_round_box(p: vec2f, b: vec2f, r: f32) -> f32
+/// ```
 @deriver(gpu.derive_look, attrs: gpu.LookAttrs, uses: [gpu.internal.row, gpu.internal.one, gpu.internal.two, gpu.internal.four, gpu.internal.gap, gpu.internal.join])
 pub trait Look {
     /// The program, with the struct it reads.

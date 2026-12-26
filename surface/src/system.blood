@@ -14,6 +14,10 @@ pub extern service System {
     @target(os: "linux", os: "macos") fn readdir(folder: u64) -> u64 = "readdir"
     @target(os: "linux", os: "macos") fn closedir(folder: u64) -> i32 = "closedir"
 
+    @target(os: "linux", os: "macos") fn time(which: i32, mut out: Moment) -> i32 = "clock_gettime"
+    @target(os: "windows") fn win_time(mut ticks: i64) -> i32 = "QueryPerformanceCounter"
+    @target(os: "windows") fn win_time_rate(mut ticks: i64) -> i32 = "QueryPerformanceFrequency"
+
     // The X server, through libxcb. Every function is called by the address [[load_xcb]] found for it.
     @target(os: "linux") fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
     @target(os: "linux") fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
@@ -137,3 +141,6 @@ pub struct WinClass { size: u32, style: u32, proc: u64, extra: i32, window_extra
 pub struct BitmapInfo { size: u32, width: i32, height: i32, planes: u16, bits: u16, packing: u32, bytes: u32, x_density: i32, y_density: i32, used: u32, important: u32, colors: u32 }
 @repr(C) @derive(Copy) pub struct TrackMouse { size: u32, flags: u32, window: u64, hover: u32, pad: u32 }
 @repr(C) @derive(Copy) pub struct WinPoint { x: i32, y: i32 }
+
+/// `struct timespec`.
+@repr(C) @derive(Copy) pub struct Moment { seconds: i64, billionths: i64 }

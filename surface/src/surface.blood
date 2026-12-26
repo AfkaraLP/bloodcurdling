@@ -72,6 +72,19 @@ pub fn Surface.open(parent: vst.Parent, width: u32, height: u32) -> Option<Surfa
     s.follow_screen()
     .Some(move s)
 }
+/// What a clock that only goes forward says, to see how long something took.
+pub fn milliseconds() -> f64 needs { System } {
+    if std.os.target() is .Windows {
+        let (now, rate): (i64, i64) = (0, 1)
+        let _ = System.win_time(mut now)
+        let _ = System.win_time_rate(mut rate)
+        return now.to_f64() * 1000.0 / rate.to_f64()
+    }
+    let t = Moment { seconds: 0, billionths: 0 }
+    // CLOCK_MONOTONIC.
+    let _ = System.time(if std.os.target() is .MacOs { 6 } else { 1 }, mut t)
+    t.seconds.to_f64() * 1000.0 + t.billionths.to_f64() / 1_000_000.0
+}
 pub fn Surface.width(s: Surface) -> u64 { s.width }
 pub fn Surface.height(s: Surface) -> u64 { s.height }
 

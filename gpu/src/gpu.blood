@@ -11,7 +11,7 @@
 /// Without a graphics card the processor draws it all, except for the programs. See [[paints]].
 namespace gpu
 
-priv struct Window<P> { inner: panel.Window<P>, renderer: Option<Renderer> }
+priv struct Window<P> { inner: panel.Window<P>, renderer: Option<Renderer>, unseen: bool, slow: u64 }
 
 /// Answers an editor's [[vst.Ask]] with the panel `P`, as `panel.answer` does.
 pub fn answer<P: panel.Panel + std.Storable>(ask: vst.Ask) -> u64 needs { Wgpu, surface.System, std.Unsafe } {
@@ -19,7 +19,7 @@ pub fn answer<P: panel.Panel + std.Storable>(ask: vst.Ask) -> u64 needs { Wgpu, 
         .Open { parent, link, width, height } => {
             let .Some(inner) = move panel.Window.open<P>(parent, link, width, height) else { return 0 }
             let renderer = Renderer.open(mut inner.surface)
-            let w = Window<P> { inner: move inner, renderer: move renderer }
+            let w = Window<P> { inner: move inner, renderer: move renderer, unseen: true, slow: 0 }
             w.tick()
             std.hot.box_new<Box<Window<P>>>(Box.new(move w))
         }
@@ -46,11 +46,16 @@ priv fn on<P: panel.Panel + std.Storable>(view: u64, step: Step) needs { Wgpu, s
 }
 priv fn Window.tick<P: panel.Panel>(mut w: Window<P>) needs { Wgpu, surface.System, std.Unsafe } {
     let .Some(r) = std.mem.replace(mut w.renderer, .None) else { w.inner.tick(); return }
-    // Drawing for a window that can't be seen would hold the host up on a Mac.
-    if !w.inner.surface.is_visible() { w.renderer = .Some(move r); return }
-    if w.inner.turn(true) || w.inner.surface.is_exposed() {
+    let begun = surface.milliseconds()
+    if w.inner.turn(true) || w.inner.surface.is_exposed() { w.unseen = true }
+    // Drawing for a window that can't be seen would hold the host up on a Mac. It's shown when it can be.
+    if w.unseen && w.inner.surface.is_visible() {
         if !r.show(w.inner.ui.canvas) { r.close(); w.inner.tick(); return }
+        w.unseen = false
         w.inner.surface.was_shown()
+        // The first one also gets the programs ready.
+        w.slow = if w.inner.took(begun) > 40.0 { w.slow + 1 } else { 0 }
+        if w.slow > 3 && r.is_processor() { r.close(); say_slow(); w.inner.tick(); return }
     }
     w.renderer = .Some(move r)
 }

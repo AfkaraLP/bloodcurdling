@@ -17,6 +17,8 @@ pub struct Window<P> {
     priv marked: u64
     /// Which of the sounds' versions is shown.
     priv heard: u64
+    /// Until when nothing is drawn that only moves by itself. See [[Window.took]].
+    priv rests: f64
 }
 
 /// Answers an editor's [[vst.Ask]] with the panel `P`.
@@ -58,14 +60,23 @@ pub fn Window.open<P: Panel>(parent: vst.Parent, link: vst.Link, width: u32, hei
     let .Some(s) = move surface.Surface.open(parent, width, height) else { return .None }
     let specs = [link.spec_at(i) for i in 0..link.count()]
     let ui = Ui.new(specs, Panel.size<P>(), s.width(), s.height())
-    let w = Window<P> { surface: move s, link, face: Panel.new<P>(), ui, version: std.u64.MAX, marked: link.marks_since(std.u64.MAX).1, heard: std.u64.MAX, dirty: true, stale: false, since: 0 }
+    let w = Window<P> { surface: move s, link, face: Panel.new<P>(), ui, version: std.u64.MAX, marked: link.marks_since(std.u64.MAX).1, heard: std.u64.MAX, dirty: true, stale: false, since: 0, rests: 0.0 }
     w.ui.sync_presets(link.presets(), link.preset())
     .Some(move w)
 }
 
 /// Handles what the user did, and shows it if anything changed.
 pub fn Window.tick<P: Panel>(mut w: Window<P>) needs { surface.System } {
-    if w.turn(false) || w.surface.is_exposed() { w.surface.show(w.ui.canvas.pixels.view_of()) }
+    let begun = surface.milliseconds()
+    if w.turn(false) || w.surface.is_exposed() { w.surface.show(w.ui.canvas.pixels.view_of()); let _ = w.took(begun) }
+}
+/// Notes how long a drawing took that began at `begun`, and returns it in milliseconds. After one that took longer than the
+/// next can wait, the host gets time for its own. On Windows it would never see the end of its messages otherwise, as the
+/// next beat is always there already.
+pub fn Window.took<P>(mut w: Window<P>, begun: f64) -> f64 needs { surface.System } {
+    let now = surface.milliseconds()
+    if now - begun > 16.0 { w.rests = now + ((now - begun) / 2.0).max(20.0) }
+    now - begun
 }
 /// Handles what the user did and draws if anything changed, in shapes or in pixels. Returns whether it drew.
 pub fn Window.turn<P: Panel>(mut w: Window<P>, shapes: bool) -> bool needs { surface.System } {
@@ -77,7 +88,7 @@ pub fn Window.turn<P: Panel>(mut w: Window<P>, shapes: bool) -> bool needs { sur
     loop {
         let more = w.read_events()
         if w.ui.fit(w.surface.width(), w.surface.height(), shapes) { w.dirty = true }
-        if w.dirty || ((w.stale || w.ui.is_moving()) && w.since >= w.ui.pace()) {
+        if w.dirty || ((w.stale || w.ui.is_moving()) && w.since >= w.ui.pace() && surface.milliseconds() >= w.rests) {
             w.dirty = false
             w.stale = false
             w.since = 0

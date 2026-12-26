@@ -26,13 +26,13 @@ priv fn shapes_have_cases() -> bool {
 }
 priv const SHAPES_HAVE_CASES: Fact = Fact(shapes_have_cases())
 
-/// A struct's fields are where WGSL looks for them: two at an even place, four at every fourth, and all of them a multiple
-/// of four.
+/// A struct's fields are where WGSL looks for them: two at an even place, four and arrays at every fourth, and all of
+/// them a multiple of four.
 @derive(Copy, Look)
-@Look(wgsl: r"fn shade(uv: vec2f, px: vec2f) -> vec4f { return params.c * params.a + vec4f(params.b, params.d, 0.0); }")
-priv struct Laid { a: f32, b: panel.Point, c: panel.Color, d: f32 }
+@Look(wgsl: r"fn shade(uv: vec2f, px: vec2f) -> vec4f { return params.c * params.a + vec4f(params.b, params.d, e(4)); }")
+priv struct Laid { a: f32, b: panel.Point, c: panel.Color, d: f32, e: [f32; 5] }
 priv fn fields_are_in_place() -> bool {
-    let xs = Look.numbers(Laid { a: 1.0, b: panel.Point { x: 2.0, y: 3.0 }, c: panel.hex(0xFF0000).fade(0.5), d: 4.0 })
-    xs == [1.0, 0.0, 2.0, 3.0, 1.0, 0.0, 0.0, 0.5, 4.0, 0.0, 0.0, 0.0]
+    let xs = Look.numbers(Laid { a: 1.0, b: panel.Point { x: 2.0, y: 3.0 }, c: panel.hex(0xFF0000).fade(0.5), d: 4.0, e: [5.0, 6.0, 7.0, 8.0, 9.0] })
+    xs == [1.0, 0.0, 2.0, 3.0, 1.0, 0.0, 0.0, 0.5, 4.0, 0.0, 0.0, 0.0, 5.0, 6.0, 7.0, 8.0, 9.0, 0.0, 0.0, 0.0]
 }
 priv const FIELDS_ARE_IN_PLACE: Fact = Fact(fields_are_in_place())

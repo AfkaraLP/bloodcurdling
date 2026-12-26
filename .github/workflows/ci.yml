@@ -60,7 +60,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q && sudo apt-get install -qy xvfb libx11-6 libxcomposite1 libxcb1 mesa-vulkan-drivers
-          Xvfb :99 -screen 0 1280x1024x24 +extension Composite &
+          Xvfb :99 -screen 0 1280x1024x24 +extension Composite -noreset &
           echo DISPLAY=:99 >> "$GITHUB_ENV"
       # Saved right away, so that a run that fails later doesn't build it again.
       - id: validator
@@ -120,7 +120,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q && sudo apt-get install -qy xvfb libx11-6 libxcomposite1 libxcb1 mesa-vulkan-drivers
-          Xvfb :99 -screen 0 1280x1024x24 +extension Composite &
+          Xvfb :99 -screen 0 1280x1024x24 +extension Composite -noreset &
           echo DISPLAY=:99 >> "$GITHUB_ENV"
       - run: |
           validator=$(find .cache/validator/bin -name validator -o -name validator.exe | head -1)

@@ -54,14 +54,12 @@ priv fn say_words(t: Text) needs { Wgpu } {
     say_bytes(words[0..n])
 }
 /// Which graphics card draws, and through what.
-priv fn say_who(f: Lib, adapter: Adapter) needs { Wgpu } {
-    let who = Info {}
-    let _ = Wgpu.info(f.info, adapter, mut who)
+priv fn say_who(who: Info) needs { Wgpu } {
     say("gpu: ")
     say_words(who.device)
     say(" draws, through ${match who.through { 4 => "Direct3D 12", 5 => "Metal", 6 => "Vulkan", _ => "OpenGL" }}${if who.kind == 3 { ", which is the processor" } else { "" }}\n")
-    Wgpu.free_info(f.free_info, move who)
 }
+fn say_slow() needs { Wgpu } { say("gpu: the processor is too slow at playing a graphics card, so it draws without shaders\n") }
 priv fn say(text: str) needs { Wgpu } { say_bytes(std.bytes.of_str(text)) }
 priv fn say_bytes(b: [u8]) needs { Wgpu } {
     if std.os.target() is .Windows { let _ = Wgpu.win_say(2, b, b.len().to_u32()) } else { let _ = Wgpu.say(2, b, std.ffi.CSize.from_u64(b.len())) }
@@ -100,7 +98,10 @@ pub struct Renderer {
     priv group: Group
     priv shots: Vec<Shot>
     priv loaded: Vec<Loaded>
+    priv processor: bool
 }
+/// Whether what draws isn't a graphics card, but the processor playing one.
+pub fn Renderer.is_processor(r: Renderer) -> bool { r.processor }
 
 /// Gets a graphics card ready to draw on `s`. `.None` if there is none, or no wgpu.
 pub fn Renderer.open(mut s: surface.Surface) -> Option<Renderer> needs { Wgpu, surface.System, std.Unsafe } {
@@ -160,7 +161,10 @@ priv fn Renderer.through(f: Lib, ways: u64, on: Option<surface.Native>, says: bo
     let alpha: u32 = if can.alphas > 0 { peek<u32>(can.alpha_list) } else { 0 }
     if shown.raw != 0 { Wgpu.free_capabilities(f.free_capabilities, move can) }
 
-    if says { say_who(f, adapter) }
+    let who = Info {}
+    let _ = Wgpu.info(f.info, adapter, mut who)
+    if says { say_who(who) }
+    Wgpu.free_info(f.free_info, move who)
     let queue = Wgpu.queue_of(f.queue_of, device)
     let module = compile(f, desk, device, SHAPES)
     let sampler = Wgpu.create_sampler(f.create_sampler, device, SamplerOptions {})
@@ -168,7 +172,7 @@ priv fn Renderer.through(f: Lib, ways: u64, on: Option<surface.Native>, says: bo
     let r = Renderer {
         f, desk, instance, adapter, device, queue, shown, format, mode, alpha, width: 0, height: 0, module, sampler
         shapes_line: pipeline(f, desk, device, module, "corner", "shape", format), pictures_line: pipeline(f, desk, device, module, "corner", "pictured", format)
-        field: none, screen: none, shapes: none, numbers: none, group: Group { raw: 0 }, shots: [], loaded: []
+        field: none, screen: none, shapes: none, numbers: none, group: Group { raw: 0 }, shots: [], loaded: [], processor: who.kind == 3
     }
     let letters = panel.font_field()
     while letters.len() % 4 != 0 { letters.push(0) }
