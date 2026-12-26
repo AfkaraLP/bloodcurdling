@@ -21,7 +21,7 @@ Package {
             "addSubview:", "removeFromSuperview", "setFrame:", "setLayer:", "setWantsLayer:", "layer", "setContents:", "window", "mainScreen"
             "backingScaleFactor", "makeFirstResponder:", "begin", "commit", "setDisableActions:", "initWithRect:options:owner:userInfo:"
             "addTrackingArea:", "locationInWindow", "convertPoint:fromView:", "modifierFlags", "scrollingDeltaY", "hasPreciseScrollingDeltas"
-            "characters", "UTF8String", "keyCode"
+            "characters", "UTF8String", "keyCode", "occlusionState"
         ]
         windows: Link { libs: ["user32", "gdi32"] }
         macos: Link { frameworks: ["AppKit", "QuartzCore", "CoreGraphics", "CoreFoundation"] }

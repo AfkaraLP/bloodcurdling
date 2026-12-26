@@ -101,6 +101,7 @@ pub extern service System {
     @target(os: "macos") @objc("mainScreen") fn main_screen(class: Obj) -> Option<Obj>
     @target(os: "macos") @objc("backingScaleFactor") fn scale_of(window_or_screen: Obj) -> f64
     @target(os: "macos") @objc("makeFirstResponder:") fn window_keys_to(window: Obj, view: u64) -> bool
+    @target(os: "macos") @objc("occlusionState") fn window_occlusion(window: Obj) -> u64
     @target(os: "macos") @objc("layer") fn new_layer(class: Obj) -> Option<Obj>
     @target(os: "macos") @objc("setContents:") fn layer_show(layer: Obj, image: u64)
     @target(os: "macos") @objc("begin") fn begin(class: Obj)

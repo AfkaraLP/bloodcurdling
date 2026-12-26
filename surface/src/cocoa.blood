@@ -65,6 +65,28 @@ priv fn mac_scale(h: Handles) -> f64 needs { System } {
     scale
 }
 
+/// Gives the view a layer that Metal draws on, or the one for pictures back.
+fn mac_metal(mut h: Handles) -> bool needs { System } {
+    if h.metal { return true }
+    let .Some(class) = System.mac_find_class(c"CAMetalLayer") else { return false }
+    let .Some(layer) = System.new_layer(class) else { return false }
+    System.view_set_layer(Obj { raw: h.window }, layer)
+    h.layer = layer.raw
+    h.metal = true
+    true
+}
+fn mac_plain(mut h: Handles) needs { System } {
+    if !h.metal { return }
+    let .Some(layer) = System.new_layer(System.ca_layer()) else { return }
+    System.view_set_layer(Obj { raw: h.window }, layer)
+    h.layer = layer.raw
+    h.metal = false
+}
+fn mac_visible(h: Handles) -> bool needs { System } {
+    // NSWindowOcclusionStateVisible.
+    if System.view_window(Obj { raw: h.window }) is .Some(window) { System.window_occlusion(window) & 2 != 0 } else { false }
+}
+
 priv fn mac_show(h: Handles, pixels: [u32], width: u64, height: u64) needs { System } {
     // The layer reads its picture whenever the screen needs it, so it gets a copy of its own.
     let data = System.cf_data(0, pixels, (width * height * 4).to_i64())

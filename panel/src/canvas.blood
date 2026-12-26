@@ -14,6 +14,8 @@ pub fn hex(rgb: u32) -> Color {
 }
 /// The same color, `alpha` times as strong.
 pub fn Color.fade(c: Color, alpha: f32) -> Color { Color { alpha: c.alpha * alpha, ..c } }
+/// Its red, green, blue and alpha, from 0 to 1.
+pub fn Color.parts(c: Color) -> [f32; 4] { [c.red / 255.0, c.green / 255.0, c.blue / 255.0, c.alpha] }
 /// Between two colors: 0 is `a` and 1 is `b`.
 pub fn Color.mix(a: Color, b: Color, t: f32) -> Color {
     Color {
@@ -78,8 +80,10 @@ pub fn Rect.middle(r: Rect, width: f32, height: f32) -> Rect {
 pub fn Rect.center(r: Rect) -> Point { Point { x: r.x + r.width / 2.0, y: r.y + r.height / 2.0 } }
 pub fn Rect.contains(r: Rect, p: Point) -> bool { p.x >= r.x && p.y >= r.y && p.x < r.x + r.width && p.y < r.y + r.height }
 
-/// Pixels, as `0x00RRGGBB`, row by row.
+/// What everything is drawn on.
 pub struct Canvas {
+    /// As `0x00RRGGBB`, row by row. None at all if a graphics card does the painting, as in a window of the `gpu`
+    /// package: use [[Canvas.image]] and [[Canvas.paste]], which work on both.
     pub pixels: Vec<u32>
     pub width: u64
     pub height: u64
@@ -90,17 +94,66 @@ pub struct Canvas {
     priv top: f32
     /// The pixels that can be drawn on.
     priv open: Span
+    /// Shapes go here instead of into `pixels` if it's `noted`.
+    priv tape: Tape
+    priv noted: bool
+    /// Nobody will see this frame, so programs aren't worth running by hand.
+    rushed: bool
 }
 
 /// A canvas of `width` by `height` pixels that shows a drawing of `size` points, as large as fits.
 pub fn Canvas.new(width: u64, height: u64, size: Size) -> Canvas {
-    let scale = (width.to_f32() / size.width.to_f32()).min(height.to_f32() / size.height.to_f32()).max(0.01)
+    let scale = scale_for(width, height, size)
     Canvas {
         pixels: Vec.filled(width * height, 0), width, height, scale
         left: (width.to_f32() - size.width.to_f32() * scale) / 2.0
         top: (height.to_f32() - size.height.to_f32() * scale) / 2.0
-        open: Span { x0: 0, x1: width, y0: 0, y1: height }
+        open: Span { x0: 0, x1: width, y0: 0, y1: height }, tape: Tape.blank(), noted: false, rushed: false
     }
+}
+/// The same, for something else to paint: it only notes what is drawn, on its [[Canvas.tape]].
+pub fn Canvas.noting(width: u64, height: u64, size: Size) -> Canvas {
+    let c = Canvas.new(0, 0, size)
+    let scale = scale_for(width, height, size)
+    Canvas {
+        width, height, scale, noted: true, open: Span { x0: 0, x1: width, y0: 0, y1: height }
+        left: (width.to_f32() - size.width.to_f32() * scale) / 2.0, top: (height.to_f32() - size.height.to_f32() * scale) / 2.0, ..c
+    }
+}
+priv fn scale_for(width: u64, height: u64, size: Size) -> f32 { (width.to_f32() / size.width.to_f32()).min(height.to_f32() / size.height.to_f32()).max(0.01) }
+/// Whether it notes shapes down and has no pixels.
+pub fn Canvas.is_noting(c: Canvas) -> bool { c.noted }
+/// What was drawn since the last [[Canvas.clear]], if it [[Canvas.is_noting]].
+pub fn Canvas.tape(c: Canvas) -> view Tape from { c } { c.tape }
+/// Adds a shape to the tape. Returns false if there is none, and pixels are to be painted.
+priv fn Canvas.note(mut c: Canvas, kind: Kind, s: Span, color: Color, a: Four, b: Four) -> bool {
+    if !c.noted { return false }
+    if !s.is_empty() && color.alpha > 0.0 { c.tape.add(Shape { within: s.four(), ink: four_of(color), a, b, kind: kind.code() }) }
+    true
+}
+/// Takes over the whole picture of another canvas of the same size: for a background that is a lot to draw, kept in the
+/// panel's struct.
+///
+/// ```blood
+/// if !face.back.is_like(ui.canvas) { face.back = ui.canvas.another(); scenery(mut face.back) }
+/// ui.canvas.paste(face.back)
+/// ```
+pub fn Canvas.paste(mut c: Canvas, from: Canvas) requires from.is_like(c) {
+    if !c.noted { for i in 0..c.pixels.len() { c.pixels[i] = from.pixels[i] }; return }
+    if from.noted { c.tape = from.tape.clone_of(); return }
+    c.tape.wipe(Four { w: 1.0 })
+    c.tape.pictures.push(Picture { pixels: from.pixels.clone(), width: from.width, height: from.height })
+    let all = Span { x0: 0, x1: c.width, y0: 0, y1: c.height }
+    c.tape.shapes.push(Shape { within: all.four(), ink: Four { w: 1.0 }, a: all.four(), b: Four { x: c.width.to_f32(), y: c.height.to_f32() }, kind: Kind.Picture.code() })
+    c.tape.turns.push(.Picture { shape: 0, picture: 0 })
+}
+/// Whether it's of the same size.
+pub fn Canvas.is_like(c: Canvas, other: Canvas) -> bool { c.width == other.width && c.height == other.height && (!c.noted || other.noted || other.pixels.len() == other.width * other.height) }
+/// An empty one of the same size and kind.
+pub fn Canvas.another(c: Canvas) -> Canvas {
+    let new = Canvas.new(0, 0, Size { width: 1, height: 1 })
+    let open = Span { x0: 0, x1: c.width, y0: 0, y1: c.height }
+    Canvas { pixels: Vec.filled(c.pixels.len(), 0), width: c.width, height: c.height, scale: c.scale, left: c.left, top: c.top, open, noted: c.noted, ..new }
 }
 /// From here on nothing is drawn outside of `r`, until [[Canvas.unclip]].
 pub fn Canvas.clip(mut c: Canvas, r: Rect) {
@@ -127,6 +180,7 @@ pub fn Canvas.pixels_in(c: Canvas, r: Rect) -> (u64, u64) {
 priv fn count(x: f32) -> u64 { if x > 0.0 && x < 65536.0 { x.to_u64() } else { 0 } }
 
 pub fn Canvas.clear(mut c: Canvas, color: Color) {
+    if c.noted { c.tape.wipe(four_of(color)); return }
     let word = pack(color)
     for i in 0..c.pixels.len() { c.pixels[i] = word }
 }
@@ -189,12 +243,12 @@ priv fn sixteen_bits(x: simd<f32, 8>) -> simd<u32, 8> {
 
 /// The pixels a shape can touch: its box, one pixel wider, cut to what can be drawn on.
 @derive(Copy)
-priv struct Span { x0: u64, x1: u64, y0: u64, y1: u64 }
+struct Span { x0: u64, x1: u64, y0: u64, y1: u64 }
 priv fn Canvas.span(c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32) -> Span {
     let o = c.open
     Span { x0: within(x0 - 1.0, o.x0, o.x1), x1: within(x1 + 2.0, o.x0, o.x1), y0: within(y0 - 1.0, o.y0, o.y1), y1: within(y1 + 2.0, o.y0, o.y1) }
 }
-priv fn within(v: f32, low: u64, high: u64) -> u64 { if v.is_finite() && high > low { v.clamp(low.to_f32(), high.to_f32()).to_u64() } else { low } }
+fn within(v: f32, low: u64, high: u64) -> u64 { if v.is_finite() && high > low { v.clamp(low.to_f32(), high.to_f32()).to_u64() } else { low } }
 
 /// Inks every pixel of `s` by `inside`: how many pixels its middle is inside the shape's edge.
 @inline
@@ -217,6 +271,7 @@ pub fn Canvas.fill(mut c: Canvas, r: Rect, radius: f32, color: Color) {
     let (cx, cy) = (c.left + r.x * k + hw, c.top + r.y * k + hh)
     let round = (radius * k).min(hw).min(hh)
     let s = c.span(cx - hw, cy - hh, cx + hw, cy + hh)
+    if c.note(.Box, s, color, Four { x: cx, y: cy, z: hw, w: hh }, Four { x: round }) { return }
     // The middle has no edges to smooth, and is most of it: in each row, the pixels that are clear
     // of the sides, and of the round corners where there are any.
     let ink = Ink.of(color)
@@ -279,6 +334,7 @@ pub fn Canvas.stroke(mut c: Canvas, r: Rect, radius: f32, thickness: f32, color:
     let round = (radius * k).min(hw).min(hh)
     let t = thickness * k
     let s = c.span(cx - hw, cy - hh, cx + hw, cy + hh)
+    if c.note(.Outline, s, color, Four { x: cx, y: cy, z: hw, w: hh }, Four { x: round, y: t }) { return }
     c.ink(s, color) { x, y =>
         let d = box_inside(x - cx, y - cy, hw, hh, round)
         d.min(t - d)
@@ -294,6 +350,7 @@ pub fn Canvas.disc(mut c: Canvas, at: Point, radius: f32, color: Color) {
     let k = c.scale
     let (cx, cy, r) = (c.left + at.x * k, c.top + at.y * k, radius * k)
     let s = c.span(cx - r, cy - r, cx + r, cy + r)
+    if c.note(.Disc, s, color, Four { x: cx, y: cy, z: r }, Four {}) { return }
     c.ink(s, color) { x, y => r - ((x - cx) * (x - cx) + (y - cy) * (y - cy)).sqrt() }
 }
 
@@ -304,6 +361,7 @@ pub fn Canvas.glow(mut c: Canvas, at: Point, radius: f32, color: Color) {
     let (cx, cy, r) = (c.left + at.x * k, c.top + at.y * k, radius * k)
     if !(r > 0.0) { return }
     let s = c.span(cx - r, cy - r, cx + r, cy + r)
+    if c.note(.Glow, s, color, Four { x: cx, y: cy, z: r }, Four {}) { return }
     let strong = color.alpha.max(0.0)
     let (red, green, blue, part) = (color.red * strong, color.green * strong, color.blue * strong, 1.0 / (r * r))
     let steps = std.simd.f32x8.from_array([0.5, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5])
@@ -339,6 +397,8 @@ pub fn Canvas.arc(mut c: Canvas, at: Point, radius: f32, thickness: f32, from: f
     // drawn. Up to half a turn it's between them, and past that it's not in the rest.
     let short = length <= 0.5
     let s = c.span(cx - r - half, cy - r - half, cx + r + half, cy + r + half)
+    let kind: Kind = if length >= 1.0 { .Ring } else if short { .ShortArc } else { .LongArc }
+    if c.note(kind, s, color, Four { x: cx, y: cy, z: r, w: half }, Four { x: a.x, y: a.y, z: b.x, w: b.y }) { return }
     c.ink(s, color) { x, y =>
         let (dx, dy) = (x - cx, y - cy)
         let d = (dx * dx + dy * dy).sqrt()
@@ -382,7 +442,8 @@ pub fn Canvas.path(mut c: Canvas, points: [Point], thickness: f32, color: Color)
     let (low, high) = (ps[0], ps[0])
     for p in ps { low = Point { x: low.x.min(p.x), y: low.y.min(p.y) }; high = Point { x: high.x.max(p.x), y: high.y.max(p.y) } }
     let s = c.span(low.x - half, low.y - half, high.x + half, high.y + half)
-    if s.x1 <= s.x0 { return }
+    if s.is_empty() { return }
+    if c.noted { if color.alpha > 0.0 { c.tape.path(s, ps, half, four_of(color)) }; return }
     let (ink, cover): (Ink, Vec<f32>) = (Ink.of(color), Vec.filled(s.x1 - s.x0, 0.0))
     let pieces = [Piece.between(ps[n], ps[std.num.min(n + 1, ps.len() - 1)], half) for n in 0..std.num.max(ps.len() - 1, 1)]
     for y in s.y0..s.y1 {
@@ -418,7 +479,8 @@ pub fn Canvas.polygon(mut c: Canvas, corners: [Point], color: Color) {
         high = Point { x: high.x.max(p.x), y: high.y.max(p.y) }
     }
     let s = c.span(low.x, low.y, high.x, high.y)
-    if s.x1 <= s.x0 { return }
+    if s.is_empty() { return }
+    if c.noted { if color.alpha > 0.0 { c.tape.polygon(s, ps, four_of(color)) }; return }
     let ink = Ink.of(color)
     let wide = s.x1 - s.x0
     // How much of each pixel is inside at the ends of a line, and where whole pixels begin and end.
@@ -462,6 +524,13 @@ pub fn Canvas.curve(mut c: Canvas, r: Rect, thickness: f32, color: Color, f: (f3
     let side = half.ceil().to_u64() + 1
     let first = s.x0.to_f32() - side.to_f32()
     let ys = [y0 + h * (1.0 - f(((first + i.to_f32() - x0) / w).clamp(0.0, 1.0)).clamp(-9.0, 10.0)) for i in 0..s.x1 - s.x0 + 2 * side + 1]
+    if c.noted {
+        // Only the columns whose middle is in `r`.
+        let (from, to) = (within((x0 - 0.5).ceil(), s.x0, s.x1), within((x0 + w - 0.5).floor() + 1.0, s.x0, s.x1))
+        if color.alpha <= 0.0 || from >= to { return }
+        c.tape.curve(Span { x0: from, x1: to, ..s }, first + (from - s.x0).to_f32(), ys[from - s.x0..ys.len()], half, side, y0, y0 + h, four_of(color))
+        return
+    }
     for x in s.x0..s.x1 {
         let px = x.to_f32() + 0.5
         if px < x0 || px > x0 + w { continue }
@@ -494,6 +563,14 @@ pub fn Canvas.area(mut c: Canvas, r: Rect, color: Color, f: (f32) -> f32) {
     let ys = [y0 + h * (1.0 - f(((x.to_f32() - x0) / w).clamp(0.0, 1.0)).clamp(0.0, 1.0)) for x in s.x0..=s.x1]
     let (top, deep) = (ys[0], ys[0])
     for y in ys { top = top.min(y); deep = deep.max(y) }
+    if c.noted {
+        let part = Span { y0: within(top - 1.0, s.y0, s.y1), ..s }
+        if part.is_empty() || color.alpha <= 0.0 { return }
+        let at = c.tape.numbers.len().to_u32()
+        for y in ys { c.tape.numbers.push(y) }
+        c.tape.add(Shape { within: part.four(), ink: four_of(color), a: Four { x: s.x0.to_f32() }, b: Four {}, kind: Kind.Area.code(), first: at })
+        return
+    }
     let ink = Ink.of(color)
     // How far it is from the curve straight down, and to its nearest point.
     let cover: Vec<f32> = Vec.filled(s.x1 - s.x0, 0.0)
@@ -520,7 +597,13 @@ pub fn Canvas.image(mut c: Canvas, r: Rect, pixels: [u32], width: u64, height: u
     if w == 0 || h == 0 || width == 0 || height == 0 { return }
     let (x0, y0) = ((c.left + r.x * c.scale).round(), (c.top + r.y * c.scale).round())
     let s = Span { x0: within(x0, c.open.x0, c.open.x1), x1: within(x0 + w.to_f32(), c.open.x0, c.open.x1), y0: within(y0, c.open.y0, c.open.y1), y1: within(y0 + h.to_f32(), c.open.y0, c.open.y1) }
-    if s.x1 <= s.x0 { return }
+    if s.is_empty() { return }
+    if c.noted {
+        c.tape.pictures.push(Picture { pixels: [p for p in pixels], width, height })
+        c.tape.shapes.push(Shape { within: s.four(), ink: Four { w: 1.0 }, a: Four { x: x0, y: y0, z: w.to_f32(), w: h.to_f32() }, b: Four { x: width.to_f32(), y: height.to_f32() }, kind: Kind.Picture.code() })
+        c.tape.turns.push(.Picture { shape: c.tape.shapes.len() - 1, picture: c.tape.pictures.len() - 1 })
+        return
+    }
     let across = [between(x.to_f32() - x0, w, width) for x in s.x0..s.x1]
     // The last two rows, stretched sideways: the one above and the one below never share a place.
     let rows: Vec<Vec<u32>> = [[0 for _ in s.x0..s.x1], [0 for _ in s.x0..s.x1]]
@@ -562,6 +645,31 @@ priv fn blended(a: u32, b: u32, part: u32) -> u32 {
     let green = (a & 0xFF00).wrapping_mul(keep).wrapping_add((b & 0xFF00).wrapping_mul(part)) >> 8
     (sides & 0xFF_00FF) | (green & 0xFF00)
 }
+/// Has a program paint `r`: what [[gpu.paint]] is made of. `source` is the program, `numbers` are what it's given,
+/// and `by_hand` paints this many pixels across and down where there is no graphics card, as `0xAARRGGBB`.
+pub fn Canvas.program(mut c: Canvas, r: Rect, source: str, numbers: [f32], time: f32, mouse: Point, by_hand: (u64, u64) -> Vec<u32>) {
+    let (w, h) = c.pixels_in(r)
+    if w == 0 || h == 0 { return }
+    let (x0, y0) = ((c.left + r.x * c.scale).round(), (c.top + r.y * c.scale).round())
+    let s = Span { x0: within(x0, c.open.x0, c.open.x1), x1: within(x0 + w.to_f32(), c.open.x0, c.open.x1), y0: within(y0, c.open.y0, c.open.y1), y1: within(y0 + h.to_f32(), c.open.y0, c.open.y1) }
+    if s.is_empty() { return }
+    if !c.noted {
+        if c.rushed { return }
+        let pixels = by_hand(w, h)
+        if pixels.len() != w * h { return }
+        for y in s.y0..s.y1 { for x in s.x0..s.x1 {
+            let p = pixels[(y.to_f32() - y0).to_u64() * w + (x.to_f32() - x0).to_u64()]
+            c.lay(y * c.width + x, Ink { word: p & 0xFF_FFFF, red: (p >> 16) & 255, green: (p >> 8) & 255, blue: p & 255, alpha: 65536.0 }, (p >> 24).to_f32() / 255.0)
+        } }
+        return
+    }
+    c.tape.programs.push(Painted { source: source.clone(), within: s.four(), over: rect(x0, y0, w.to_f32(), h.to_f32()), time, scale: c.scale, mouse, first: c.tape.numbers.len(), count: numbers.len() })
+    for x in numbers { c.tape.numbers.push(x) }
+    c.tape.turns.push(.Program { program: c.tape.programs.len() - 1 })
+}
+/// The font: how far inside a letter's outline each point of it is, from 0 to 63. [[Shape.first]] says where a letter begins.
+pub fn font_field() -> Vec<u8> { std.bytes.of_str(FIELD) }
+
 /// Eight pixels from eight reds, greens and blues between 0 and 255, for making a picture with `simd`.
 /// `simd`'s own `to_u32` takes the numbers one at a time, and this takes them all at once.
 @inline
@@ -606,6 +714,11 @@ pub fn Canvas.text(mut c: Canvas, at: Point, size: f32, color: Color, text: str)
         if g.cols > 0 {
             let left = pen + g.left * em - FONT_PAD / step
             let s = c.span(left, top, left + g.cols.to_f32() / step, bottom)
+            if c.noted {
+                if !s.is_empty() && color.alpha > 0.0 { c.tape.add(Shape { within: s.four(), ink: four_of(color), a: Four { x: left, y: top, z: step, w: reach }, b: Four {}, kind: Kind.Letter.code(), first: g.at.to_u32(), count: g.cols.to_u32() }) }
+                pen += g.advance * em
+                continue
+            }
             c.ink(s, color) { x, y => (field_at(g, (x - left) * step - 0.5, (y - top) * step - 0.5) / 63.0 - 0.5) * reach }
         }
         pen += g.advance * em
@@ -626,7 +739,7 @@ priv fn field_at(g: Glyph, x: f32, y: f32) -> f32 {
 
 /// A copy of the canvas.
 pub fn Canvas.clone_pixels(c: Canvas) -> Canvas {
-    Canvas { pixels: c.pixels.clone(), width: c.width, height: c.height, scale: c.scale, left: c.left, top: c.top, open: c.open }
+    Canvas { pixels: c.pixels.clone(), width: c.width, height: c.height, scale: c.scale, left: c.left, top: c.top, open: c.open, tape: c.tape.clone_of(), noted: c.noted, rushed: c.rushed }
 }
 
 /// The canvas as a PNG file.

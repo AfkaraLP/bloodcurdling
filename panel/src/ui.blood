@@ -174,7 +174,12 @@ pub fn Ui.key(mut ui: Ui, key: surface.Key) {
 }
 /// One step is 1.0, and away from the user is up.
 pub fn Ui.wheel(mut ui: Ui, steps: f32) { ui.mouse.wheel += steps }
-pub fn Ui.resize(mut ui: Ui, width: u64, height: u64) { ui.canvas = Canvas.new(width, height, ui.size) }
+/// Makes the canvas this large, and of the kind that's wanted. Returns whether it wasn't, and has to be drawn on again.
+pub fn Ui.fit(mut ui: Ui, width: u64, height: u64, shapes: bool) -> bool {
+    if ui.canvas.width == width && ui.canvas.height == height && ui.canvas.is_noting() == shapes { return false }
+    ui.canvas = if shapes { Canvas.noting(width, height, ui.size) } else { Canvas.new(width, height, ui.size) }
+    true
+}
 pub fn Ui.sync(mut ui: Ui, index: u64, normal: f64) { ui.normal[index] = normal }
 pub fn Ui.sync_meter(mut ui: Ui, index: u64, value: f32) { ui.meters[index] = value }
 pub fn Ui.sync_rate(mut ui: Ui, rate: f32) { ui.rate = rate }

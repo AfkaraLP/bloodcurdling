@@ -181,6 +181,7 @@ pub fn Desk.build_one(d: Desk, name: str) -> Report needs { World, std.tasks.Tas
     let r = d.fuzzed(name, ["build", name.clone(), "--emit", "cdylib", "-o", fresh.clone()], false)?
     if !r.ok { return r }
     put(fresh, out)?
+    d.bring_wgpu(name, here(), out)?
     d.finish(bundle)?
     let size = if (try std.sys.Fs.stat(out)) is .Ok(s) { s.len / 1024 } else { 0 }
     Report { ok: true, text: "build/${leaf(bundle)}  $size KB\n${r.text}".trim_end() }
@@ -194,6 +195,7 @@ pub fn Desk.install(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } f
         make_folder(above(out))?
         try { let _ = std.sys.Fs.copy_file("${d.bundle(name)}/${inside(name, here())}", fresh)? } catch { e => fail Stop { text: "can't copy $name to $to: $e" } }
         put(fresh, out)?
+        d.bring_wgpu(name, here(), out)?
         d.finish(to)?
         say(to)
     }

@@ -1,0 +1,154 @@
+/// The program that draws what is on a [[panel.Tape]]. Each shape is worked out as `panel/src/canvas.blood` does it on the
+/// processor, so that both look the same.
+namespace gpu
+
+const SHAPES: str = r"
+struct Shape { within: vec4f, ink: vec4f, a: vec4f, b: vec4f, kind: u32, first: u32, count: u32, rest: u32, }
+@group(0) @binding(0) var<storage, read> shapes: array<Shape>;
+@group(0) @binding(1) var<storage, read> numbers: array<f32>;
+@group(0) @binding(2) var<storage, read> field: array<u32>;
+@group(0) @binding(3) var<uniform> screen: vec4f;
+@group(0) @binding(4) var picture: texture_2d<f32>;
+@group(0) @binding(5) var smooth_between: sampler;
+
+struct Corner {
+    @builtin(position) at: vec4f,
+    @location(0) @interpolate(flat) ink: vec4f,
+    @location(1) @interpolate(flat) a: vec4f,
+    @location(2) @interpolate(flat) b: vec4f,
+    @location(3) @interpolate(flat) what: vec3u,
+}
+@vertex fn corner(@builtin(vertex_index) n: u32, @builtin(instance_index) which: u32) -> Corner {
+    let s = shapes[which];
+    let part = vec2f(f32(n == 1u || n == 2u || n == 4u), f32(n == 2u || n == 4u || n == 5u));
+    let at = mix(s.within.xy, s.within.zw, part) / screen.xy;
+    return Corner(vec4f(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 0.0, 1.0), s.ink, s.a, s.b, vec3u(s.kind, s.first, s.count));
+}
+
+fn box_inside(d: vec2f, half: vec2f, round: f32) -> f32 {
+    let q = abs(d) - half + round;
+    if (q.x <= 0.0 || q.y <= 0.0) { return round - max(q.x, q.y); }
+    return round - length(q);
+}
+fn away(p: vec2f, a: vec2f, b: vec2f, least: f32) -> f32 {
+    let d = b - a;
+    return distance(p, a + d * clamp(dot(p - a, d) / max(dot(d, d), least), 0.0, 1.0));
+}
+fn letter(at: u32, cols: u32, x: u32, y: u32) -> f32 {
+    let n = at + y * cols + x;
+    return f32((field[n / 4u] >> ((n % 4u) * 8u)) & 255u) - 48.0;
+}
+const TALL = 35u;
+fn arc(d: vec2f, a: vec4f, b: vec4f, kind: u32) -> f32 {
+    let ring = a.w - abs(length(d) - a.z);
+    if (ring < -1.0 || kind == 4u) { return ring; }
+    let past = b.x * d.y - b.y * d.x >= 0.0;
+    let before = d.x * b.w - d.y * b.z >= 0.0;
+    if (select(past || before, past && before, kind == 5u)) { return ring; }
+    return a.w - min(distance(d, b.xy * a.z), distance(d, b.zw * a.z));
+}
+// How much of a pixel is inside: four lines through it, and exactly how much of each.
+fn polygon(p: vec2f, first: u32, count: u32) -> f32 {
+    let left = p.x - 0.5;
+    var sum = 0.0;
+    for (var line = 0u; line < 4u; line++) {
+        let y = p.y - 0.375 + 0.25 * f32(line);
+        var inside = false;
+        var cuts: array<f32, 8>;
+        var held = 0u;
+        for (var i = 0u; i < count; i++) {
+            let n = first + i * 4u;
+            let a = vec2f(numbers[n], numbers[n + 1u]);
+            let b = vec2f(numbers[n + 2u], numbers[n + 3u]);
+            if ((a.y <= y) == (b.y <= y)) { continue; }
+            let x = a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y) - left;
+            if (x <= 0.0) { inside = !inside; continue; }
+            if (x >= 1.0 || held == 8u) { continue; }
+            var k = held;
+            while (k > 0u && cuts[k - 1u] > x) { cuts[k] = cuts[k - 1u]; k--; }
+            cuts[k] = x;
+            held++;
+        }
+        var begun = 0.0;
+        for (var k = 0u; k < held; k++) {
+            if (inside) { sum += cuts[k] - begun; }
+            inside = !inside;
+            begun = cuts[k];
+        }
+        if (inside) { sum += 1.0 - begun; }
+    }
+    return sum * 0.25;
+}
+fn cover(p: vec2f, a: vec4f, b: vec4f, what: vec3u) -> f32 {
+    let first = what.y;
+    switch what.x {
+        case 0u: { return box_inside(p - a.xy, a.zw, b.x) + 0.5; }
+        case 1u: { let d = box_inside(p - a.xy, a.zw, b.x); return min(d, b.y - d) + 0.5; }
+        case 2u: { return a.z - distance(p, a.xy) + 0.5; }
+        case 4u, 5u, 6u: { return arc(p - a.xy, a, b, what.x) + 0.5; }
+        case 7u: {
+            var least = 1.0e9;
+            for (var i = 0u; i < what.z; i++) {
+                let n = first + i * 4u;
+                least = min(least, away(p, vec2f(numbers[n], numbers[n + 1u]), vec2f(numbers[n + 2u], numbers[n + 3u]), 0.0001));
+            }
+            return a.x - least + 0.5;
+        }
+        case 8u: { return polygon(p, first, what.z); }
+        case 9u: {
+            let k = u32(p.x - a.z);
+            var least = 1.0e9;
+            for (var n = k; n < k + what.z; n++) {
+                let x = a.x + f32(n);
+                least = min(least, away(p, vec2f(x, numbers[first + n]), vec2f(x + 1.0, numbers[first + n + 1u]), 0.0001));
+            }
+            return a.y - least + 0.5;
+        }
+        case 10u: {
+            let n = first + u32(p.x - a.x);
+            let low = numbers[n];
+            let high = numbers[n + 1u];
+            return (p.y - (low + high) * 0.5) * inverseSqrt(1.0 + (high - low) * (high - low)) + 0.5;
+        }
+        case 11u: {
+            let last = vec2f(f32(what.z) - 1.0, f32(TALL) - 1.0);
+            let at = (p - a.xy) * a.z - 0.5;
+            if (any(at < vec2f(-1.0)) || any(at > last + 1.0)) { return 0.0; }
+            let in_it = clamp(at, vec2f(0.0), last);
+            let low = vec2u(in_it);
+            let high = min(low + 1u, vec2u(last));
+            let t = in_it - vec2f(low);
+            let above = mix(letter(first, what.z, low.x, low.y), letter(first, what.z, high.x, low.y), t.x);
+            let below = mix(letter(first, what.z, low.x, high.y), letter(first, what.z, high.x, high.y), t.x);
+            return (mix(above, below, t.y) / 63.0 - 0.5) * a.w + 0.5;
+        }
+        default: { return 0.0; }
+    }
+}
+@fragment fn shape(in: Corner) -> @location(0) vec4f {
+    if (in.what.x == 3u) {
+        // Light adds to what is there, so it covers nothing.
+        let d = (in.at.xy - in.a.xy) / in.a.z;
+        let near = max(1.0 - dot(d, d), 0.0);
+        return vec4f(in.ink.rgb * (in.ink.a * near * near * near), 0.0);
+    }
+    let much = clamp(cover(in.at.xy, in.a, in.b, in.what), 0.0, 1.0) * in.ink.a;
+    return vec4f(in.ink.rgb * much, much);
+}
+@fragment fn pictured(in: Corner) -> @location(0) vec4f {
+    return vec4f(textureSampleLevel(picture, smooth_between, (in.at.xy - in.a.xy) / in.a.zw, 0.0).rgb, 1.0);
+}
+"
+/// What is added to a [[Look]]'s program: it covers its rectangle, wherever on the panel that is.
+const PLACED: str = r"
+@group(0) @binding(2) var<uniform> gpuPlace: vec4f;
+@vertex fn gpu_corner(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32((i << 1u) & 2u) * 2.0 - 1.0, f32(i & 2u) * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn gpu_pixel(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let gpuParams = params;
+    let px = pos.xy - gpuPlace.xy;
+    let c = clamp(shade(px / frame.resolution, px), vec4f(0.0), vec4f(1.0));
+    return vec4f(c.rgb * c.a, c.a);
+}
+"

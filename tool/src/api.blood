@@ -2,11 +2,11 @@
 namespace tool
 
 /// The packages a plugin is written with.
-priv const API: [str; 4] = ["vst", "dsp", "panel", "surface"]
+priv const API: [str; 5] = ["vst", "dsp", "panel", "gpu", "surface"]
 /// The host layer's side of things, which no plugin touches.
-priv const INNER_FILES: [str; 10] = ["how_built", "answer", "board", "depot", "engine", "session", "internal", "facts", "fuzz", "derive_params"]
+priv const INNER_FILES: [str; 15] = ["tape", "wgpu", "render", "load", "shapes", "how_built", "answer", "board", "depot", "engine", "session", "internal", "facts", "fuzz", "derive_params"]
 priv const INNER: [str; 13] = ["Board", "Depot", "Stage", "Engine", "Trial", "Call", "Desk", "Described", "Started", "Fuzzed", "Ready", "Slot", "Entry"]
-priv const INNER_NAMES: [str; 14] = ["PRESET_ID", "stamp", "ready_presets", "wrong_preset", "Preset.values", "prepared", "first_sounds", "derive_choice", "ROUND", "Link.of", "Link.close", "Link.take_edits", "Link.take_unsaved", "Block.new"]
+priv const INNER_NAMES: [str; 20] = ["Canvas.noting", "Canvas.is_noting", "Canvas.tape", "Canvas.program", "font_field", "derive_look", "PRESET_ID", "stamp", "ready_presets", "wrong_preset", "Preset.values", "prepared", "first_sounds", "derive_choice", "ROUND", "Link.of", "Link.close", "Link.take_edits", "Link.take_unsaved", "Block.new"]
 
 /// What only a window without `panel` needs. It's left out of the lists, and can be asked for by name.
 priv const ASIDE: str = r"^(?:vst\.(?:Link|Parent|Ask|Edit|window|resizable_window|window_size|read_wav)|panel\.(?:Film|Window|answer|frame|Edit|Auto))\b"
@@ -41,7 +41,7 @@ priv fn Desk.public(d: Desk, package: str, mut out: Vec<Item>) needs { std.sys.F
                         if open == 0 { break }
                     }
                 }
-                let hidden = one_of(INNER, name.split(".")[0]) || one_of(INNER_NAMES, name) || name == "Block.hangs" || has(r"^Ui\.(new|sync|take|wants|draw_|begin_frame|end_frame|beat|resize|mouse_at|press|release|key|wheel|is_moving|is_typing)", name)
+                let hidden = one_of(INNER, name.split(".")[0]) || one_of(INNER_NAMES, name) || name == "Block.hangs" || has(r"^Ui\.(new|sync|take|wants|draw_|begin_frame|end_frame|beat|fit|mouse_at|press|release|key|wheel|is_moving|is_typing)", name)
                     || doc.any({ x => x.starts_with("For a format") || x.starts_with("For [[Engine]]") })
                 if !hidden { out.push(Item { package: package.clone(), file: stem.clone(), name: if !name.contains(".") || space != package { "$space.$name" } else { "$package.$name" }, text, doc: doc.clone() }) }
             }

@@ -58,8 +58,9 @@ priv struct Handles {
     parent: u64
     /// The [[Queue]] that the system's callbacks fill, on Windows and macOS.
     queue: u64 = 0
-    /// The Mac's layer that has the picture.
+    /// The Mac's layer that has the picture, and whether it's one for Metal.
     layer: u64 = 0
+    metal: bool = false
     x: Option<X> = .None
 }
 
@@ -119,6 +120,7 @@ pub fn Surface.show(mut s: Surface, pixels: [u32]) needs { System } requires pix
         while last > first && same_row(pixels, s.shown.view_of(), s.width, last - 1) { last -= 1 }
         if first == last { return }
     }
+    if std.os.target() is .MacOs { mac_plain(mut s.at) }
     if std.os.target() is .Windows { win_show(s.at, pixels, s.width, first, last) } else if std.os.target() is .MacOs { mac_show(s.at, pixels, s.width, s.height) } else { x_show(s.at, pixels, s.width, first, last) }
     s.exposed = false
     if s.shown.len() == pixels.len() { for y in first..last { copy_row(mut s.shown, pixels, s.width, y) } } else { s.shown = [p for p in pixels] }
@@ -129,6 +131,28 @@ priv fn same_row(a: [u32], b: [u32], width: u64, y: u64) -> bool {
     true
 }
 priv fn copy_row(mut to: Vec<u32>, from: [u32], width: u64, y: u64) { for i in y * width..(y + 1) * width { to[i] = from[i] } }
+
+/// What the system calls a surface, for a graphics library that shows its own pictures there: see the `gpu` package.
+/// It's good until [[Surface.close]] or, on a Mac, until the next [[Surface.show]].
+@derive(Copy)
+pub enum Native {
+    /// An `xcb_connection_t *`, and a window on it.
+    Xcb { connection: u64, window: u32 }
+    /// An `HWND`, and the `HINSTANCE` it belongs to.
+    Win32 { window: u64, module: u64 }
+    /// A `CAMetalLayer *`.
+    Metal { layer: u64 }
+}
+pub fn Surface.native(mut s: Surface) -> Option<Native> needs { System } {
+    if std.os.target() is .Windows { return .Some(.Win32 { window: s.at.window, module: win_module_of() }) }
+    if std.os.target() is .MacOs { return if mac_metal(mut s.at) { .Some(.Metal { layer: s.at.layer }) } else { .None } }
+    let .Some(x) = s.at.x else { return .None }
+    .Some(.Xcb { connection: x.conn, window: x.id })
+}
+/// Says that somebody else has shown a picture, so that [[Surface.is_exposed]] starts over.
+pub fn Surface.was_shown(mut s: Surface) { s.exposed = false; s.shown.clear() }
+/// Whether anybody can see it. A Mac makes a program wait for a second that draws where nobody looks.
+pub fn Surface.is_visible(s: Surface) -> bool needs { System } { if std.os.target() is .MacOs { mac_visible(s.at) } else { true } }
 
 /// Takes the keyboard while something is typed, and gives it back. At any other time keys belong to
 /// the host, whose shortcuts have to work with the mouse over the plugin.

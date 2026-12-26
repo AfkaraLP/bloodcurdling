@@ -67,6 +67,12 @@ pub fn Desk.blood_with(d: Desk, args: Vec<str>, cwd: str, options: str) -> Ran n
         let own = "${above(above(resolved(clang)))}/x86_64-conda-linux-gnu/sysroot"
         if is_folder(own) { more.push(("CCC_OVERRIDE_OPTIONS", "# +--sysroot=$own")) }
     }
+    // The compiler doesn't fetch what the lock file names by itself.
+    if exists("$cwd/package.lock") && !exists("$cwd/.fetched") && cwd != "${d.root}/tool" {
+        let r = d.run("blood", ["pkg", "fetch"], cwd, .Nothing, more)?
+        if !r.is_fine() { return r }
+        write("$cwd/.fetched", "")?
+    }
     d.compilers.with_permit(1) { => d.run("blood", args, cwd, .Nothing, more)? }
 }
 
@@ -93,10 +99,12 @@ priv fn copy_tree(from: str, to: str, told: str, numbers: Vec<Number>) -> bool n
 pub fn Desk.place(d: Desk, name: str, kind: Copied) -> str { "${d.work}/.cache/${if kind == .Fuzz { "fuzz" } else { "draft" }}/$name" }
 /// Brings the copy in `at` up to date. [[lock]] it first, as somebody else may be compiling it.
 pub fn Desk.refresh(d: Desk, at: str, name: str, kind: Copied) needs { std.sys.Fs } fails { Stop } {
-    let manifest = read("${d.root}/workspace.blood")?
+    // What only some need isn't there for the others: the compiler would read it every time.
+    let graphics = name == "framework" || d.uses_gpu(name)
+    let manifest = if graphics { read("${d.root}/workspace.blood")? } else { read("${d.root}/workspace.blood")?.replace("\"gpu\", ", "") }
     let copied: Vec<(str, str)> = []
     if find(r"members:\s*\[([^\]]*)\]", manifest) is .Some(m) {
-        for p in find_all(r#""([\w-]+)""#, m.groups[1]) { copied.push((p.groups[1].clone(), "${d.root}/${p.groups[1]}")) }
+        for p in find_all(r#""([\w-]+)""#, m.groups[1]) { if p.groups[1] == "gpu" && !graphics { continue }; copied.push((p.groups[1].clone(), "${d.root}/${p.groups[1]}")) }
     }
     let want: Vec<str> = [name.clone()]
     while (try want.pop()).ok() is .Some(n) {
@@ -113,6 +121,12 @@ pub fn Desk.refresh(d: Desk, at: str, name: str, kind: Copied) needs { std.sys.F
     for h in HOMES { for there in folders("$at/$h") {
         if !copied.any({ c => c.0 == "$h/$there" }) { let _ = try std.sys.Fs.remove_tree("$at/$h/$there"); changed = true }
     } }
+    if !graphics { let _ = try std.sys.Fs.remove("$at/package.lock") }
+    else if !exists("$at/package.lock") || read("$at/package.lock")? != read("${d.root}/package.lock")? {
+        write("$at/package.lock", read("${d.root}/package.lock")?)?
+        let _ = try std.sys.Fs.remove("$at/.fetched")
+        changed = true
+    }
     if !exists("$at/workspace.blood") || read("$at/workspace.blood")? != manifest { write("$at/workspace.blood", manifest)?; changed = true }
     if changed { for slow in [false, true] { let _ = try std.sys.Fs.remove("${made(at, slow)}.of") } }
 }

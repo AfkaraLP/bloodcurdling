@@ -4,7 +4,7 @@ VST3 plugins in Blood. A plugin is a struct, its parameters are a struct, and th
 
 ```sh
 mise install
-mise run new tape_echo             # or: mise run new my_synth instrument
+mise run new tape_echo             # or: mise run new my_synth instrument gpu
 mise run check tape_echo           # types, fuzzing, its tests, a picture, the cost
 mise run listen tape_echo song.wav # hear it, no host needed
 mise run install tape_echo         # to where hosts look for plugins
@@ -96,8 +96,8 @@ The compiler refuses a misspelled name or a value out of range. `keeps: [..]` se
 ### Notes, sidechain, meters, tempo
 
 - `role: .Instrument` in `Info`, or `takes_notes: true` for an effect. `vst.Voices` handles polyphony, the pedal, stealing, and mono with legato (`limit(1)`): implement `vst.Voice`, as `new my_synth instrument` shows. An instrument's block starts out silent, so add to it with `io.add`, or return early.
-- `bends_notes: true` lets every held note bend on its own, for MPE keyboards and bends drawn on notes. `vst.Voice` gets them in `bend(lane, semitones)`, and `event` as `.NoteBend`.
-- `controllers: true` hears every MIDI controller with its channel, as `Event.Controller { number, amount, channel }`: knobs on a keyboard, or a bend for each channel (number 129). Without it there are the wheel, breath, expression, pedal, pressure and bend.
+- `bends_notes: true` lets every held note bend on its own (MPE). `vst.Voice` gets them in `bend(lane, semitones)`, and `event` as `.NoteBend`.
+- `controllers: true` hears every MIDI controller with its channel, as `Event.Controller { number, amount, channel }`: knobs on a keyboard, or a bend for each channel (number 129).
 - `sidechain: true`, then `io.side(channel)`.
 - `sends_notes: true`, then `io.play(0, vst.Note { note, velocity, lasts: io.frames_in(0.25) })`, in `event` or `process`. It ends the note by itself, and with `after: frames` it starts later. `io.send(frame, event)` sends anything else.
 - **In time with the song:** `grid` says how far apart the steps are, and each one arrives as an event on its frame. Swing, loops, jumps and gliding tempos are taken care of:
@@ -109,15 +109,15 @@ The compiler refuses a misspelled name or a value out of range. `keeps: [..]` se
   }
   ```
 
-  `always: true` keeps it going while the song is stopped, for an arpeggiator. For rows that each have their own rate, answer `grids(plugin, index)` instead: `.Step { number, grid }` says which row it was.
+  `always: true` keeps it going while the song is stopped. For rows that each have their own rate, answer `grids(plugin, index)` instead: `.Step { number, grid }` says which row it was.
 - `io.peak(Meter.Level, x)` shows the largest value since the window last looked, `io.dip` the smallest, `io.meter` simply the last. `Meter` is a `vst.Choice` enum, and `ui.level(Meter.Level)` reads it.
 - `io.mark([pitch, pan, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])` tells the window that something happened, such as a grain that started. A meter only has its latest value, and `ui.marks()` hands out every mark once, in order.
-- `io.is_watched()` says whether the window is open. Skip the spectrum if it isn't.
+- `io.is_watched()`: whether the window is open. Skip the spectrum if not.
 - `io.transport()` has the tempo and song position, and `io.transport().seconds(p.time.beats())` turns a `vst.Length` into a time.
 
 ### Samples, and work that takes long
 
-`sounds: 1` in `Info` gives the plugin a slot for a whole sound: a sample, an impulse response, a wavetable. `prepare` fills it, and may allocate and take its time. While the plugin plays, that is **in the background**. Before it plays, the host waits for it:
+`sounds: 1` (up to 64) in `Info` gives the plugin a slot for a whole sound: a sample, an impulse response, a wavetable. `prepare` fills it, and may allocate and take its time. While the plugin plays, that is **in the background**. Before it plays, the host waits for it:
 
 ```blood
 fn prepare(setup: vst.Setup, slot: u64, params: Params, kept: [f32], move file: Option<vst.Sound>) -> vst.Sound {
@@ -128,7 +128,7 @@ fn prepare(setup: vst.Setup, slot: u64, params: Params, kept: [f32], move file: 
 
 - `file` is the WAV file somebody picked, with its own `rate`, or `None`. A slot needn't be about files at all: a reverb can work out its impulse response there, and a synth its wavetables from the `kept` numbers that somebody drew.
 - `io.sound(0)` is what `prepare` made, in `event` and `process`. `Event.Sound { slot }` says that a new one has arrived. Until then the old one stays, and afterwards `io.sound_before(0)` still has it for about two seconds, to fade from one to the other.
-- What `prepare` finds out about a sound, such as its tempo or where its hits are, can travel with it: `vst.Sound { found: hits, ..s }`, and later `io.sound(0).found`.
+- What `prepare` finds out about a sound, such as where its hits are, can travel with it: `vst.Sound { found: hits, ..s }`, and later `io.sound(0).found`.
 - To hand a sound to a function that takes `[f32]`, say `io.sound(0).channel(0)`. `io.sound(0).samples` would copy all of it on every call.
 - `remakes` says which parameters it depends on, and `prepare` runs again when they change. For any other reason, ask with `io.prepare(0)`. An `Event.Sound` always follows, one for several that were asked for in a row:
 
@@ -136,14 +136,12 @@ fn prepare(setup: vst.Setup, slot: u64, params: Params, kept: [f32], move file: 
   fn remakes(slot: u64, was: Params, now: Params) -> bool { was.size != now.size || was.reverse != now.reverse }
   ```
 
-  Turning such a knob brings many sounds in a row, and each takes the place of `sound_before`. For a fade that is longer than a few milliseconds, ask for the next with `io.prepare(0)` when the last fade is over.
-- `ui.file(rect, 0)` shows the wave, and lets people pick a file from a list on a click. It draws how loud each of 256 pieces is. For anything else, such as the cycle of a wavetable, answer `fn picture(slot: u64, sound: vst.Sound) -> Vec<f32>` with the numbers you want to draw, and read them with `ui.picture(0)`. `ui.file_line(rect, 0)` is only the name to click on, to go with a drawing of your own. The session remembers the path, not the sound.
-
-There can be 64 slots.
+  Turning such a knob brings many in a row, each in place of `sound_before`. For a long fade, ask for the next when the last is over.
+- `ui.file(rect, 0)` shows the wave, and lets people pick a file from a list on a click. To draw something else than its loudness, answer `fn picture(slot: u64, sound: vst.Sound) -> Vec<f32>` with the numbers, and read them with `ui.picture(0)`. `ui.file_line(rect, 0)` is only the name to click on, to go with a drawing of your own.
 
 ### What isn't a parameter
 
-A curve drawn in the window, a recorded sound, a learned noise profile: anything that belongs in the song but not in the host's list of knobs. Say how many numbers it takes, and the framework saves them and carries them between the window and the audio. Old songs still load if you add more at the end:
+A curve drawn in the window, a learned noise profile: what belongs in the song but isn't a knob. Say how many numbers it takes, and the framework saves them and carries them between the window and the audio. Old songs still load if you add more at the end:
 
 ```blood
 fn info() -> vst.Info { vst.Info { name: "Scribble", vendor: "Me", keeps: vst.Kept { count: 256, low: -1.0, high: 1.0 } } }
@@ -217,9 +215,9 @@ To measure: `vst.peak(xs)`, `vst.loudness(xs)`, `vst.strength(xs, 440.0, rate)` 
 
 ## The window
 
-`panel` is a small immediate-mode UI: `draw` runs when something moved, and `ui.knob(rect, Params.Id.Drive)` is a working knob. Lay out by cutting rectangles. Widgets: `knob`, `slider`, `toggle`, `choice` (buttons, or a menu if they don't fit), `menu`, `control` (picks one), `controls` (all of them), `meter`, `curve`, `file`, `presets`, `text`, `card`, `group` (a card with a heading, whose knobs leave the group's name out). Most have a twin ending in `_at` that takes a number, for loops. `mise run look echo out.png` draws the window to a file, after a second of sound that it watched. `mouse=100,40` clicks first, `mouse=100,40,100,20` drags, and `mouse=100,40,2` turns the wheel. `seconds=5` lets a history or a spectrum fill up.
+`panel` is a small immediate-mode UI: `draw` runs when something moved, and `ui.knob(rect, Params.Id.Drive)` is a working knob. Lay out by cutting rectangles. Widgets: `knob`, `slider`, `toggle`, `choice` (buttons, or a menu if they don't fit), `menu`, `control` (picks one), `controls` (all of them), `meter`, `curve`, `file`, `presets`, `text`, `card`, `group` (a card with a heading, whose knobs leave the group's name out). Most have a twin ending in `_at` that takes a number, for loops. `mise run look echo out.png` draws the window to a file, after a second of sound, or `seconds=5`. `mouse=100,40` clicks first, `mouse=100,40,100,20` drags, and `mouse=100,40,2` turns the wheel.
 
-A knob in a group shows the short name if "Bands 2 Threshold" doesn't fit, and then so does the rest of its group. `ui.label(id, "Thresh")` sets another, and `""` none.
+`ui.label(id, "Thresh")` gives a knob another name, and `""` none.
 
 Build your own from `ui.canvas`. Between `ui.clip(rect)` and `ui.unclip()` nothing is drawn outside of `rect`. `ui.turn(rect, id)` makes any rectangle behave like a knob, with fine drag, wheel and double click, and `ui.normal(id)` says how far it's turned. `ui.drag` is for anything else, with a name for each, and `ui.drag_within` for a small handle on a large graph:
 
@@ -227,15 +225,31 @@ Build your own from `ui.canvas`. Between `ui.clip(rect)` and `ui.unclip()` nothi
 if ui.drag("threshold", graph) is .Some(d) { ui.change(Params.Id.Threshold, d, d.x * 60.0 - 60.0) }
 ```
 
-The drag also has `d.at`, the place on the panel, and `d.twice` for a double click, and `ui.mouse()` is where the mouse is when nothing is dragged. Whoever asks first gets a press, so for a background with controls on top of it use `ui.drag_behind(name, rect)`: it gets what nothing else took, wherever in `draw` you ask.
+The drag also has `d.at`, the place on the panel, and `d.twice` for a double click. `ui.mouse()` is where the mouse is. Whoever asks first gets a press, and `ui.drag_behind(name, rect)` what nothing else took, for a background.
 
-`ui.canvas.line`, `path`, `curve`, `area` (below a curve), `polygon`, `glow`, `disc`, `arc` and the rest are in `mise run api panel`. For what no shape can draw, make the pixels yourself: `ui.canvas.image(rect, pixels, width, height)` stretches them over `rect`, and `ui.canvas.pixels_in(rect)` says how many it has. `panel.eight_pixels(red, green, blue)` packs what `simd` code worked out. It all runs on the thread that the host draws its own windows with, so keep the picture in the panel's struct and make it again only when something in it changed. `mise run profile NAME window` shows where the time goes.
+`ui.canvas.line`, `path`, `curve`, `area` (below a curve), `polygon`, `glow`, `disc`, `arc` and the rest are in `mise run api panel`. `ui.canvas.image(rect, pixels, width, height)` stretches a picture of your own over `rect`, which has `ui.canvas.pixels_in(rect)` pixels. This all runs on the thread that the host draws its own windows with, so keep such a picture in the panel's struct, and only make it again when it changed. `mise run profile NAME window` shows where the time goes.
+
+**On the graphics card:** for a window that moves all the time, is large, or shows what no shape can. `mise run new NAME effect gpu` starts one, and [docs/systems.md](docs/systems.md#on-the-graphics-card) moves one there. `draw` stays as it is and takes a millisecond at any size. And a struct can be a shader in WGSL, which reads its fields:
+
+```blood
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let far = length(uv - 0.5) + 0.1 * fbm(uv * 4.0 + frame.time, 3);
+    return vec4f(params.tint.rgb, smoothstep(params.level, 0.0, far));
+}")
+pub struct Halo { level: f32, tint: panel.Color }
+
+gpu.paint(mut ui, rect, Halo { level: ui.level(Meter.Out), tint: ui.theme.accent })  // in draw
+```
+
+A misspelled name doesn't compile. More in `mise run api gpu`. Without a card the processor draws it, coarsely, as `look` does.
 
 `ui.params<Params>()` has all the settings as the plugin sees them, and `ui.rate()` the sample rate, so a filter's curve can be drawn with the code that filters.
 
-Whenever a meter changes or `ui.animate()` asks for it, the whole window is drawn again, up to 60 times a second. `ui.redraw_at_most(30)` halves that for a window that is a lot to draw.
+Whenever a meter changes or `ui.animate()` asks for it, the whole window is drawn again, up to 60 times a second, or `ui.redraw_at_most(30)`.
 
-`ui.follow(id, d, d.x)` puts the parameter where the mouse is, along its own curve. `ui.set` is for clicks. `ui.play(36, 0.8)` holds a key down for as long as it's called, for hearing a drum by pressing its name.
+`ui.follow(id, d, d.x)` puts the parameter where the mouse is, along its own curve. `ui.set` is for clicks. `ui.play(36, 0.8)` holds a key down for as long as it's called.
 
 **Testing it:** `panel.Rehearsal` is the window without a screen. Places are the ones `draw` lays out with:
 
@@ -286,7 +300,7 @@ Hosts keep a plugin's code until they end, so restart them after an install.
 
 ## Examples
 
-The tasks take the names in `examples/` too. Small: `gain`, `tremolo` (song time, presets), `echo`, `beep` (one note), `arp`, and `xy_filter` (own control). Large: `catgut`, `guignol`, `sanguine` (pixels), `autopsy` (files), `bonebox` (kept numbers), `mausoleum` (`prepare`), `tetrad` (groups), `rime` (`RealFft`).
+The tasks take the names in `examples/` too. Small: `gain`, `tremolo` (song time, presets), `echo`, `beep` (one note), `arp`, and `xy_filter` (own control). Large: `catgut`, `guignol`, `sanguine` (pixels), `ectoplasm` (`gpu`), `autopsy` (files), `bonebox` (kept numbers), `mausoleum` (`prepare`), `tetrad` (groups), `rime` (`RealFft`).
 
 ## Where Blood is strict
 
@@ -305,5 +319,5 @@ The tasks take the names in `examples/` too. Small: `gain`, `tremolo` (song time
 - VST3 only, on Linux, macOS and Windows, and `export` builds for all three: [docs/systems.md](docs/systems.md). Not yet tried in a real DAW.
 - 32-bit audio, mono or stereo, and mono into stereo: the plugin then starts from the same on both sides. At most 512 meters.
 - Plugins live in this workspace, and their manifest needs `Dep { name: "vst", allow_ffi: true }`, which `new` writes. Blood doesn't let a downloaded package call C.
-- Files are WAV only, picked from a list in the window. A session holds the path, so a moved file has to be picked again.
+- Files are WAV only. A session holds the path, so a moved file has to be picked again.
 - `latency` may change with a parameter, and hosts then restart the plugin.

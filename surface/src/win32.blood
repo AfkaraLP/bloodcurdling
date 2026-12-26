@@ -13,9 +13,7 @@ priv fn win_open(parent: vst.Parent, width: u32, height: u32) -> Option<Handles>
     let .Win32 { window: parent } = parent else { return .None }
     let queue = queue_new()
     if queue == 0 { return .None }
-    let module: u64 = 0
-    // By an address in it (4), without holding on to it (2).
-    let _ = System.win_module(4 | 2, System.win_proc().raw(), mut module)
+    let module = win_module_here()
     let name = win_class_name()
     // The arrow. If another window of ours is open the class is there already, which is as good.
     let kept = System.calloc(std.ffi.CSize.from_u64(name.len() + 2), std.ffi.CSize.from_u64(2))
@@ -34,6 +32,14 @@ priv fn win_open(parent: vst.Parent, width: u32, height: u32) -> Option<Handles>
     let _ = System.win_set_word(window, USER, queue)
     .Some(Handles { window, parent, queue })
 }
+/// This library, as Windows knows it.
+priv fn win_module_here() -> u64 needs { System } {
+    let module: u64 = 0
+    // By an address in it (4), without holding on to it (2).
+    let _ = System.win_module(4 | 2, System.win_proc().raw(), mut module)
+    module
+}
+fn win_module_of() -> u64 needs { System } { if std.os.target() is .Windows { win_module_here() } else { 0 } }
 /// Where a window keeps a word for its program.
 priv const USER: i32 = -21
 
@@ -59,9 +65,7 @@ priv fn win_close(h: Handles) needs { System } {
     let _ = System.win_destroy(h.window)
     System.free(h.queue)
     // Fails while another window of ours is open, as it should.
-    let module: u64 = 0
-    let _ = System.win_module(4 | 2, System.win_proc().raw(), mut module)
-    let _ = System.win_unregister(win_class_name(), module)
+    let _ = System.win_unregister(win_class_name(), win_module_here())
 }
 
 @target(os: "windows")

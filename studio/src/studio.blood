@@ -66,6 +66,8 @@ priv struct Asked {
     came_to: Vec<str>
     /// `notes=none`.
     quiet: bool
+    /// `window=gpu`, which the tool says of a plugin that the graphics card draws.
+    on_gpu: bool
     tempo: f64
     velocity: f32
     wheel: f32
@@ -95,7 +97,7 @@ priv fn number(name: str, text: str, low: f64, high: f64) -> f64 fails { Stop } 
 priv fn normal_of(s: vst.ParamSpec, text: str) -> f64 fails { Stop } { match s.parse(text.trim()) { .Ok(x) => s.normal(x), .Err(why) => fail stop(why) } }
 priv fn read_args<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>, instrument: bool) -> Asked fails { Stop } {
     let specs = vst.Params.specs<P>()
-    let out = Asked { files: [], normal: [s.normal(s.default) for s in specs], notes: [], timed: "", like: "", suffix: "", came_to: [], quiet: false, tempo: 120.0, velocity: 0.8, wheel: 0.0, bend: 0.0, rate: 48000, seconds: 0.0, moves: [], midi: "", sent: "", loads: [], keep: "", side: "", mouse: [], preset: 0 }
+    let out = Asked { files: [], normal: [s.normal(s.default) for s in specs], notes: [], timed: "", like: "", suffix: "", came_to: [], quiet: false, on_gpu: false, tempo: 120.0, velocity: 0.8, wheel: 0.0, bend: 0.0, rate: 48000, seconds: 0.0, moves: [], midi: "", sent: "", loads: [], keep: "", side: "", mouse: [], preset: 0 }
     let sidechain = vst.Plugin.info<T>().sidechain
     let presets = vst.ready_presets<T, P>()
     // First, so that what else is asked for changes it.
@@ -139,6 +141,7 @@ priv fn read_args<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(args: Vec<str>, in
         else if name == "sent" { out.sent = value.clone() }
         else if name == "like" { out.like = value.clone() }
         else if name == "as" { out.suffix = value.clone() }
+        else if name == "window" { out.on_gpu = value == "gpu" }
         else if name == "keep" { out.keep = value.clone() }
         else if name == "mouse" {
             let at: Vec<f32> = []
@@ -662,7 +665,7 @@ priv fn speed<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: 
     let (usual, _, _) = timed<T, P>(512, asked, world, instrument, notes, false, true)
     say("silence: $usual % of one core")
     let (drawn, slowest, often) = drawing<T, P, F>(asked, world)
-    say("drawing the window at normal pixel density while it plays${if asked.mouse.is_empty() { "" } else { " and the mouse drags" }}: $drawn ms, the slowest $slowest ms, up to $often times a second")
+    say("${if asked.on_gpu { "telling the graphics card what to draw" } else { "drawing the window at normal pixel density" }} while it plays${if asked.mouse.is_empty() { "" } else { " and the mouse drags" }}: $drawn ms, the slowest $slowest ms, up to $often times a second")
 }
 /// The two numbers that matter most, for `check`, and for `speed` with several settings.
 priv fn cost<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Stop } {
@@ -672,7 +675,7 @@ priv fn cost<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: V
     let notes: Vec<u8> = if !plays || asked.quiet { [] } else if asked.notes.len() > 0 { asked.notes.clone() } else { [48u8, 55, 60, 63, 67, 70, 74, 79] }
     let world = world_of<T, P>(asked)?
     let (usual, _, worst) = timed<T, P>(64, asked, world, instrument, notes, true, true)
-    say("cost: ${if instrument { "${notes.len()} notes" } else { "sound" }} $usual % of one core in blocks of 64, the slowest $worst % of its time. The window ${drawing<T, P, F>(asked, world).0} ms a drawing")
+    say("cost: ${if instrument { "${notes.len()} notes" } else { "sound" }} $usual % of one core in blocks of 64, the slowest $worst % of its time. ${if asked.on_gpu { "The graphics card draws the window, and telling it what takes" } else { "The window" }} ${drawing<T, P, F>(asked, world).0} ms a drawing")
 }
 /// The middle one and the slowest of 100 drawings in milliseconds, a sixtieth of a second of sound apart, so
 /// that the meters move as they do in a host.
@@ -686,6 +689,7 @@ priv fn drawing<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(aske
         let notes: Vec<u8> = if asked.quiet { [] } else if asked.notes.len() > 0 { asked.notes.clone() } else { [48u8, 55, 60, 63, 67, 70, 74, 79] }
         for n in notes { d.stage.push(0, .Event { event: .NoteOn { note: n, velocity: asked.velocity, channel: 0, id: -1 } }) }
     }
+    if asked.on_gpu { film.notes_shapes() }
     let all: Vec<u64> = Vec.with_capacity(100)
     for n in 0..110 {
         for ch in 0..2 {
@@ -774,6 +778,7 @@ priv fn look<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(args: V
         d.play(512)
         // Some fifty times a second, as in a host. And twice at the end: the first drawing is where a
         // panel says what theme it has.
+        film.shows(b + 1 == blocks)
         if b % every == 0 || b + 2 >= blocks { film.frame(d.normal, info.keeps, d.stage.kept(), d.stage.meters(), d.marks, d.stage.transport()); d.marks.clear() }
         // Early, so that what it changes is heard and seen.
         if b == 0 && asked.mouse.len() > 0 {

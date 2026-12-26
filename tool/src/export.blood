@@ -89,11 +89,13 @@ pub fn Desk.export_one(d: Desk, name: str, others: [Abroad]) -> Report needs { W
     let bundle = "${d.work}/build/export/${title(name)}.vst3"
     let own = inside(name, here())
     write_bytes("$bundle/$own", read_bytes("${d.bundle(name)}/$own")?)?
+    d.bring_wgpu(name, here(), "$bundle/$own")?
     for o in others {
         let out = "$bundle/${inside(name, o.system)}"
         make_folder(above(out))?
         let said = d.compiled(name, ["build", name.clone(), "--emit", "cdylib", "--target", o.system.target(), "-o", out.clone()], o.options)?
         if !said.is_empty() { return Report { ok: false, text: "$name can't be built for ${o.system.name()}: ${unknown(said, o.system)}" } }
+        d.bring_wgpu(name, o.system, out)?
     }
     // For whoever would link with the plugin, which nobody does.
     let _ = try std.sys.Fs.remove("$bundle/${inside(name, .Windows)}.lib")

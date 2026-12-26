@@ -1,0 +1,148 @@
+/// wgpu's functions, and what they are told. The only file that says how C has them: `webgpu.h` of the release in
+/// `tool/src/wgpu.blood`. Its library is loaded when a window opens, so a plugin still works without it.
+namespace gpu
+
+/// What [[answer]] calls. Provide it where the plugin answers its editor's calls.
+pub extern service Wgpu {
+    fn calloc(count: std.ffi.CSize, size: std.ffi.CSize) -> u64 = "calloc"
+    fn free(p: u64) = "free"
+    fn copy_text(to: u64, @ptr from: [u8], bytes: std.ffi.CSize) -> u64 = "memcpy"
+    fn copy_out(@ptr mut to: [u8], from: u64, bytes: std.ffi.CSize) -> u64 = "memcpy"
+
+    @target(os: "linux", os: "macos") fn say(to: i32, @ptr what: [u8], bytes: std.ffi.CSize) -> std.ffi.CSize = "write"
+    @target(os: "windows") fn win_say(to: i32, @ptr what: [u8], bytes: u32) -> i32 = "_write"
+    @target(os: "linux", os: "macos") fn getenv(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "getenv"
+    @target(os: "linux", os: "macos") fn whose(address: u64, mut out: Whose) -> i32 = "dladdr"
+    @target(os: "linux", os: "macos") fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    @target(os: "linux", os: "macos") fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @target(os: "windows") fn win_module(flags: u32, address: u64, mut out: u64) -> i32 = "GetModuleHandleExW"
+    @target(os: "windows") fn win_path(module: u64, @ptr mut out: [u16], room: u32) -> u32 = "GetModuleFileNameW"
+    @target(os: "windows") fn win_load(@ptr path: [u16]) -> u64 = "LoadLibraryW"
+    @target(os: "windows") fn win_find(library: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    @target(os: "windows") fn win_getenv(@ptr name: [u16], @ptr mut out: [u16], room: u32) -> u32 = "GetEnvironmentVariableW"
+
+    // What wgpu calls back.
+    @c_symbol("gpu_got_adapter") fn got_adapter() -> std.ffi.CFn<fn(u32, u64, move Text, u64, u64)>
+    @c_symbol("gpu_got_device") fn got_device() -> std.ffi.CFn<fn(u32, u64, move Text, u64, u64)>
+    @c_symbol("gpu_lost") fn lost() -> std.ffi.CFn<fn(u64, u32, move Text, u64, u64)>
+    @c_symbol("gpu_wrong") fn wrong() -> std.ffi.CFn<fn(u64, u32, move Text, u64, u64)>
+
+    // wgpu's own, each called by the address that [[load]] found.
+    @indirect fn create_instance(f: u64, what: u64) -> Instance
+    @indirect fn request_adapter(f: u64, i: Instance, options: AdapterOptions, move then: Then) -> u64
+    @indirect fn process_events(f: u64, i: Instance)
+    @indirect fn create_surface(f: u64, i: Instance, what: Described) -> Shown
+    @indirect fn request_device(f: u64, a: Adapter, what: DeviceOptions, move then: Then) -> u64
+    @indirect fn capabilities(f: u64, s: Shown, a: Adapter, mut out: Capabilities) -> u32
+    @indirect fn free_capabilities(f: u64, move what: Capabilities)
+    @indirect fn configure(f: u64, s: Shown, how: Configuration)
+    @indirect fn unconfigure(f: u64, s: Shown)
+    @indirect fn next_texture(f: u64, s: Shown, mut out: NextTexture)
+    @indirect fn present(f: u64, s: Shown) -> u32
+    @indirect fn queue_of(f: u64, d: Device) -> Queue
+    @indirect fn create_module(f: u64, d: Device, what: Described) -> Module
+    @indirect fn create_pipeline(f: u64, d: Device, what: PipelineOptions) -> Pipeline
+    @indirect fn layout_of(f: u64, p: Pipeline, group: u32) -> Layout
+    @indirect fn create_buffer(f: u64, d: Device, what: BufferOptions) -> Buffer
+    @indirect fn create_texture(f: u64, d: Device, what: TextureOptions) -> Texture
+    @indirect fn view_texture(f: u64, t: Texture, what: u64) -> TextureView
+    @indirect fn create_sampler(f: u64, d: Device, what: SamplerOptions) -> Sampler
+    @indirect fn create_group(f: u64, d: Device, what: GroupOptions) -> Group
+    @indirect fn create_encoder(f: u64, d: Device, what: u64) -> Encoder
+    @indirect fn begin_pass(f: u64, e: Encoder, what: PassOptions) -> Pass
+    @indirect fn set_pipeline(f: u64, p: Pass, line: Pipeline)
+    @indirect fn set_group(f: u64, p: Pass, index: u32, g: Group, count: std.ffi.CSize, @ptr offsets: [u32])
+    @indirect fn set_scissor(f: u64, p: Pass, x: u32, y: u32, width: u32, height: u32)
+    @indirect fn draw(f: u64, p: Pass, corners: u32, times: u32, first_corner: u32, first: u32)
+    @indirect fn end_pass(f: u64, p: Pass)
+    @indirect fn finish(f: u64, e: Encoder, what: u64) -> Commands
+    @indirect fn submit(f: u64, q: Queue, count: std.ffi.CSize, @ptr what: [Commands])
+    @indirect fn write_shapes(f: u64, q: Queue, b: Buffer, at: u64, @ptr what: [panel.Shape], bytes: std.ffi.CSize)
+    @indirect fn write_numbers(f: u64, q: Queue, b: Buffer, at: u64, @ptr what: [f32], bytes: std.ffi.CSize)
+    @indirect fn write_bytes(f: u64, q: Queue, b: Buffer, at: u64, @ptr what: [u8], bytes: std.ffi.CSize)
+    @indirect fn write_texture(f: u64, q: Queue, to: TextureSpot, @ptr what: [u32], bytes: std.ffi.CSize, how: Rows, size: Extent)
+    @indirect fn release(f: u64, object: u64)
+}
+
+// Each kind of thing has a type of its own, so that none can be taken for another.
+@repr(transparent) @derive(Copy) pub struct Instance { raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Adapter { raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Device { raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Queue { raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Shown { raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Module { raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Pipeline { raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Layout { raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Buffer { raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Texture { raw: u64 }
+@repr(transparent) @derive(Copy) pub struct TextureView { raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Sampler { raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Group { raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Encoder { raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Pass { raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Commands { raw: u64 }
+
+/// `Dl_info`.
+@repr(C) @derive(Copy) pub struct Whose { file: u64, base: u64, name: u64, address: u64 }
+
+/// `WGPUStringView`. Without an address it says nothing.
+@repr(C) @derive(Copy) pub struct Text { at: u64 = 0, bytes: u64 = 0xFFFF_FFFF_FFFF_FFFF }
+/// Any description of only a `nextInChain` and a label: `WGPUSurfaceDescriptor`, `WGPUShaderModuleDescriptor`.
+@repr(C) @derive(Copy) pub struct Described { more: u64, label: Text = Text {} }
+/// `WGPURequestAdapterCallbackInfo` and the other two like it.
+@repr(C) @derive(Copy) pub struct Then { more: u64 = 0, mode: u32 = 3, pad: u32 = 0, call: u64, with: u64, and: u64 = 0 }
+/// `WGPUUncapturedErrorCallbackInfo`.
+@repr(C) @derive(Copy) pub struct OnError { more: u64 = 0, call: u64, with: u64, and: u64 = 0 }
+@repr(C) @derive(Copy) pub struct AdapterOptions { more: u64 = 0, level: u32 = 2, power: u32 = 1, only_software: u32 = 0, backend: u32 = 0, shown: Shown }
+@repr(C) @derive(Copy)
+pub struct DeviceOptions { more: u64 = 0, label: Text = Text {}, features: u64 = 0, feature_list: u64 = 0, limits: u64 = 0, queue: Described = Described { more: 0 }, on_lost: Then, on_error: OnError }
+
+/// The three ways to say where a surface is, each a `WGPUChainedStruct` first.
+@repr(C) @derive(Copy) pub struct FromXcb { next: u64 = 0, kind: u32 = 9, pad: u32 = 0, connection: u64, window: u32, end: u32 = 0 }
+@repr(C) @derive(Copy) pub struct FromWin32 { next: u64 = 0, kind: u32 = 5, pad: u32 = 0, module: u64, window: u64 }
+@repr(C) @derive(Copy) pub struct FromMetal { next: u64 = 0, kind: u32 = 4, pad: u32 = 0, layer: u64 }
+/// `WGPUShaderSourceWGSL`.
+@repr(C) @derive(Copy) pub struct FromWgsl { next: u64 = 0, kind: u32 = 2, pad: u32 = 0, code: Text }
+
+@repr(C) @derive(Copy)
+pub struct Capabilities { more: u64 = 0, usages: u64 = 0, formats: u64 = 0, format_list: u64 = 0, modes: u64 = 0, mode_list: u64 = 0, alphas: u64 = 0, alpha_list: u64 = 0 }
+@repr(C) @derive(Copy)
+pub struct Configuration { more: u64 = 0, device: Device, format: u32, pad: u32 = 0, usage: u64 = 0x10, width: u32, height: u32, views: u64 = 0, view_list: u64 = 0, alpha: u32 = 0, mode: u32 }
+@repr(C) @derive(Copy) pub struct NextTexture { more: u64 = 0, texture: Texture = Texture { raw: 0 }, status: u32 = 0, pad: u32 = 0 }
+
+@repr(C) @derive(Copy) pub struct BufferOptions { more: u64 = 0, label: Text = Text {}, usage: u64, size: u64, mapped: u32 = 0, pad: u32 = 0 }
+@repr(C) @derive(Copy) pub struct Extent { width: u32, height: u32, layers: u32 = 1 }
+@repr(C) @derive(Copy)
+pub struct TextureOptions { more: u64 = 0, label: Text = Text {}, usage: u64, shape: u32 = 2, size: Extent, format: u32, levels: u32 = 1, samples: u32 = 1, pad: u32 = 0, views: u64 = 0, view_list: u64 = 0 }
+@repr(C) @derive(Copy) pub struct TextureSpot { texture: Texture, level: u32 = 0, x: u32 = 0, y: u32 = 0, z: u32 = 0, aspect: u32 = 1, pad: u32 = 0 }
+@repr(C) @derive(Copy) pub struct Rows { offset: u64 = 0, bytes: u32, rows: u32 }
+@repr(C) @derive(Copy)
+pub struct SamplerOptions { more: u64 = 0, label: Text = Text {}, across: u32 = 1, down: u32 = 1, deep: u32 = 1, larger: u32 = 2, smaller: u32 = 2, levels: u32 = 1, from: f32 = 0.0, to: f32 = 32.0, compare: u32 = 0, stretch: u16 = 1, pad: u16 = 0 }
+
+@repr(C) @derive(Copy) pub struct Stage { more: u64 = 0, module: Module, entry: Text, constants: u64 = 0, constant_list: u64 = 0, count: u64 = 0, list: u64 = 0 }
+@repr(C) @derive(Copy) pub struct Primitive { more: u64 = 0, shape: u32 = 4, strip: u32 = 0, front: u32 = 1, cull: u32 = 1, unclipped: u32 = 0, pad: u32 = 0 }
+@repr(C) @derive(Copy) pub struct Samples { more: u64 = 0, count: u32 = 1, mask: u32 = 0xFFFF_FFFF, alpha: u32 = 0, pad: u32 = 0 }
+@repr(C) @derive(Copy)
+pub struct PipelineOptions { more: u64 = 0, label: Text = Text {}, layout: u64 = 0, corners: Stage, primitive: Primitive = Primitive {}, depth: u64 = 0, samples: Samples = Samples {}, pixels: u64 }
+@repr(C) @derive(Copy) pub struct Target { more: u64 = 0, format: u32, pad: u32 = 0, blend: u64, mask: u64 = 0xF }
+/// What is there is kept as far as the new isn't: for colors that are already multiplied by their alpha.
+@repr(C) @derive(Copy) pub struct Blend { color: BlendPart = BlendPart {}, alpha: BlendPart = BlendPart {} }
+@repr(C) @derive(Copy) pub struct BlendPart { add: u32 = 1, new: u32 = 2, old: u32 = 6 }
+
+@repr(C) @derive(Copy) pub struct GroupOptions { more: u64 = 0, label: Text = Text {}, layout: Layout, count: u64, list: u64 }
+@repr(C) @derive(Copy) pub struct Entry { more: u64 = 0, place: u32, pad: u32 = 0, buffer: Buffer = Buffer { raw: 0 }, offset: u64 = 0, size: u64 = 0, sampler: Sampler = Sampler { raw: 0 }, view: TextureView = TextureView { raw: 0 } }
+@repr(C) @derive(Copy) pub struct PassOptions { more: u64 = 0, label: Text = Text {}, count: u64 = 1, list: u64, depth: u64 = 0, queries: u64 = 0, times: u64 = 0 }
+@repr(C) @derive(Copy)
+pub struct Attachment { more: u64 = 0, view: TextureView, slice: u32 = 0xFFFF_FFFF, pad: u32 = 0, resolve: u64 = 0, load: u32 = 2, store: u32 = 1, red: f64, green: f64, blue: f64, alpha: f64 }
+
+/// The sizes C has for these. A field that is missing, or in excess, doesn't get past the compiler.
+priv type Same = bool where self
+priv const SIZES: Same = Same(
+    std.mem.size_of<Described>() == 24 && std.mem.size_of<Then>() == 40 && std.mem.size_of<OnError>() == 32 && std.mem.size_of<AdapterOptions>() == 32 && std.mem.size_of<DeviceOptions>() == 144
+    && std.mem.size_of<FromXcb>() == 32 && std.mem.size_of<FromWin32>() == 32 && std.mem.size_of<FromMetal>() == 24 && std.mem.size_of<FromWgsl>() == 32
+    && std.mem.size_of<Capabilities>() == 64 && std.mem.size_of<Configuration>() == 64 && std.mem.size_of<NextTexture>() == 24 && std.mem.size_of<BufferOptions>() == 48
+    && std.mem.size_of<TextureOptions>() == 80 && std.mem.size_of<TextureSpot>() == 32 && std.mem.size_of<Rows>() == 16 && std.mem.size_of<Extent>() == 12 && std.mem.size_of<SamplerOptions>() == 64
+    && std.mem.size_of<Stage>() == 64 && std.mem.size_of<Primitive>() == 32 && std.mem.size_of<Samples>() == 24 && std.mem.size_of<PipelineOptions>() == 168 && std.mem.size_of<Target>() == 32
+    && std.mem.size_of<Blend>() == 24 && std.mem.size_of<GroupOptions>() == 48 && std.mem.size_of<Entry>() == 56 && std.mem.size_of<PassOptions>() == 64 && std.mem.size_of<Attachment>() == 72
+    && std.mem.size_of<panel.Shape>() == 80
+)

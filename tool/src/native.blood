@@ -54,6 +54,7 @@ pub fn Desk.tool(d: Desk, name: str, command: str, args: [str]) needs { World, s
     defer forget_tries(at, false)
     let all = d.with_paths(rest)?
     if (command == "render" || command == "speed") && is_many(numbers, all) { return d.many(t, command, numbers, all)? }
+    if command == "speed" && d.uses_gpu(name) { all.push("window=gpu") }
     let r = d.go(d.plainly(d.with_numbers(t, values(numbers)?, 0)?, both([command.clone()], all)), at, .Out)?
     if !r.is_fine() { fail Stop { text: r.stderr.trim() } }
 }
@@ -64,7 +65,7 @@ pub fn Desk.shown_and_timed(d: Desk, name: str, picture: str) -> str needs { Wor
     defer std.sys.Fs.close_quiet(move mine)
     let program = d.with_numbers(d.draft(at, name, [])?, [], 0)?
     let look = d.go(d.plainly(program, ["look", picture.clone()]), at, .Nothing)?
-    let cost = d.go(d.plainly(program, ["cost"]), at, .Nothing)?
+    let cost = d.go(d.plainly(program, ["cost", "window=${if d.uses_gpu(name) { "gpu" } else { "cpu" }}"]), at, .Nothing)?
     "${look.stdout.trim()}\n${cost.stdout.trim()}\n${look.stderr}${cost.stderr}"
 }
 /// Where a plugin's time goes, or its window's.
@@ -76,6 +77,7 @@ pub fn Desk.profile_of(d: Desk, name: str, args: [str]) needs { World } fails { 
     let (numbers, rest) = d.numbers_in(name, args)?
     let all: Vec<str> = [if window { "draw" } else { "speed" }]
     for a in d.with_paths([a.clone() for a in rest if a != "window"])? { all.push(a.clone()) }
+    if d.uses_gpu(name) { all.push("window=gpu") }
     let program = d.with_numbers(d.draft(at, name, [n.0.clone() for n in numbers])?, values(numbers)?, 0)?
     let start = d.watched(.Samples, at, program, all)?
     let samples = "$at/.made/samples"

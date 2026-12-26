@@ -1,0 +1,79 @@
+/// The window: fog that the graphics card draws, and four knobs in it.
+namespace ectoplasm
+
+/// The fog. It thickens with the sound, and has as many faces as there are voices.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn fog(p: vec2f, t: f32) -> f32 {
+    let bend = vec2f(gnoise3(vec3f(p * 1.7, t)), gnoise3(vec3f(p * 1.7 + 9.0, t)));
+    return fbm(p * 2.2 + bend * (0.6 + params.drift) - vec2f(0.0, t), 4) + 0.5;
+}
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let wide = frame.resolution.x / frame.resolution.y;
+    let p = vec2f((uv.x - 0.5) * wide, uv.y - 0.5);
+    let t = params.turn;
+    var body = 0.0;
+    var holes = 0.0;
+    for (var i = 0; i < 5; i++) {
+        let n = f32(i);
+        let here = clamp(params.ghosts - n, 0.0, 1.0);
+        let at = vec2f((n - (params.ghosts - 1.0) * 0.5) * 0.36, -0.1 + 0.05 * sin(t * 3.0 + n * 2.1));
+        // It rises, and leans with the mouse.
+        let q = (p - at - (frame.pointer - 0.5) * 0.04 * (n + 1.0)) / (0.75 + 0.35 * params.level);
+        let head = exp(-dot(q * vec2f(7.0, 5.0), q * vec2f(7.0, 5.0)));
+        let robe = smoothstep(0.17 + 0.05 * sin(q.y * 22.0 + t * 9.0 + n), 0.0, abs(q.x)) * smoothstep(-0.04, 0.1, q.y) * smoothstep(0.5, 0.05, q.y);
+        body += here * (head + robe * 0.6);
+        let eyes = length((vec2f(abs(q.x), q.y) - vec2f(0.055, -0.015)) * vec2f(1.0, 0.7));
+        let mouth = length((q - vec2f(0.0, 0.085)) * vec2f(1.0, 0.5 - 0.3 * params.level));
+        holes += here * (smoothstep(0.036, 0.018, eyes) + smoothstep(0.034, 0.014, mouth));
+    }
+    let mist = fog(p, t);
+    let thick = clamp(mist * (0.35 + 0.5 * params.level) + body * (0.35 + 0.65 * mist) - holes * 0.85, 0.0, 1.4);
+    var color = mix(params.night.rgb, params.slime.rgb, smoothstep(0.1, 1.0, thick));
+    color += params.slime.rgb * pow(thick, 3.0) * (0.25 + 0.6 * params.level);
+    color *= 1.0 - 0.55 * smoothstep(0.3, 0.85, length(p * vec2f(0.8, 1.2)));
+    return vec4f(color + grain(px, 0.02), 1.0);
+}")
+pub struct Haunting { level: f32, turn: f32, ghosts: f32, drift: f32, slime: panel.Color, night: panel.Color }
+
+pub struct Face {
+    /// Where the fog is by now. It hurries when the voices do.
+    turn: f32
+    /// How many there are to see: one appears bit by bit.
+    ghosts: f32
+    level: f32
+}
+
+impl panel.Panel for Face {
+    fn size() -> panel.Size { panel.Size { width: 560, height: 340 } }
+    fn new() -> Self { Face { turn: 0.0, ghosts: 3.0, level: 0.0 } }
+    fn draw(mut face: Self, mut ui: panel.Ui) {
+        let p = ui.params<Params>()
+        let speed: f32 = p.speed
+        face.turn += (0.05 + 0.1 * speed) / 60.0
+        face.ghosts += (p.ghosts.to_f32() - face.ghosts) * 0.08
+        face.level += (ui.level(Meter.Level).min(1.0) - face.level) * 0.2
+        ui.animate()
+        let (slime, night) = (panel.hex(0x8CFFB0), panel.hex(0x0A0714))
+        gpu.paint(mut ui, ui.area(), Haunting { level: face.level, turn: face.turn, ghosts: face.ghosts, drift: p.drift, slime, night })
+
+        ui.theme = panel.dark(0x8CFFB0)
+        let area = ui.area().inset(16.0)
+        ui.text(area.cut_top(24.0), 15.0, .Left, slime.fade(0.8), "ectoplasm")
+        let row = area.cut_bottom(84.0).columns(4)
+        for (place, id) in [(row[0], Params.Id.Ghosts), (row[1], Params.Id.Speed), (row[2], Params.Id.Drift), (row[3], Params.Id.Mix)] {
+            let _ = ui.turn(place, id)
+            let cell = place
+            let at = cell.cut_top(52.0).center()
+            let (x, bright): (f32, f32) = (ui.normal(id), if ui.hovered(cell) { 1.0 } else { 0.75 })
+            // An eye that opens as far as the knob is turned.
+            ui.canvas.glow(at, 40.0, slime.fade(0.15 + 0.35 * x))
+            ui.canvas.arc(at, 20.0, 2.0, -0.38, 0.38, slime.fade(0.25))
+            ui.canvas.arc(at, 20.0, 4.0, -0.38, -0.379 + 0.759 * x, slime.fade(bright))
+            ui.canvas.disc(at, 3.0 + 9.0 * x, slime.fade(bright))
+            ui.canvas.disc(at, (1.0 + 9.0 * x) * 0.55, night)
+            ui.text(cell.cut_top(16.0), 12.0, .Center, slime.fade(0.9), ui.shown(id))
+            ui.text(cell, 10.0, .Center, slime.fade(0.6), ui.spec_at(vst.ParamId.index(id)).name)
+        }
+    }
+}

@@ -19,7 +19,7 @@ blood pkg fetch && blood build tool.main --dev -o ../.cache/bin/bloodcurdling
 run_windows = "echo Compiling the tool behind these commands... >&2 && (if exist ..\\.cache\\bin\\bloodcurdling.exe del ..\\.cache\\bin\\bloodcurdling.exe) && blood pkg fetch && blood build tool.main --dev -o ../.cache/bin/bloodcurdling.exe"
 
 [new]
-description = "Start a plugin: mise run new tape_echo [effect|instrument]"
+description = "Start a plugin: mise run new tape_echo [effect|instrument] [gpu]"
 run = [{ task = "tool" }, "bloodcurdling new"]
 
 [api]

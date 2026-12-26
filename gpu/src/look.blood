@@ -1,0 +1,126 @@
+/// A look: a struct that is a program for the graphics card.
+///
+/// ```blood
+/// @derive(Copy, gpu.Look)
+/// @gpu.Look(wgsl: r"
+/// fn shade(uv: vec2f, px: vec2f) -> vec4f {
+///     let far = length(uv - 0.5);
+///     return vec4f(params.tint.rgb, smoothstep(params.level, 0.0, far));
+/// }")
+/// pub struct Halo { level: f32, tint: panel.Color }
+/// ```
+///
+/// Its fields are what the program reads as `params`. `f32` stays one, a [[panel.Point]] is a `vec2f` and a
+/// [[panel.Color]] a `vec4f` from 0 to 1. The compiler reads the program too, so one that names a field that isn't there,
+/// or is wrong in another way, doesn't compile. It can call `hash12`, `vnoise`, `gnoise`, `fbm`, `rot2`, `mix_oklab`,
+/// `palette`, `grain`, `sd_round_box` and the others in [[HELPERS]].
+namespace gpu
+
+pub struct LookAttrs {
+    /// `fn shade(uv: vec2f, px: vec2f) -> vec4f`, and whatever it calls. `uv` goes from 0 to 1 and `px` counts pixels, both
+    /// from the top left. It returns red, green, blue and how much of them. `frame` has `resolution`, `time`, `dpr` and
+    /// `pointer`.
+    pub wgsl: str = ""
+}
+@deriver(gpu.derive_look, attrs: gpu.LookAttrs, uses: [gpu.internal.one, gpu.internal.two, gpu.internal.four, gpu.internal.gap, gpu.internal.join])
+pub trait Look {
+    /// The program, with the struct it reads.
+    fn wgsl() -> str
+    /// The fields, laid out as the card wants them.
+    fn numbers(look: Self) -> Vec<f32>
+}
+
+/// What every program can read.
+const FRAME: str = "struct Frame { resolution: vec2f, time: f32, dpr: f32, pointer: vec2f, seed: f32, pad0: f32, }
+@group(0) @binding(0) var<uniform> frame: Frame;
+"
+/// What it can call besides WGSL's own, from the `shader` package. The compiler only needs to know what they take: the
+/// whole text is more than it can read while it compiles.
+priv const HELPERS: str = "const PI: f32 = 3.14159265;
+const TAU: f32 = 6.28318531;
+fn pcg3d(v0: vec3u) -> vec3u { return vec3u(0u); }
+fn u01(h: u32) -> f32 { return 0.0; }
+fn cell_u(p: vec2f) -> vec2u { return vec2u(0u); }
+fn hash12(p: vec2f) -> f32 { return 0.0; }
+fn hash22(p: vec2f) -> vec2f { return vec2f(0.0); }
+fn hash32(p: vec2f) -> vec3f { return vec3f(0.0); }
+fn hash11(x: f32) -> f32 { return 0.0; }
+fn hash13(p: vec3f) -> f32 { return 0.0; }
+fn hash33(p: vec3f) -> vec3f { return vec3f(0.0); }
+fn vnoise(p: vec2f) -> f32 { return 0.0; }
+fn grad2(i: vec2f, f: vec2f) -> f32 { return 0.0; }
+fn gnoise(p: vec2f) -> f32 { return 0.0; }
+fn grad3(i: vec3f, f: vec3f) -> f32 { return 0.0; }
+fn gnoise3(p: vec3f) -> f32 { return 0.0; }
+fn fbm(p0: vec2f, octaves: i32) -> f32 { return 0.0; }
+fn rot2(p: vec2f, a: f32) -> vec2f { return vec2f(0.0); }
+fn aspect_uv(px: vec2f) -> vec2f { return vec2f(0.0); }
+fn srgb_to_linear(c: vec3f) -> vec3f { return vec3f(0.0); }
+fn linear_to_srgb(c: vec3f) -> vec3f { return vec3f(0.0); }
+fn linear_to_oklab(c: vec3f) -> vec3f { return vec3f(0.0); }
+fn oklab_to_linear(c: vec3f) -> vec3f { return vec3f(0.0); }
+fn srgb_to_oklab(c: vec3f) -> vec3f { return vec3f(0.0); }
+fn oklab_to_srgb(c: vec3f) -> vec3f { return vec3f(0.0); }
+fn mix_oklab(a: vec3f, b: vec3f, t: f32) -> vec3f { return vec3f(0.0); }
+fn palette(t: f32, a: vec3f, b: vec3f, c: vec3f, d: vec3f) -> vec3f { return vec3f(0.0); }
+fn luma(c: vec3f) -> f32 { return 0.0; }
+fn ign(px: vec2f) -> f32 { return 0.0; }
+fn bayer2(p: vec2u) -> u32 { return 0u; }
+fn bayer4(px: vec2f) -> f32 { return 0.0; }
+fn bayer8(px: vec2f) -> f32 { return 0.0; }
+fn grain(px: vec2f, amount: f32) -> f32 { return 0.0; }
+fn sd_round_box(p: vec2f, b: vec2f, r: f32) -> f32 { return 0.0; }
+"
+priv const PARAMS: str = "
+@group(0) @binding(1) var<uniform> params: Params;
+"
+
+@budget(max_steps: 400000000)
+pub fn derive_look(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+priv fn no(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let .Struct { linear: false, fields } = std.meta.def_info(s, s.target).shape else { fail no("", "`gpu.Look` goes on a struct, whose fields are what the program reads") }
+    let source: str = std.meta.attr_str(std.meta.def_attrs(s, s.target), "wgsl", "")?
+    if source.trim() == "" { fail no("", "it needs a program: `@gpu.Look(wgsl: r\"fn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }\")`") }
+    if fields.len() == 0 { fail no("", "it needs a field, such as `level: f32`") }
+    let one = std.meta.declared_use(s, "gpu.internal.one")?
+    let two = std.meta.declared_use(s, "gpu.internal.two")?
+    let four = std.meta.declared_use(s, "gpu.internal.four")?
+    let gap = std.meta.declared_use(s, "gpu.internal.gap")?
+    let join = std.meta.declared_use(s, "gpu.internal.join")?
+    let b = std.meta.builder(s)
+    let me = std.meta.param(mut b, 0)
+    let head: str = "struct Params { "
+    let parts: Vec<std.meta.Expr> = []
+    let at: u64 = 0
+    for f in fields {
+        let base = if f.refined is .Some(r) { r.base } else { f.ty }
+        let size: u64 = match std.meta.ty_node(s, base) {
+            .Scalar { kind: .F32 } => 1
+            .Named { def, .. } => match std.meta.def_info(s, def).name { "Point" => 2, "Color" => 4, _ => 0 }
+            _ => 0
+        }
+        if size == 0 { fail no(f.name, "a program can read `f32`, `panel.Point` and `panel.Color`, and `${f.name}` is none of them") }
+        // Two start at an even place, and four at every fourth.
+        let empty = (size - at % size) % size
+        if empty > 0 { let n = std.meta.u64_lit(mut b, empty); parts.push(quote { $gap($n) }) }
+        at += empty + size
+        let mine = std.meta.field_expr(mut b, me, f.name)
+        parts.push(if size == 1 { quote { $one($mine) } } else if size == 2 { quote { $two($mine) } } else { quote { $four($mine) } })
+        head.push("${f.name}: ${if size == 1 { "f32" } else if size == 2 { "vec2f" } else { "vec4f" }}, ")
+    }
+    let end = (4 - at % 4) % 4
+    if end > 0 { let n = std.meta.u64_lit(mut b, end); parts.push(quote { $gap($n) }) }
+    head.push("}\n")
+    // `FRAME` is two lines and `head` a third. The program's first line is what follows `r"`.
+    let last = source.split("\n").len()
+    let _ = try { shader.parse("$FRAME$head$source\n$PARAMS$HELPERS")? } catch { e => fail no("", "line ${std.num.clamp(e.line, 4, last + 3) - 3} of the program: ${e.msg}") }
+    let text = std.meta.str_lit(mut b, "$head$source")
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "wgsl", overflow: .Default, body: text }
+        std.meta.ImplFn { name: "numbers", overflow: .Default, body: quote { $join([..$parts]) } }
+    ])
+}

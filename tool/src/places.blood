@@ -19,7 +19,7 @@ pub struct Desk {
 }
 
 pub const HOMES: [str; 2] = ["plugins", "examples"]
-pub const PACKAGES: [str; 5] = ["vst", "surface", "panel", "dsp", "studio"]
+pub const PACKAGES: [str; 6] = ["vst", "surface", "panel", "gpu", "dsp", "studio"]
 
 pub fn linux() -> bool { std.os.target() is .Linux }
 pub fn mac() -> bool { std.os.target() is .MacOs }

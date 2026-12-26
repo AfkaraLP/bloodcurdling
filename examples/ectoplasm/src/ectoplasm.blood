@@ -1,0 +1,85 @@
+/// Ectoplasm: a chorus of up to five voices that aren't there.
+///
+/// Its window is drawn by the graphics card. Shows `gpu.paint`, and a shader that is a struct: [[Haunting]].
+namespace ectoplasm
+
+pub type Percent = f32 where self >= 0.0 && self <= 1.0
+pub type Speed = f32 where self >= 0.05 && self <= 5.0
+pub type Ghosts = u32 where self >= 1 && self <= 5
+
+@derive(Copy, vst.Params)
+pub struct Params {
+    ghosts: Ghosts = Ghosts(3)
+    @vst.Params(default: "0.4 Hz", curve: .Log)
+    speed: Speed
+    /// How far they drift from the note.
+    @vst.Params(default: "35 %")
+    drift: Percent
+    @vst.Params(default: "50 %")
+    mix: Percent
+}
+@derive(Copy, vst.Choice)
+pub enum Meter { Level }
+
+@derive(vst.Fuzz)
+pub struct Ectoplasm {
+    params: Params
+    past: [dsp.Delay; 2]
+    sways: [dsp.Lfo; 5]
+    mix: dsp.Smooth
+    drift: dsp.Smooth
+    /// How much of each voice is heard, so that one more doesn't click.
+    here: [dsp.Smooth; 5]
+    level: dsp.Follower
+}
+
+impl vst.Plugin<Params> for Ectoplasm {
+    fn info() -> vst.Info { vst.Info { name: "Ectoplasm", vendor: "Examples" } }
+
+    fn presets() -> Vec<vst.Preset> {
+        [
+            vst.Preset { name: "Whisper", set: ["Ghosts=2", "Drift=20 %", "Mix=35 %"] }
+            vst.Preset { name: "Choir", set: ["Ghosts=5", "Speed=0.25 Hz", "Drift=45 %", "Mix=60 %"] }
+            vst.Preset { name: "Possessed", set: ["Ghosts=4", "Speed=4 Hz", "Drift=90 %", "Mix=70 %"] }
+        ]
+    }
+
+    fn new(setup: vst.Setup, params: Params) -> Self {
+        let rate = setup.rate
+        Ectoplasm {
+            params, past: [dsp.Delay.new(rate, 0.04), dsp.Delay.new(rate, 0.04)], sways: [dsp.Lfo.new(0.0), dsp.Lfo.new(0.37), dsp.Lfo.new(0.71), dsp.Lfo.new(0.19), dsp.Lfo.new(0.53)]
+            mix: dsp.Smooth.new(rate, 0.02, params.mix), drift: dsp.Smooth.new(rate, 0.05, params.drift)
+            here: [dsp.Smooth.new(rate, 0.05, 1.0), dsp.Smooth.new(rate, 0.05, 0.0), dsp.Smooth.new(rate, 0.05, 0.0), dsp.Smooth.new(rate, 0.05, 0.0), dsp.Smooth.new(rate, 0.05, 0.0)]
+            level: dsp.Follower.new(rate, 0.01, 0.4)
+        }
+    }
+
+    fn process(mut plugin: Self, mut io: vst.Block) {
+        let p = plugin.params
+        let (rate, right) = (io.rate(), std.num.min(io.channels(), 2) - 1)
+        let loudest: f32 = 0.0
+        for i in 0..io.frames() {
+            let (l, r) = (io.get(0, i), io.get(right, i))
+            plugin.past[0].push(l)
+            plugin.past[1].push(r)
+            let (mix, drift) = (plugin.mix.next(p.mix), plugin.drift.next(p.drift))
+            let (left, other, count): (f32, f32, f32) = (0.0, 0.0, 0.0)
+            for v in 0..5 {
+                let here = plugin.here[v].next(if v < p.ghosts.to_u64() { 1.0 } else { 0.0 })
+                let sway = plugin.sways[v].next(.Sine, p.speed * (1.0 + 0.13 * v.to_f32()), rate)
+                if here < 0.0001 { continue }
+                let ago = rate * (0.011 + 0.003 * v.to_f32() + 0.006 * drift * sway)
+                // Every other one keeps to one side.
+                let side = if v == 0 { 0.5 } else if v % 2 == 0 { 0.8 } else { 0.2 }
+                left += here * (1.0 - side) * 2.0 * plugin.past[0].read(ago)
+                other += here * side * 2.0 * plugin.past[1].read(ago)
+                count += here
+            }
+            let fair = 1.0 / count.max(1.0).sqrt()
+            io.set(0, i, dsp.mix(l, left * fair, mix))
+            if right > 0 { io.set(right, i, dsp.mix(r, other * fair, mix)) }
+            loudest = plugin.level.next(l.abs().max(r.abs()))
+        }
+        io.meter(Meter.Level, loudest)
+    }
+}

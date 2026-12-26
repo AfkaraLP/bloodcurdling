@@ -1,0 +1,154 @@
+/// Finds wgpu, which is next to the plugin in its bundle.
+namespace gpu
+
+/// Where its functions are.
+@derive(Copy)
+struct Lib {
+    create_instance: u64
+    request_adapter: u64
+    process_events: u64
+    create_surface: u64
+    request_device: u64
+    capabilities: u64
+    free_capabilities: u64
+    configure: u64
+    unconfigure: u64
+    next_texture: u64
+    present: u64
+    queue_of: u64
+    create_module: u64
+    create_pipeline: u64
+    layout_of: u64
+    create_buffer: u64
+    create_texture: u64
+    view_texture: u64
+    create_sampler: u64
+    create_group: u64
+    create_encoder: u64
+    begin_pass: u64
+    set_pipeline: u64
+    set_group: u64
+    set_scissor: u64
+    draw: u64
+    end_pass: u64
+    finish: u64
+    submit: u64
+    write_buffer: u64
+    write_texture: u64
+    drop_instance: u64
+    drop_adapter: u64
+    drop_device: u64
+    drop_queue: u64
+    drop_surface: u64
+    drop_shader_module: u64
+    drop_render_pipeline: u64
+    drop_bind_group_layout: u64
+    drop_buffer: u64
+    drop_texture: u64
+    drop_texture_view: u64
+    drop_sampler: u64
+    drop_bind_group: u64
+    drop_command_encoder: u64
+    drop_render_pass_encoder: u64
+    drop_command_buffer: u64
+}
+priv fn find(library: u64, name: std.ffi.CStr) -> u64 needs { Wgpu } { if std.os.target() is .Windows { Wgpu.win_find(library, name) } else { Wgpu.dlsym(library, name) } }
+fn load(path: str) -> Option<Lib> needs { Wgpu } {
+    let l = open_library(path)
+    if l == 0 { return .None }
+    let f = Lib {
+        create_instance: find(l, c"wgpuCreateInstance")
+        request_adapter: find(l, c"wgpuInstanceRequestAdapter")
+        process_events: find(l, c"wgpuInstanceProcessEvents")
+        create_surface: find(l, c"wgpuInstanceCreateSurface")
+        request_device: find(l, c"wgpuAdapterRequestDevice")
+        capabilities: find(l, c"wgpuSurfaceGetCapabilities")
+        free_capabilities: find(l, c"wgpuSurfaceCapabilitiesFreeMembers")
+        configure: find(l, c"wgpuSurfaceConfigure")
+        unconfigure: find(l, c"wgpuSurfaceUnconfigure")
+        next_texture: find(l, c"wgpuSurfaceGetCurrentTexture")
+        present: find(l, c"wgpuSurfacePresent")
+        queue_of: find(l, c"wgpuDeviceGetQueue")
+        create_module: find(l, c"wgpuDeviceCreateShaderModule")
+        create_pipeline: find(l, c"wgpuDeviceCreateRenderPipeline")
+        layout_of: find(l, c"wgpuRenderPipelineGetBindGroupLayout")
+        create_buffer: find(l, c"wgpuDeviceCreateBuffer")
+        create_texture: find(l, c"wgpuDeviceCreateTexture")
+        view_texture: find(l, c"wgpuTextureCreateView")
+        create_sampler: find(l, c"wgpuDeviceCreateSampler")
+        create_group: find(l, c"wgpuDeviceCreateBindGroup")
+        create_encoder: find(l, c"wgpuDeviceCreateCommandEncoder")
+        begin_pass: find(l, c"wgpuCommandEncoderBeginRenderPass")
+        set_pipeline: find(l, c"wgpuRenderPassEncoderSetPipeline")
+        set_group: find(l, c"wgpuRenderPassEncoderSetBindGroup")
+        set_scissor: find(l, c"wgpuRenderPassEncoderSetScissorRect")
+        draw: find(l, c"wgpuRenderPassEncoderDraw")
+        end_pass: find(l, c"wgpuRenderPassEncoderEnd")
+        finish: find(l, c"wgpuCommandEncoderFinish")
+        submit: find(l, c"wgpuQueueSubmit")
+        write_buffer: find(l, c"wgpuQueueWriteBuffer")
+        write_texture: find(l, c"wgpuQueueWriteTexture")
+        drop_instance: find(l, c"wgpuInstanceRelease")
+        drop_adapter: find(l, c"wgpuAdapterRelease")
+        drop_device: find(l, c"wgpuDeviceRelease")
+        drop_queue: find(l, c"wgpuQueueRelease")
+        drop_surface: find(l, c"wgpuSurfaceRelease")
+        drop_shader_module: find(l, c"wgpuShaderModuleRelease")
+        drop_render_pipeline: find(l, c"wgpuRenderPipelineRelease")
+        drop_bind_group_layout: find(l, c"wgpuBindGroupLayoutRelease")
+        drop_buffer: find(l, c"wgpuBufferRelease")
+        drop_texture: find(l, c"wgpuTextureRelease")
+        drop_texture_view: find(l, c"wgpuTextureViewRelease")
+        drop_sampler: find(l, c"wgpuSamplerRelease")
+        drop_bind_group: find(l, c"wgpuBindGroupRelease")
+        drop_command_encoder: find(l, c"wgpuCommandEncoderRelease")
+        drop_render_pass_encoder: find(l, c"wgpuRenderPassEncoderRelease")
+        drop_command_buffer: find(l, c"wgpuCommandBufferRelease")
+    }
+    // The newest of those above, and the oldest: another version's library has other structs too.
+    if f.create_instance == 0 || f.free_capabilities == 0 || f.request_device == 0 || f.present == 0 || f.write_texture == 0 { .None } else { .Some(f) }
+}
+priv fn open_library(path: str) -> u64 needs { Wgpu } {
+    if std.os.target() is .Windows { return Wgpu.win_load(wide(path)) }
+    // RTLD_NOW. It's never closed: a driver may have left threads in it.
+    provide { std.mem.Arena } { try { Wgpu.dlopen(std.ffi.CStr.from_str(path)?, 2) } catch { std.Malformed { .. } => 0 } }
+}
+priv fn wide(text: str) -> Vec<u16> {
+    let out = std.utf16.utf8_to_utf16(text)
+    out.push(0)
+    out
+}
+/// What `BLOOD_GPU` says: `off` to draw without the graphics card, or the library to use.
+fn wish() -> str needs { Wgpu } {
+    if std.os.target() is .Windows {
+        let room = [0u16; 512]
+        let n = Wgpu.win_getenv(wide("BLOOD_GPU"), mut room, 512).to_u64()
+        return if n < 512 { std.utf16.utf16_to_utf8_lossy(room[0..n]) } else { "" }
+    }
+    if Wgpu.getenv(c"BLOOD_GPU") is .Some(text) { text.to_str() ?? "" } else { "" }
+}
+/// The library's place: in the folder that this code itself was loaded from.
+fn beside() -> str needs { Wgpu, std.Unsafe } {
+    let here = Wgpu.wrong().raw()
+    if std.os.target() is .Windows {
+        let (module, room): (u64, [u16; 1024]) = (0, [0; 1024])
+        let _ = Wgpu.win_module(4 | 2, here, mut module)
+        let n = Wgpu.win_path(module, mut room, 1024).to_u64()
+        return "${folder(std.utf16.utf16_to_utf8_lossy(room[0..std.num.min(n, 1023)]), "\\")}\\wgpu_native.dll"
+    }
+    let mine = Whose { file: 0, base: 0, name: 0, address: 0 }
+    if Wgpu.whose(here, mut mine) == 0 || mine.file == 0 { return "" }
+    let path = text_at(mine.file)
+    "${folder(path, "/")}/libwgpu_native.${if std.os.target() is .MacOs { "dylib" } else { "so" }}"
+}
+priv fn folder(path: str, mark: str) -> str {
+    let parts = path.split(mark)
+    if parts.len() < 2 { return "." }
+    std.text.join(parts.slice(0, parts.len() - 1), mark)
+}
+priv fn text_at(at: u64) -> str needs { std.Unsafe } {
+    let bytes: Vec<u8> = []
+    let p = std.ffi.Ptr.from_raw<u8>(at)
+    loop (i: u64 = 0) { let c = p.read_at(i); if c == 0 || i > 4096 { break }; bytes.push(c); continue(i + 1) }
+    std.text.from_utf8(bytes) ?? ""
+}

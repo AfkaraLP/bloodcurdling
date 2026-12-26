@@ -69,6 +69,7 @@
 | 🧛 | **The compiler plays your plugin.** If it traps, allocates, makes a NaN or cares how blocks are cut, there is no build. | `@derive(vst.Fuzz)` |
 | 🔬 | **Then it gets tortured natively**, for about a minute of sound: knobs at their extremes, 24 keys at once, blocks from 1 to 4096 frames. | `mise run check` |
 | 🪟 | **A window for free**, with a control for every parameter. Draw your own when you feel fancy. | `Face {}` |
+| 🔮 | **Or let the graphics card draw it**, on all three systems. The same `draw`, a millisecond a frame at any size, and shaders that are structs. | `mise run new hex effect gpu` |
 | 🎹 | **Voices, MPE, sidechain, presets, tempo, samples in the background**, all handled. | reading [the guide](GUIDE.md) |
 | 🚀 | **Eight notes at once with SIMD.** The synth that `mise run new` digs up plays 8 notes on **about 0.2 %** of one i5-1135G7 core. | your soul (MIT licensed) |
 
@@ -157,7 +158,7 @@ impl panel.Panel for Face { fn new() -> Self { Face {} } }
 
 That's [`examples/gain`](examples/gain/src/gain.blood). It even has a test.
 
-## ⚰️ THE CRYPT: 14 PLUGINS! *14!!*
+## ⚰️ THE CRYPT: 15 PLUGINS! *15!!*
 
 *Family portraits, taken by `mise run look` (they do show up in photographs):*
 
@@ -177,6 +178,8 @@ That's [`examples/gain`](examples/gain/src/gain.blood). It even has a test.
 | `tremolo` | `echo` |
 | ![Arp's window](docs/arp.png) | ![XY Filter's window](docs/xy_filter.png) |
 | `arp` | `xy_filter` |
+| ![Ectoplasm's window](docs/ectoplasm.png) | |
+| `ectoplasm`, seen by a graphics card | |
 
 ### 🍼 Baby bats
 
@@ -204,6 +207,7 @@ Whole plugins, each raised from the grave by an AI in one night (well, half an h
 | 🥁 [`bonebox`](examples/bonebox/src/bonebox.blood) | eight drums made from nothing, and a grid to paint them on |
 | 🪦 [`mausoleum`](examples/mausoleum/src/mausoleum.blood) | a reverb of up to ten seconds, as a waterfall to turn around |
 | 🕸️ [`tetrad`](examples/tetrad/src/tetrad.blood) | an FM synth whose four operators bite each other |
+| 👻 [`ectoplasm`](examples/ectoplasm/src/face.blood) | a chorus of voices that aren't there, and a window that is one shader: **your graphics card is now haunted** |
 | ❄️ [`rime`](examples/rime/src/rime.blood) | paint frost on a spectrogram, and what's under it freezes |
 
 Want something polyphonic? `mise run new my_synth instrument` digs up a synth with sixteen notes, ready to be ruined by you.

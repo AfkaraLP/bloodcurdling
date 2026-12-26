@@ -3,10 +3,10 @@ namespace panel
 
 /// An open window with a panel in it.
 pub struct Window<P> {
-    priv surface: surface.Surface
+    pub surface: surface.Surface
     priv link: vst.Link
     priv face: P
-    priv ui: Ui
+    pub ui: Ui
     /// Whether the user did something, or the plugin did, and how many frames the last drawing is ago.
     priv dirty: bool
     priv stale: bool
@@ -48,17 +48,27 @@ priv fn on<P: Panel + std.Storable>(view: u64, step: Step) needs { surface.Syste
 }
 
 priv fn open<P: Panel + std.Storable>(parent: vst.Parent, link: vst.Link, width: u32, height: u32) -> u64 needs { surface.System } {
-    let .Some(s) = move surface.Surface.open(parent, width, height) else { return 0 }
+    let .Some(w) = move Window.open<P>(parent, link, width, height) else { return 0 }
+    w.tick()
+    std.hot.box_new<Box<Window<P>>>(Box.new(move w))
+}
+/// Opens one, with nothing on it yet. Something other than [[answer]] can show it, as the `gpu` package does: [[Window.turn]]
+/// draws, and what comes of it is on `ui.canvas`.
+pub fn Window.open<P: Panel>(parent: vst.Parent, link: vst.Link, width: u32, height: u32) -> Option<Window<P>> needs { surface.System } {
+    let .Some(s) = move surface.Surface.open(parent, width, height) else { return .None }
     let specs = [link.spec_at(i) for i in 0..link.count()]
     let ui = Ui.new(specs, Panel.size<P>(), s.width(), s.height())
     let w = Window<P> { surface: move s, link, face: Panel.new<P>(), ui, version: std.u64.MAX, marked: link.marks_since(std.u64.MAX).1, heard: std.u64.MAX, dirty: true, stale: false, since: 0 }
     w.ui.sync_presets(link.presets(), link.preset())
-    w.tick()
-    std.hot.box_new<Box<Window<P>>>(Box.new(move w))
+    .Some(move w)
 }
 
-/// Handles what the user did, and draws if anything changed.
+/// Handles what the user did, and shows it if anything changed.
 pub fn Window.tick<P: Panel>(mut w: Window<P>) needs { surface.System } {
+    if w.turn(false) || w.surface.is_exposed() { w.surface.show(w.ui.canvas.pixels.view_of()) }
+}
+/// Handles what the user did and draws if anything changed, in shapes or in pixels. Returns whether it drew.
+pub fn Window.turn<P: Panel>(mut w: Window<P>, shapes: bool) -> bool needs { surface.System } {
     w.ui.beat()
     w.sync()
     w.since += 1
@@ -66,7 +76,7 @@ pub fn Window.tick<P: Panel>(mut w: Window<P>) needs { surface.System } {
     // A press and its release can arrive together. Drawing between them lets a click be seen.
     loop {
         let more = w.read_events()
-        if w.surface.width() != w.ui.canvas.width || w.surface.height() != w.ui.canvas.height { w.ui.resize(w.surface.width(), w.surface.height()); w.dirty = true }
+        if w.ui.fit(w.surface.width(), w.surface.height(), shapes) { w.dirty = true }
         if w.dirty || ((w.stale || w.ui.is_moving()) && w.since >= w.ui.pace()) {
             w.dirty = false
             w.stale = false
@@ -96,7 +106,7 @@ pub fn Window.tick<P: Panel>(mut w: Window<P>) needs { surface.System } {
         }
         if !more { break }
     }
-    if drew || w.surface.is_exposed() { w.surface.show(w.ui.canvas.pixels.view_of()) }
+    drew
 }
 
 /// Picks up what moved in the plugin.

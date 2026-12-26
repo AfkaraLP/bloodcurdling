@@ -4,5 +4,5 @@ Package {
     name: "tool"
     entry: "tool.main"
     toolchain: "0.0.23" // as in ../workspace.blood
-    deps: [Dep { name: "regex", source: .Blood, caps: [] }]
+    deps: [Dep { name: "regex", source: .Blood, caps: [] }, Dep { name: "zip", source: .Blood, caps: [] }]
 }

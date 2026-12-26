@@ -1,0 +1,51 @@
+/// What plugins that draw with the graphics card bring along: wgpu, as a library beside their own program in the bundle.
+/// Only those that name `gpu` in their package have it, and only for them the compiler reads that package.
+namespace tool
+
+/// The release, whose `webgpu.h` is what `gpu/src/wgpu.blood` was written from, and what each file has to be.
+priv const RELEASE: str = "https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1"
+priv fn System.wgpu(s: System) -> (str, str, str) {
+    match s {
+        .Linux => ("wgpu-linux-x86_64-release.zip", "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a", "libwgpu_native.so")
+        .Mac => ("wgpu-macos-aarch64-release.zip", "a5797a37b1adf720bcd5dcffb291edbbd5b7b14be0a3874c28e6393a655a7a3e", "libwgpu_native.dylib")
+        .Windows => ("wgpu-windows-x86_64-msvc-release.zip", "7e67d7445c42aeb85e30f88930fd8d7d83ee769e3390aeb1ada75ebf3cf78132", "wgpu_native.dll")
+    }
+}
+
+/// Whether a plugin draws with the graphics card.
+pub fn Desk.uses_gpu(d: Desk, name: str) -> bool needs { std.sys.Fs } { has(r#"Dep \{ name: "gpu""#, read("${d.work}/${d.home(name)}/package.blood") ?? "") }
+
+/// The library for a system, fetched once.
+priv fn Desk.wgpu(d: Desk, system: System) -> str needs { World } fails { Stop } {
+    let (file, sum, library) = system.wgpu()
+    let folder = "${d.root}/.cache/wgpu/${starting(sum, 12)}"
+    let out = "$folder/$library"
+    if exists(out) { return out }
+    make_folder(folder)?
+    let mine = lock(folder)?
+    defer std.sys.Fs.close_quiet(move mine)
+    if exists(out) { return out }
+    complain("Fetching wgpu for ${system.name()}, which draws with the graphics card...")
+    let packed = "$folder/$file"
+    let r = d.quietly("curl", ["-fsSL", "--retry", "5", "-o", packed.clone(), "$RELEASE/$file"], "")?
+    if !r.is_fine() { fail Stop { text: "can't fetch $RELEASE/$file:\n${r.stderr}" } }
+    let bytes = read_bytes(packed)?
+    let got = std.enc.hex_32(std.crypto.sha256(bytes))
+    if got != sum { remove(packed)?; fail Stop { text: "$RELEASE/$file isn't the file it was: its SHA-256 is $got, and not $sum" } }
+    let inner = try { zip.Archive.from_bytes(bytes)?.bytes("lib/$library", zip.Options.default())? } catch { _ => fail Stop { text: "can't read $file" } }
+    write_bytes("$out.new", inner)?
+    if system == .Mac { d.sign("$out.new")? }
+    put("$out.new", out)?
+    remove(packed)?
+    out
+}
+/// Puts it beside a plugin's `program`, if it's one that wants it.
+pub fn Desk.bring_wgpu(d: Desk, name: str, system: System, program: str) needs { World } fails { Stop } {
+    if !d.uses_gpu(name) { return }
+    let from = d.wgpu(system)?
+    let to = "${above(program)}/${leaf(from)}"
+    let bytes = read_bytes(from)?
+    if exists(to) && read_bytes(to)? == bytes { return }
+    write_bytes("$to.new", bytes)?
+    put("$to.new", to)?
+}

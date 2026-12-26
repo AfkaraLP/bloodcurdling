@@ -1,0 +1,194 @@
+/// What a [[Canvas]] notes down when something else does the painting: every shape, in the order they were drawn, as the
+/// numbers its edge is worked out from. The `gpu` package reads it. All places are in pixels, and already clipped.
+namespace panel
+
+/// How a [[Shape]]'s numbers are meant. `gpu/src/shapes.blood` has the other half of each.
+@derive(Copy, Eq)
+pub enum Kind { Box, Outline, Disc, Glow, Ring, ShortArc, LongArc, Path, Polygon, Curve, Area, Letter, Picture }
+pub fn Kind.code(k: Kind) -> u32 {
+    match k { .Box => 0, .Outline => 1, .Disc => 2, .Glow => 3, .Ring => 4, .ShortArc => 5, .LongArc => 6, .Path => 7, .Polygon => 8, .Curve => 9, .Area => 10, .Letter => 11, .Picture => 12 }
+}
+
+/// Four numbers next to each other, as graphics cards like them.
+@repr(C) @derive(Copy, Eq)
+pub struct Four { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0, pub w: f32 = 0.0 }
+
+/// One shape.
+@repr(C) @derive(Copy, Eq)
+pub struct Shape {
+    /// The pixels it may touch: left, top, right, bottom.
+    pub within: Four
+    /// Red, green, blue and how much of them, from 0 to 1.
+    pub ink: Four
+    pub a: Four
+    pub b: Four
+    pub kind: u32
+    /// Where its part of [[Tape.numbers]] begins, and how many pieces that is.
+    pub first: u32 = 0
+    pub count: u32 = 0
+    pub rest: u32 = 0
+}
+/// A picture of the plugin's own.
+pub struct Picture { pub pixels: Vec<u32>, pub width: u64, pub height: u64 }
+/// A program that paints a rectangle: see [[Canvas.program]].
+pub struct Painted { pub source: str, pub within: Four, pub over: Rect, pub time: f32, pub scale: f32, pub mouse: Point, pub first: u64, pub count: u64 }
+
+/// What to draw next.
+@derive(Copy, Eq)
+pub enum Turn {
+    Shapes { first: u64, count: u64 }
+    /// A single shape that shows a picture.
+    Picture { shape: u64, picture: u64 }
+    Program { program: u64 }
+}
+
+pub struct Tape {
+    /// What everything lies on.
+    pub back: Four
+    pub turns: Vec<Turn>
+    pub shapes: Vec<Shape>
+    pub numbers: Vec<f32>
+    pub pictures: Vec<Picture>
+    pub programs: Vec<Painted>
+}
+pub fn Tape.blank() -> Tape { Tape { back: Four {}, turns: [], shapes: [], numbers: [], pictures: [], programs: [] } }
+pub fn Tape.wipe(mut t: Tape, back: Four) {
+    t.back = back
+    t.turns.clear()
+    t.shapes.clear()
+    t.numbers.clear()
+    t.pictures.clear()
+    t.programs.clear()
+}
+pub fn Tape.clone_of(t: Tape) -> Tape {
+    Tape {
+        back: t.back, turns: t.turns.clone(), shapes: t.shapes.clone(), numbers: t.numbers.clone()
+        pictures: [Picture { pixels: p.pixels.clone(), width: p.width, height: p.height } for p in t.pictures], programs: [Painted { source: p.source.clone(), within: p.within, over: p.over, time: p.time, scale: p.scale, mouse: p.mouse, first: p.first, count: p.count } for p in t.programs]
+    }
+}
+fn four_of(c: Color) -> Four { Four { x: (c.red / 255.0).clamp(0.0, 1.0), y: (c.green / 255.0).clamp(0.0, 1.0), z: (c.blue / 255.0).clamp(0.0, 1.0), w: c.alpha.clamp(0.0, 1.0) } }
+
+/// Adds one, and joins it to the shapes before it if there are any.
+pub fn Tape.add(mut t: Tape, s: Shape) {
+    t.shapes.push(s)
+    let n = t.turns.len()
+    if n > 0 && t.turns[n - 1] is .Shapes { first, count } && first + count + 1 == t.shapes.len() { t.turns[n - 1] = .Shapes { first, count: count + 1 }; return }
+    t.turns.push(.Shapes { first: t.shapes.len() - 1, count: 1 })
+}
+
+/// How a tile of a path knows its pieces, and a band of a polygon its edges: both are cut up, so that no pixel has to
+/// look at what is nowhere near it.
+priv const TILE: u64 = 32
+priv const BAND: u64 = 16
+/// With this few there's nothing to gain.
+priv const FEW: u64 = 4
+
+/// A path, in tiles that never overlap: so a faded one is as strong where its pieces meet as anywhere else.
+pub fn Tape.path(mut t: Tape, s: Span, ps: [Point], half: f32, ink: Four) {
+    let pieces = std.num.max(ps.len() - 1, 1)
+    let shape = Shape { within: s.four(), ink, a: Four { x: half }, b: Four {}, kind: Kind.Path.code(), first: t.numbers.len().to_u32(), count: pieces.to_u32() }
+    if pieces <= FEW {
+        for i in 0..pieces { t.piece(ps, i) }
+        t.add(shape)
+        return
+    }
+    let across = (s.x1 - s.x0 + TILE - 1) / TILE
+    let down = (s.y1 - s.y0 + TILE - 1) / TILE
+    // First how many each tile has, then where each begins, and then what they are.
+    let held: Vec<u64> = Vec.filled(across * down, 0)
+    for i in 0..pieces { for y in 0..down { let (from, to) = reached(s, ps, i, half, y, across); for x in from..to { held[y * across + x] += 1 } } }
+    let first = t.numbers.len()
+    let next: Vec<u64> = []
+    let sum: u64 = 0
+    for n in held { next.push(sum); sum += n }
+    for _ in 0..sum * 4 { t.numbers.push(0.0) }
+    for i in 0..pieces {
+        let (a, b) = (ps[i], ps[std.num.min(i + 1, ps.len() - 1)])
+        for y in 0..down {
+            let (from, to) = reached(s, ps, i, half, y, across)
+            for x in from..to {
+                let at = first + next[y * across + x] * 4
+                t.numbers[at] = a.x
+                t.numbers[at + 1] = a.y
+                t.numbers[at + 2] = b.x
+                t.numbers[at + 3] = b.y
+                next[y * across + x] += 1
+            }
+        }
+    }
+    for y in 0..down { for x in 0..across {
+        let tile = y * across + x
+        if held[tile] == 0 { continue }
+        let (left, top) = (s.x0 + x * TILE, s.y0 + y * TILE)
+        let part = Span { x0: left, x1: std.num.min(left + TILE, s.x1), y0: top, y1: std.num.min(top + TILE, s.y1) }
+        t.add(Shape { within: part.four(), first: (first + (next[tile] - held[tile]) * 4).to_u32(), count: held[tile].to_u32(), ..shape })
+    } }
+}
+pub fn Tape.piece(mut t: Tape, ps: [Point], i: u64) {
+    let (a, b) = (ps[i], ps[std.num.min(i + 1, ps.len() - 1)])
+    t.numbers.push(a.x)
+    t.numbers.push(a.y)
+    t.numbers.push(b.x)
+    t.numbers.push(b.y)
+}
+/// Which tiles of a row a piece of a path can touch, the last excluded.
+priv fn reached(s: Span, ps: [Point], i: u64, half: f32, row: u64, across: u64) -> (u64, u64) {
+    let (a, b) = (ps[i], ps[std.num.min(i + 1, ps.len() - 1)])
+    let wide = half + 1.0
+    let top = (s.y0 + row * TILE).to_f32() - wide
+    let bottom = top + TILE.to_f32() + 2.0 * wide
+    if a.y.max(b.y) < top || a.y.min(b.y) > bottom { return (0, 0) }
+    // The part of it between the row's edges.
+    let (from, to) = (a.x, b.x)
+    if (b.y - a.y).abs() > 0.001 {
+        let slope = (b.x - a.x) / (b.y - a.y)
+        from = a.x + (a.y.clamp(top, bottom) - a.y) * slope
+        to = a.x + (b.y.clamp(top, bottom) - a.y) * slope
+    }
+    let size = TILE.to_f32()
+    let left = (from.min(to) - wide - s.x0.to_f32()) / size
+    let right = (from.max(to) + wide - s.x0.to_f32()) / size
+    if right < 0.0 || left >= across.to_f32() { return (0, 0) }
+    (within(left, 0, across), std.num.min(within(right, 0, across) + 1, across))
+}
+
+/// A polygon, in bands that each know the edges which cross them.
+pub fn Tape.polygon(mut t: Tape, s: Span, ps: [Point], ink: Four) {
+    let y = s.y0
+    while y < s.y1 {
+        let end = std.num.min(y + BAND, s.y1)
+        let (top, bottom) = (y.to_f32(), end.to_f32())
+        let first = t.numbers.len()
+        let (left, right): (f32, f32) = (1.0e9, -1.0e9)
+        for i in 0..ps.len() {
+            let (a, b) = (ps[i], ps[(i + 1) % ps.len()])
+            if a.y == b.y || a.y.max(b.y) < top || a.y.min(b.y) > bottom { continue }
+            left = left.min(a.x.min(b.x))
+            right = right.max(a.x.max(b.x))
+            for n in [a.x, a.y, b.x, b.y] { t.numbers.push(n) }
+        }
+        let band = Span { x0: within(left - 1.0, s.x0, s.x1), x1: within(right + 2.0, s.x0, s.x1), y0: y, y1: end }
+        let count = (t.numbers.len() - first) / 4
+        if count > 0 && band.x1 > band.x0 { t.add(Shape { within: band.four(), ink, a: Four {}, b: Four {}, kind: Kind.Polygon.code(), first: first.to_u32(), count: count.to_u32() }) }
+        y = end
+    }
+}
+
+/// A curve, sixteen columns at a time, each only as tall as the curve is there. `ys` has its height at every column's
+/// edge, from `side` columns before the first on.
+pub fn Tape.curve(mut t: Tape, s: Span, first: f32, ys: [f32], half: f32, side: u64, low: f32, high: f32, ink: Four) {
+    let at = t.numbers.len()
+    for y in ys { t.numbers.push(y) }
+    let x = s.x0
+    while x < s.x1 {
+        let end = std.num.min(x + BAND, s.x1)
+        let (top, bottom): (f32, f32) = (1.0e9, -1.0e9)
+        for y in ys[x - s.x0..end - s.x0 + 2 * side + 1] { top = top.min(y); bottom = bottom.max(y) }
+        let part = Span { x0: x, x1: end, y0: within((top - half - 1.0).max(low - half) - 1.0, s.y0, s.y1), y1: within((bottom + half + 1.0).min(high + half) + 2.0, s.y0, s.y1) }
+        if part.y1 > part.y0 { t.add(Shape { within: part.four(), ink, a: Four { x: first, y: half, z: s.x0.to_f32() }, b: Four {}, kind: Kind.Curve.code(), first: at.to_u32(), count: (2 * side + 1).to_u32() }) }
+        x = end
+    }
+}
+
+fn Span.four(s: Span) -> Four { Four { x: s.x0.to_f32(), y: s.y0.to_f32(), z: s.x1.to_f32(), w: s.y1.to_f32() } }
+fn Span.is_empty(s: Span) -> bool { s.x1 <= s.x0 || s.y1 <= s.y0 }

@@ -27,6 +27,18 @@ That is one bundle with a program for each system, and it works on all of them. 
 
 `.github/workflows/ci.yml` tries the framework, the examples and what `new` makes on all three, and keeps pictures of their windows.
 
+## On the graphics card
+
+`mise run new NAME effect gpu` does this by itself. For a plugin that is there already:
+
+1. `Dep { name: "gpu", allow_ffi: true }` in its `package.blood`.
+2. In `entry.blood`, `provide { surface.System, gpu.Wgpu } { gpu.answer<Face>(ask) }` in place of what is there for `panel.answer`.
+3. In a panel that reads or writes `ui.canvas.pixels`: there are none on a graphics card. `ui.canvas.image` draws a picture of your own, and `ui.canvas.paste` a whole canvas that you kept.
+
+It goes through [wgpu](https://github.com/gfx-rs/wgpu-native): Metal on a Mac, Direct3D 12 or Vulkan on Windows, Vulkan on Linux. Its library, 7 to 9 MB, is fetched once and lies in the bundle beside the plugin. Opening the window takes about a tenth of a second longer.
+
+Where there is no graphics card, or it stops answering, the processor draws the same, and standard error says why. `BLOOD_GPU=off` in the environment asks for that, and a path there is another library to use.
+
 ## A UI of your own
 
 `panel` can be left out. Answer `call.editor()` in `entry.blood` yourself. It asks five things (`Size`, `Open`, `Tick`, `Resize`, `Close`) and gives you the host's window and a `vst.Link` to the parameters.

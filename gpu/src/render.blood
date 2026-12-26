@@ -1,0 +1,359 @@
+/// Draws a [[panel.Tape]] on a surface with wgpu.
+namespace gpu
+
+/// Memory that wgpu's callbacks write to and that descriptions lie in while wgpu reads them.
+@derive(Copy)
+struct Desk { at: u64 }
+// The first words of it are what the callbacks leave there.
+const ADAPTER: u64 = 0
+const DEVICE: u64 = 8
+const FAILED: u64 = 16
+/// How much of the rest is in use.
+const USED: u64 = 24
+const DESK_BEGIN: u64 = 32
+const DESK_BYTES: u64 = 65536
+
+priv fn poke<T: std.Copy>(at: u64, move x: T) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<T>(at).write(move x) }
+priv fn peek<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.from_raw<T>(at).read() }
+/// Puts something where C can read it, and returns where that is. It stays until [[Desk.wipe]].
+fn Desk.put<T: std.Copy>(d: Desk, move x: T) -> u64 needs { std.Unsafe } {
+    let used = peek<u64>(d.at + USED)
+    let size = (std.mem.size_of<T>() + 7) / 8 * 8
+    // Everything that is put here is small, and it's wiped for each frame and each pipeline.
+    assert used + size <= DESK_BYTES
+    poke<T>(d.at + used, move x)
+    poke<u64>(d.at + USED, used + size)
+    d.at + used
+}
+fn Desk.wipe(d: Desk) needs { std.Unsafe } { poke<u64>(d.at + USED, DESK_BEGIN) }
+/// Whether something went wrong since the last time this was asked.
+fn Desk.failed(d: Desk) -> bool needs { std.Unsafe } { let x = peek<u64>(d.at + FAILED); poke<u64>(d.at + FAILED, 0); x != 0 }
+
+@c_fn("gpu_got_adapter") pub fn got_adapter(status: u32, adapter: u64, move message: Text, with: u64, and: u64) { provide { std.Unsafe } { provide { Wgpu } { if status == 1 { poke<u64>(with + ADAPTER, adapter) } else { say_text(message) } } } }
+@c_fn("gpu_got_device") pub fn got_device(status: u32, device: u64, move message: Text, with: u64, and: u64) { provide { std.Unsafe } { provide { Wgpu } { if status == 1 { poke<u64>(with + DEVICE, device) } else { say_text(message) } } } }
+// 2 and 3 are what it says when the plugin itself lets go of it.
+@c_fn("gpu_lost") pub fn lost(device: u64, why: u32, move message: Text, with: u64, and: u64) { provide { std.Unsafe } { if why != 2 && why != 3 { poke<u64>(with + FAILED, 1) } } }
+/// wgpu says what is wrong with a program in words, which are for whoever wrote it.
+@c_fn("gpu_wrong") pub fn wrong(device: u64, kind: u32, move message: Text, with: u64, and: u64) {
+    provide { std.Unsafe } { provide { Wgpu } {
+        poke<u64>(with + FAILED, 1)
+        say_text(message)
+    } }
+}
+priv fn say_text(message: Text) needs { Wgpu } {
+    let n = if message.at == 0 { 0 } else { std.num.min(message.bytes, 4000) }
+    let words = [0u8; 4000]
+    let _ = Wgpu.copy_out(mut words, message.at, std.ffi.CSize.from_u64(n))
+    say("gpu: ")
+    say_bytes(words[0..n])
+    say("\n")
+}
+priv fn say(text: str) needs { Wgpu } { say_bytes(std.bytes.of_str(text)) }
+priv fn say_bytes(b: [u8]) needs { Wgpu } {
+    if std.os.target() is .Windows { let _ = Wgpu.win_say(2, b, b.len().to_u32()) } else { let _ = Wgpu.say(2, b, std.ffi.CSize.from_u64(b.len())) }
+}
+
+/// A buffer on the card, and how many bytes it has.
+@derive(Copy)
+priv struct Store { buffer: Buffer, room: u64, usage: u64 }
+/// A picture on the card.
+@derive(Copy)
+priv struct Shot { texture: Texture, view: TextureView, group: Group, width: u32, height: u32 }
+/// A [[Look]]'s program on the card, or one that it wouldn't take.
+priv struct Loaded { source: str, works: bool, line: Pipeline, group: Group, frame: Store, params: Store, place: Store }
+/// What draws. It's made with a surface and lets go of everything in [[Renderer.close]].
+pub struct Renderer {
+    priv f: Lib
+    priv desk: Desk
+    priv instance: Instance
+    priv adapter: Adapter
+    priv device: Device
+    priv queue: Queue
+    priv shown: Shown
+    priv format: u32
+    priv mode: u32
+    priv alpha: u32
+    priv width: u32
+    priv height: u32
+    priv module: Module
+    priv shapes_line: Pipeline
+    priv pictures_line: Pipeline
+    priv sampler: Sampler
+    priv field: Store
+    priv screen: Store
+    priv shapes: Store
+    priv numbers: Store
+    priv group: Group
+    priv shots: Vec<Shot>
+    priv loaded: Vec<Loaded>
+}
+
+/// Gets a graphics card ready to draw on `s`. `.None` if there is none, or no wgpu.
+pub fn Renderer.open(mut s: surface.Surface) -> Option<Renderer> needs { Wgpu, surface.System, std.Unsafe } {
+    let wish = wish()
+    if wish == "off" { return .None }
+    let library = if wish == "" { beside() } else { wish }
+    let .Some(f) = load(library) else { return without("$library can't be loaded") }
+    let .Some(native) = s.native() else { return .None }
+    let desk = Desk { at: Wgpu.calloc(std.ffi.CSize.from_u64(1), std.ffi.CSize.from_u64(DESK_BYTES)) }
+    if desk.at == 0 { return .None }
+    desk.wipe()
+    let instance = Wgpu.create_instance(f.create_instance, 0)
+    let from = match native {
+        .Xcb { connection, window } => desk.put(FromXcb { connection, window })
+        .Win32 { window, module } => desk.put(FromWin32 { module, window })
+        .Metal { layer } => desk.put(FromMetal { layer })
+    }
+    let shown = Wgpu.create_surface(f.create_surface, instance, Described { more: from })
+    let _ = Wgpu.request_adapter(f.request_adapter, instance, AdapterOptions { shown }, move Then { call: Wgpu.got_adapter().raw(), with: desk.at })
+    Wgpu.process_events(f.process_events, instance)
+    let adapter = Adapter { raw: peek<u64>(desk.at + ADAPTER) }
+    if adapter.raw != 0 {
+        let told = Then { call: Wgpu.lost().raw(), with: desk.at }
+        let options = DeviceOptions { on_lost: told, on_error: OnError { call: Wgpu.wrong().raw(), with: desk.at } }
+        let _ = Wgpu.request_device(f.request_device, adapter, options, move Then { call: Wgpu.got_device().raw(), with: desk.at })
+        Wgpu.process_events(f.process_events, instance)
+    }
+    let device = Device { raw: peek<u64>(desk.at + DEVICE) }
+    let can = Capabilities {}
+    if device.raw != 0 { let _ = Wgpu.capabilities(f.capabilities, shown, adapter, mut can) }
+    if can.formats == 0 || can.modes == 0 {
+        if device.raw != 0 { Wgpu.release(f.drop_device, device.raw) }
+        if adapter.raw != 0 { Wgpu.release(f.drop_adapter, adapter.raw) }
+        Wgpu.release(f.drop_surface, shown.raw)
+        Wgpu.release(f.drop_instance, instance.raw)
+        Wgpu.free(desk.at)
+        return without(if adapter.raw == 0 { "there is no graphics card that can draw on this window" } else if device.raw == 0 { "the graphics card doesn't answer" } else { "the window takes no pictures from the graphics card" })
+    }
+    // Colors are numbers from 0 to 255 here as they are on the processor, so nothing may turn them into light: BGRA8Unorm
+    // or RGBA8Unorm.
+    let formats = [peek<u32>(can.format_list + 4 * i) for i in 0..can.formats]
+    let modes = [peek<u32>(can.mode_list + 4 * i) for i in 0..can.modes]
+    let format: u32 = if formats.contains(0x1B) { 0x1B } else if formats.contains(0x16) { 0x16 } else { formats[0] }
+    // The newest picture, or at once, or when the screen is ready for it, which can take the host's time.
+    let mode: u32 = if modes.contains(4) { 4 } else if modes.contains(3) { 3 } else { 1 }
+    let alpha: u32 = if can.alphas > 0 { peek<u32>(can.alpha_list) } else { 0 }
+    Wgpu.free_capabilities(f.free_capabilities, move can)
+
+    let queue = Wgpu.queue_of(f.queue_of, device)
+    let module = compile(f, desk, device, SHAPES)
+    let sampler = Wgpu.create_sampler(f.create_sampler, device, SamplerOptions {})
+    let none = Store { buffer: Buffer { raw: 0 }, room: 0, usage: 0 }
+    let r = Renderer {
+        f, desk, instance, adapter, device, queue, shown, format, mode, alpha, width: 0, height: 0, module, sampler
+        shapes_line: pipeline(f, desk, device, module, "corner", "shape", format), pictures_line: pipeline(f, desk, device, module, "corner", "pictured", format)
+        field: none, screen: none, shapes: none, numbers: none, group: Group { raw: 0 }, shots: [], loaded: []
+    }
+    let letters = panel.font_field()
+    while letters.len() % 4 != 0 { letters.push(0) }
+    r.field = r.store(STORAGE, letters.len())
+    r.screen = r.store(UNIFORM, 16)
+    Wgpu.write_bytes(f.write_buffer, queue, r.field.buffer, 0, letters, std.ffi.CSize.from_u64(letters.len()))
+    r.shapes = r.store(STORAGE, 80 * 512)
+    r.numbers = r.store(STORAGE, 4 * 8192)
+    r.regroup()
+    if desk.failed() { r.close(); return without("the graphics card refused what it's to draw with") }
+    .Some(move r)
+}
+/// It looks nearly the same without, so whoever wonders why it's slow has to be told.
+priv fn without(why: str) -> Option<Renderer> needs { Wgpu } { say("gpu: $why, so the processor draws\n"); .None }
+// Each can also be written to.
+priv const UNIFORM: u64 = 0x40 | 8
+priv const STORAGE: u64 = 0x80 | 8
+
+priv fn text_on(f: Desk, text: str) -> Text needs { Wgpu } {
+    let bytes = std.bytes.of_str(text)
+    let at = Wgpu.calloc(std.ffi.CSize.from_u64(1), std.ffi.CSize.from_u64(bytes.len() + 1))
+    let _ = Wgpu.copy_text(at, bytes, std.ffi.CSize.from_u64(bytes.len()))
+    Text { at, bytes: bytes.len() }
+}
+priv fn compile(f: Lib, desk: Desk, device: Device, source: str) -> Module needs { Wgpu, std.Unsafe } {
+    let code = text_on(desk, source)
+    let module = Wgpu.create_module(f.create_module, device, Described { more: desk.put(FromWgsl { code }) })
+    Wgpu.free(code.at)
+    module
+}
+priv fn pipeline(f: Lib, desk: Desk, device: Device, module: Module, corners: str, pixels: str, format: u32) -> Pipeline needs { Wgpu, std.Unsafe } {
+    let (first, second) = (text_on(desk, corners), text_on(desk, pixels))
+    let target = desk.put(Target { format, blend: desk.put(Blend {}) })
+    let stage = desk.put(Stage { module, entry: second, count: 1, list: target })
+    let line = Wgpu.create_pipeline(f.create_pipeline, device, PipelineOptions { corners: Stage { module, entry: first }, pixels: stage })
+    Wgpu.free(first.at)
+    Wgpu.free(second.at)
+    line
+}
+priv fn Renderer.store(r: Renderer, usage: u64, room: u64) -> Store needs { Wgpu } { Store { buffer: Wgpu.create_buffer(r.f.create_buffer, r.device, BufferOptions { usage, size: room }), room, usage } }
+/// Ties buffers and the like to a pipeline's places.
+priv fn Renderer.bind(r: Renderer, line: Pipeline, entries: [Entry]) -> Group needs { Wgpu, std.Unsafe } {
+    let list: u64 = 0
+    for e in entries { let at = r.desk.put(e); if list == 0 { list = at } }
+    let layout = Wgpu.layout_of(r.f.layout_of, line, 0)
+    let g = Wgpu.create_group(r.f.create_group, r.device, GroupOptions { layout, count: entries.len(), list })
+    Wgpu.release(r.f.drop_bind_group_layout, layout.raw)
+    g
+}
+priv fn Store.on(s: Store, place: u32) -> Entry { Entry { place, buffer: s.buffer, size: s.room } }
+priv fn Renderer.regroup(mut r: Renderer) needs { Wgpu, std.Unsafe } {
+    if r.group.raw != 0 { Wgpu.release(r.f.drop_bind_group, r.group.raw) }
+    r.group = r.bind(r.shapes_line, [r.shapes.on(0), r.numbers.on(1), r.field.on(2), r.screen.on(3)])
+    // A picture's own group has the shapes in it too.
+    while r.shots.len() > 0 { r.drop_shot(r.shots.len() - 1) }
+}
+priv fn Renderer.drop_shot(mut r: Renderer, i: u64) needs { Wgpu } {
+    let s = r.shots[i]
+    Wgpu.release(r.f.drop_bind_group, s.group.raw)
+    Wgpu.release(r.f.drop_texture_view, s.view.raw)
+    Wgpu.release(r.f.drop_texture, s.texture.raw)
+    r.shots.truncate(i)
+}
+/// The same buffer if it has room for this many bytes, or a larger one instead of it.
+priv fn Renderer.grown(r: Renderer, s: Store, bytes: u64) -> Store needs { Wgpu } {
+    if bytes <= s.room { return s }
+    Wgpu.release(r.f.drop_buffer, s.buffer.raw)
+    r.store(s.usage, std.num.max(bytes, s.room * 2))
+}
+
+/// Shows what is on the tape. Returns false if the card can't any more: then [[Renderer.close]] it.
+pub fn Renderer.show(mut r: Renderer, c: panel.Canvas) -> bool needs { Wgpu, std.Unsafe } {
+    let (width, height) = (c.width.to_u32(), c.height.to_u32())
+    if width == 0 || height == 0 { return true }
+    r.desk.wipe()
+    let changed = width != r.width || height != r.height
+    if changed { r.fit(width, height) }
+    let t = c.tape()
+    r.upload(t)
+    let next = NextTexture {}
+    Wgpu.next_texture(r.f.next_texture, r.shown, mut next)
+    if next.status > 2 {
+        // Too late, or the window is another by now. Once more, and if that's no use the next frame may be.
+        if next.texture.raw != 0 { Wgpu.release(r.f.drop_texture, next.texture.raw) }
+        r.fit(width, height)
+        next = NextTexture {}
+        Wgpu.next_texture(r.f.next_texture, r.shown, mut next)
+        if next.status > 2 || next.texture.raw == 0 { return next.status < 5 && !r.desk.failed() }
+    }
+    let view = Wgpu.view_texture(r.f.view_texture, next.texture, 0)
+    let e = Wgpu.create_encoder(r.f.create_encoder, r.device, 0)
+    let back = t.back
+    let on = r.desk.put(Attachment { view, red: back.x.to_f64(), green: back.y.to_f64(), blue: back.z.to_f64(), alpha: 1.0 })
+    let pass = Wgpu.begin_pass(r.f.begin_pass, e, PassOptions { list: on })
+    r.draw(pass, t, width, height)
+    Wgpu.end_pass(r.f.end_pass, pass)
+    Wgpu.release(r.f.drop_render_pass_encoder, pass.raw)
+    let commands = Wgpu.finish(r.f.finish, e, 0)
+    Wgpu.submit(r.f.submit, r.queue, std.ffi.CSize.from_u64(1), [commands])
+    let _ = Wgpu.present(r.f.present, r.shown)
+    Wgpu.release(r.f.drop_command_buffer, commands.raw)
+    Wgpu.release(r.f.drop_command_encoder, e.raw)
+    Wgpu.release(r.f.drop_texture_view, view.raw)
+    Wgpu.release(r.f.drop_texture, next.texture.raw)
+    !r.desk.failed()
+}
+priv fn Renderer.fit(mut r: Renderer, width: u32, height: u32) needs { Wgpu } {
+    r.width = width
+    r.height = height
+    Wgpu.configure(r.f.configure, r.shown, Configuration { device: r.device, format: r.format, width, height, alpha: r.alpha, mode: r.mode })
+    r.send(r.screen, [width.to_f32(), height.to_f32(), 0.0, 0.0])
+}
+priv fn Renderer.send(r: Renderer, to: Store, numbers: [f32]) needs { Wgpu } { Wgpu.write_numbers(r.f.write_buffer, r.queue, to.buffer, 0, numbers, std.ffi.CSize.from_u64(4 * numbers.len())) }
+/// Everything the frame needs, on its way to the card.
+priv fn Renderer.upload(mut r: Renderer, t: panel.Tape) needs { Wgpu, std.Unsafe } {
+    let had = r.shapes.room + r.numbers.room
+    r.shapes = r.grown(r.shapes, 80 * t.shapes.len())
+    r.numbers = r.grown(r.numbers, 4 * t.numbers.len())
+    if r.shapes.room + r.numbers.room != had { r.regroup() }
+    if t.shapes.len() > 0 { Wgpu.write_shapes(r.f.write_buffer, r.queue, r.shapes.buffer, 0, t.shapes, std.ffi.CSize.from_u64(80 * t.shapes.len())) }
+    if t.numbers.len() > 0 { r.send(r.numbers, t.numbers) }
+    for i in 0..t.pictures.len() {
+        let p = t.pictures[i]
+        let size = Extent { width: p.width.to_u32(), height: p.height.to_u32() }
+        if i < r.shots.len() && (r.shots[i].width != size.width || r.shots[i].height != size.height) { while r.shots.len() > i { r.drop_shot(r.shots.len() - 1) } }
+        if i == r.shots.len() {
+            // To sample and to write to, as BGRA8Unorm: that is how `0x00RRGGBB` lies in memory.
+            let texture = Wgpu.create_texture(r.f.create_texture, r.device, TextureOptions { usage: 4 | 2, size, format: 0x1B })
+            let view = Wgpu.view_texture(r.f.view_texture, texture, 0)
+            let group = r.bind(r.pictures_line, [r.shapes.on(0), r.screen.on(3), Entry { place: 4, view }, Entry { place: 5, sampler: r.sampler }])
+            r.shots.push(Shot { texture, view, group, width: size.width, height: size.height })
+        }
+        Wgpu.write_texture(r.f.write_texture, r.queue, TextureSpot { texture: r.shots[i].texture }, p.pixels, std.ffi.CSize.from_u64(4 * p.pixels.len()), Rows { bytes: 4 * size.width, rows: size.height }, size)
+    }
+}
+priv fn Renderer.draw(mut r: Renderer, pass: Pass, t: panel.Tape, width: u32, height: u32) needs { Wgpu, std.Unsafe } {
+    let none: [u32; 1] = [0]
+    let zero = std.ffi.CSize.from_u64(0)
+    // Which program was drawn how often: each time needs buffers of its own, as they are all sent before anything is drawn.
+    for turn in t.turns {
+        match turn {
+            .Shapes { first, count } => {
+                Wgpu.set_pipeline(r.f.set_pipeline, pass, r.shapes_line)
+                Wgpu.set_group(r.f.set_group, pass, 0, r.group, zero, none)
+                Wgpu.draw(r.f.draw, pass, 6, count.to_u32(), 0, first.to_u32())
+            }
+            .Picture { shape, picture } => {
+                Wgpu.set_pipeline(r.f.set_pipeline, pass, r.pictures_line)
+                Wgpu.set_group(r.f.set_group, pass, 0, r.shots[picture].group, zero, none)
+                Wgpu.draw(r.f.draw, pass, 6, 1, 0, shape.to_u32())
+            }
+            .Program { program } => {
+                let p = t.programs[program]
+                r.prepare(program, p.source, p.count)
+                let l = r.loaded[program]
+                if !l.works { continue }
+                r.send(l.frame, [p.over.width, p.over.height, p.time, p.scale, p.mouse.x, p.mouse.y, 0.0, 0.0])
+                r.send(l.params, t.numbers.slice(p.first, p.first + p.count))
+                r.send(l.place, [p.over.x, p.over.y, 0.0, 0.0])
+                let w = p.within
+                Wgpu.set_pipeline(r.f.set_pipeline, pass, l.line)
+                Wgpu.set_group(r.f.set_group, pass, 0, l.group, zero, none)
+                Wgpu.set_scissor(r.f.set_scissor, pass, w.x.to_u32(), w.y.to_u32(), (w.z - w.x).to_u32(), (w.w - w.y).to_u32())
+                Wgpu.draw(r.f.draw, pass, 3, 1, 0, 0)
+                Wgpu.set_scissor(r.f.set_scissor, pass, 0, 0, width, height)
+            }
+        }
+    }
+}
+/// Has the program that is drawn as number `i` ready.
+priv fn Renderer.prepare(mut r: Renderer, i: u64, source: str, count: u64) needs { Wgpu, std.Unsafe } {
+    if i < r.loaded.len() && r.loaded[i].source == source { return }
+    while r.loaded.len() > i { r.drop_loaded(r.loaded.len() - 1) }
+    let none = Store { buffer: Buffer { raw: 0 }, room: 0, usage: 0 }
+    let l = Loaded { source: source.clone(), works: false, line: Pipeline { raw: 0 }, group: Group { raw: 0 }, frame: none, params: none, place: none }
+    try {
+        let whole: str = "${shader.load_module("look", source)?.wgsl()}$PLACED"
+        let before = r.desk.failed()
+        let module = compile(r.f, r.desk, r.device, whole)
+        if !r.desk.failed() {
+            l.line = pipeline(r.f, r.desk, r.device, module, "gpu_corner", "gpu_pixel", r.format)
+            l.frame = r.store(UNIFORM, 32)
+            l.params = r.store(UNIFORM, 4 * std.num.max(count, 4))
+            l.place = r.store(UNIFORM, 16)
+            l.group = r.bind(l.line, [l.frame.on(0), l.params.on(1), l.place.on(2)])
+            l.works = !r.desk.failed()
+        }
+        if module.raw != 0 { Wgpu.release(r.f.drop_shader_module, module.raw) }
+        // Whatever failed earlier still did.
+        if before { poke<u64>(r.desk.at + FAILED, 1) }
+    } catch { e => say("gpu: ${e.text()}\n") }
+    r.loaded.push(move l)
+}
+priv fn Renderer.drop_loaded(mut r: Renderer, i: u64) needs { Wgpu } {
+    let l = r.loaded[i]
+    if l.group.raw != 0 { Wgpu.release(r.f.drop_bind_group, l.group.raw) }
+    if l.line.raw != 0 { Wgpu.release(r.f.drop_render_pipeline, l.line.raw) }
+    for s in [l.frame, l.params, l.place] { if s.buffer.raw != 0 { Wgpu.release(r.f.drop_buffer, s.buffer.raw) } }
+    r.loaded.truncate(i)
+}
+
+/// Lets go of everything, before the surface goes.
+pub fn Renderer.close(mut r: Renderer) needs { Wgpu } {
+    while r.loaded.len() > 0 { r.drop_loaded(r.loaded.len() - 1) }
+    while r.shots.len() > 0 { r.drop_shot(r.shots.len() - 1) }
+    let f = r.f
+    if r.width > 0 { Wgpu.unconfigure(f.unconfigure, r.shown) }
+    for (drop, raw) in [
+        (f.drop_bind_group, r.group.raw), (f.drop_buffer, r.shapes.buffer.raw), (f.drop_buffer, r.numbers.buffer.raw), (f.drop_buffer, r.screen.buffer.raw), (f.drop_buffer, r.field.buffer.raw)
+        (f.drop_sampler, r.sampler.raw), (f.drop_render_pipeline, r.shapes_line.raw), (f.drop_render_pipeline, r.pictures_line.raw), (f.drop_shader_module, r.module.raw)
+        (f.drop_queue, r.queue.raw), (f.drop_device, r.device.raw), (f.drop_adapter, r.adapter.raw), (f.drop_surface, r.shown.raw), (f.drop_instance, r.instance.raw)
+    ] { if raw != 0 { Wgpu.release(drop, raw) } }
+    Wgpu.free(r.desk.at)
+}
