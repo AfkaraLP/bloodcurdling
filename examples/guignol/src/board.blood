@@ -43,9 +43,12 @@ pub fn board(p: Params, rate: f32) -> Vec<f32> {
         let apart = (15.0 * grown).max(hz * 0.0165)
         let here = hz + apart * 0.42 * chance(m, 91)
         let seconds = (2.2 / (here * (0.034 + 0.012 * chance(m, 92)) + 1.5) * b.wood).min(0.7)
+        // The thump: all of it at the bottom, and nothing from 260 Hz up.
+        let thump = (dsp.log2(260.0 / here) / 1.2).clamp(0.0, 1.0)
+        seconds *= dsp.mix(1.0, b.boom, thump)
         let octave = dsp.log2(here / 1000.0)
         // A smaller board is the same board further up.
-        let db = given_off(if here < 250.0 { here / grown } else { here }) + b.tilt * octave.max(-1.0) + dull * (octave + 0.6).max(0.0) - 1.6 * away * (octave - 0.5).max(0.0)
+        let db = given_off(if here < 250.0 { here / grown } else { here }) + b.tilt * octave.max(-1.0) + dull * (octave + 0.6).max(0.0) - 1.6 * away * (octave - 0.5).max(0.0) + b.body * thump
         db += b.honk_db * hump(dsp.log2(here / b.honk) * 1.6) + hollow * hump(dsp.log2(here / 290.0) * 1.8)
         // Inside the piano, the lows of the board itself are nearer.
         db += (1.0 - away) * 0.6 * (1.0 - octave).max(0.0).min(3.0)

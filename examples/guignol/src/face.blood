@@ -101,7 +101,7 @@ priv fn Face.works(mut face: Face, mut ui: panel.Ui, p: Piano) {
         ui.animate()
         let ((a, b), (thick, color), (from, to)) = (ends[key], wire(key), p.hidden(key))
         // They end behind the hammers there, or behind the felt.
-        let low: f32 = if p == .Shroud { 258.0 } else { 282.0 }
+        let low: f32 = if p.is_veiled() { 258.0 } else { 282.0 }
         let b = if is_upright { at(a.x + (b.x - a.x) * (low - a.y) / (b.y - a.y), low) } else { b }
         for i in 0..wires(key + LOWEST) { let off = beside(key, i); blur(mut ui.canvas, at(a.x + off, a.y), at(b.x + off, b.y), swing.min(if key < 20 { 3.4 } else { 2.2 }), thick, color, from, to) }
     }
@@ -176,10 +176,10 @@ priv fn Face.step(mut face: Face, mut ui: panel.Ui, p: Params) {
 
 // --- The controls that stay
 
-priv const PIANOS: [Piano; 6] = [.Leviathan, .Countess, .Widow, .Shroud, .Revenant, .Rattlebones]
+priv const PIANOS: [Piano; 7] = [.Leviathan, .Countess, .Widow, .Shroud, .Revenant, .Rattlebones, .Moth]
 priv fn choose_piano(mut ui: panel.Ui, p: Params) {
-    let tabs = panel.rect(220.0, 46.0, 720.0, 24.0).columns(6)
-    for i in 0..6 {
+    let tabs = panel.rect(220.0, 46.0, 720.0, 24.0).columns(7)
+    for i in 0..7 {
         let is_on = PIANOS[i] == p.piano
         if ui.clicked_nth("piano", i, tabs[i]) { ui.set(Params.Id.Piano, i.to_f32()) }
         let (name, _) = PIANOS[i].about()

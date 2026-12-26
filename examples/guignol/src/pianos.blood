@@ -1,20 +1,24 @@
-/// Six pianos, as the numbers that set them apart.
+/// Seven pianos, as the numbers that set them apart.
 namespace guignol
 
 @derive(Copy, Eq, vst.Choice)
-pub enum Piano { Leviathan, Countess, Widow, Shroud, Revenant, Rattlebones }
+pub enum Piano { Leviathan, Countess, Widow, Shroud, Revenant, Rattlebones, Moth }
 
-/// What a piano is built like. The first one was measured against recordings of a real grand, and the others are changes to it.
+/// What a piano is built like. The first one was measured against recordings of a real grand, the last one against a felted upright, and the others are changes to the first.
 @derive(Copy)
 pub struct Build {
     /// The longest string in metres, and how stiff its wire is for its length.
     pub long: f32, pub stiff: f32
     /// The hammers: how hard, how sharply they harden when they are squeezed, how heavy, how fast, and where they strike as a part of the string.
     pub hard: f32, pub bite: f32, pub weight: f32, pub speed: f32, pub strike: f32
+    /// How much harder still they get from the middle to the top, where a soft one would smother the short strings.
+    pub top: f32
     /// How much sooner the bridge takes the sound out of the strings, and how much longer the wire itself would keep it.
     pub drain: f32, pub ring: f32
     /// The soundboard: its lowest resonance, how long the wood rings, how much brighter it is per octave above 1 kHz, and one place where it honks.
     pub low: f32, pub wood: f32, pub tilt: f32, pub honk: f32, pub honk_db: f32
+    /// How much louder the thump at the very bottom of the board is, in dB, and how much longer it lasts.
+    pub body: f32, pub boom: f32
     /// How far apart the strings of a key are tuned, in cents, and how unevenly it was looked after.
     pub sour: f32, pub worn: f32
     /// How well the dampers damp.
@@ -30,7 +34,7 @@ pub struct Build {
 
 pub fn Piano.build(p: Piano) -> Build {
     let grand = Build {
-        long: 1.95, stiff: 1.0
+        long: 1.95, stiff: 1.0, top: 0.0, body: 0.0, boom: 1.0
         hard: 0.0, bite: 0.0, weight: 1.0, speed: 1.0, strike: 1.0, drain: 1.0, ring: 1.0
         low: 52.0, wood: 1.0, tilt: 0.0, honk: 1000.0, honk_db: 0.0, sour: 1.0, worn: 0.25, damp: 1.0, knock: 1.0, iron: 1.0, shifts: true, wide: 0.42, level: 0.0
     }
@@ -41,6 +45,10 @@ pub fn Piano.build(p: Piano) -> Build {
         .Shroud => Build { long: 1.25, stiff: 1.9, hard: -1.4, bite: -0.5, weight: 1.25, speed: 0.8, drain: 0.9, ring: 0.45, low: 78.0, wood: 1.3, tilt: -2.6, honk: 330.0, honk_db: 2.5, sour: 0.7, worn: 0.5, damp: 0.7, knock: 1.8, iron: 0.1, shifts: false, wide: 0.30, level: -2.5, ..grand }
         .Revenant => Build { long: 1.55, stiff: 0.55, hard: 1.0, bite: -0.35, weight: 0.36, speed: 1.15, strike: 0.82, drain: 1.5, ring: 0.27, low: 96.0, wood: 0.8, tilt: 0.6, honk: 1500.0, honk_db: 3.0, sour: 1.0, worn: 0.45, damp: 1.5, knock: 1.2, iron: 0.15, wide: 0.34, level: 4.0, ..grand }
         .Rattlebones => Build { long: 1.12, stiff: 2.6, hard: 4.6, bite: -0.25, weight: 0.8, strike: 0.9, drain: 1.6, ring: 0.33, low: 98.0, wood: 1.2, tilt: 1.4, honk: 1250.0, honk_db: 4.0, sour: 7.5, worn: 1.0, damp: 0.55, knock: 1.9, iron: 0.8, shifts: false, wide: 0.24, level: 3.0, ..grand }
+        .Moth => Build {
+            long: 1.28, stiff: 1.37, hard: -2.52, top: 3.08, bite: -0.30, weight: 1.37, speed: 0.8, strike: 0.97, drain: 0.36, ring: 0.66, low: 49.0, body: 4.9, boom: 0.17, wood: 0.88, tilt: -4.27, honk: 317.0, honk_db: -7.3
+            sour: 1.40, worn: 0.5, damp: 0.7, knock: 0.72, iron: 0.1, shifts: false, wide: 0.51, level: -2.5
+        }
     }
 }
 
@@ -53,6 +61,7 @@ pub fn Piano.about(p: Piano) -> (str, str) {
         .Shroud => ("SHROUD", "felt between hammers and strings, for the small hours")
         .Revenant => ("REVENANT", "leather hammers and a frame of wood, Vienna, 1805")
         .Rattlebones => ("RATTLEBONES", "a saloon upright with a tack in every hammer")
+        .Moth => ("MOTH", "an upright gone soft with felt, close enough to breathe on")
     }
 }
 

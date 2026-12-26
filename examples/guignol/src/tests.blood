@@ -34,7 +34,7 @@ priv fn tone(xs: [f32], hz: f32) -> f32 {
 }
 /// How much of it is high, in decibels.
 priv fn treble(xs: [f32]) -> f32 { db([xs[i] - 2.0 * xs[i - 1] + xs[i - 2] for i in 2..xs.len()]) - db(xs) }
-priv const ALL: [Piano; 6] = [.Leviathan, .Countess, .Widow, .Shroud, .Revenant, .Rattlebones]
+priv const ALL: [Piano; 7] = [.Leviathan, .Countess, .Widow, .Shroud, .Revenant, .Rattlebones, .Moth]
 
 test "every piano plays every key, and none is far louder than another" {
     for p in ALL {
@@ -225,7 +225,7 @@ test "each key is under the mouse where it is drawn" {
 
 test "the tabs roll in another piano" {
     let w = window()
-    w.click(220.0 + 120.0 * 4.5, 58.0)
+    w.click(220.0 + 720.0 / 7.0 * 4.5, 58.0)
     assert w.value(Params.Id.Piano) == 4.0
 }
 

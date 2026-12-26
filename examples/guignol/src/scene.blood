@@ -1,4 +1,4 @@
-/// What of the window doesn't move: six pianos with their lids off, a curtain behind them, the keys, and the cards for the knobs.
+/// What of the window doesn't move: seven pianos with their lids off, a curtain behind them, the keys, and the cards for the knobs.
 /// Made pixel by pixel whenever another piano is rolled in, and then kept.
 namespace guignol
 
@@ -39,6 +39,8 @@ pub fn key_at(p: panel.Point) -> Option<u64> {
 }
 
 pub fn Piano.is_upright(p: Piano) -> bool { !p.build().shifts }
+/// Whether a strip of felt hangs before its hammers.
+pub fn Piano.is_veiled(p: Piano) -> bool { p == .Shroud || p == .Moth }
 /// Where the strings of a key pass over its hammer. The frame's struts stand between the groups.
 pub fn string_x(key: u64) -> f32 {
     let struts: f32 = if key < 20 { 0.0 } else if key < 44 { 1.0 } else if key < 68 { 2.0 } else { 3.0 }
@@ -151,6 +153,7 @@ pub fn Piano.finish(p: Piano) -> Finish {
         .Shroud => Finish { dark: 0x20_2124, light: 0x40_4246, figure: 0.1, gloss: 0.12, frame: 0x54_5458, board: 0x9A_8264, long: 0xEC_E8E0, short: 0x26_2628, ink: 0xD8_D4CC, felt: 0x8E_8A86 }
         .Revenant => Finish { dark: 0x6A_3012, light: 0xC8_7A36, figure: 0.55, gloss: 0.5, frame: 0xA8_6A34, board: 0xD8_A868, long: 0x1E_1A18, short: 0xF0_E4CC, ink: 0xFF_E2A8, felt: 0x20_4A34 }
         .Rattlebones => Finish { dark: 0x4A_2A10, light: 0x9C_6A2C, figure: 0.4, gloss: 0.25, frame: 0x3A_3634, board: 0xA8_7840, long: 0xE0_CC9C, short: 0x2A_201A, ink: 0xF6_D890, felt: 0xB0_2A14 }
+        .Moth => Finish { dark: 0x38_302A, light: 0x86_7666, figure: 0.6, gloss: 0.18, frame: 0x7A_6C58, board: 0xB4_9874, long: 0xF2_EADA, short: 0x3A_302A, ink: 0xF4_E2C0, felt: 0xB8_A284 }
     }
 }
 /// The wood of the case, with its grain along `x`.
@@ -290,7 +293,7 @@ priv fn resting(mut c: panel.Canvas, p: Piano, key: u64) {
 /// One hammer, `hot` from having struck.
 pub fn hammer(mut c: panel.Canvas, p: Piano, key: u64, hot: f32) {
     let (x, y) = (string_x(key), p.hammer_y())
-    let felt = panel.hex(match p { .Revenant => 0xB8_8A58, .Widow => 0xC8_B898, .Shroud => 0xC4_C0B8, .Rattlebones => 0xD0_BC90, _ => 0xEA_E0CC }).mix(panel.hex(0xFF_6040), hot * 0.75)
+    let felt = panel.hex(match p { .Revenant => 0xB8_8A58, .Widow => 0xC8_B898, .Shroud => 0xC4_C0B8, .Rattlebones => 0xD0_BC90, .Moth => 0xDC_CEB4, _ => 0xEA_E0CC }).mix(panel.hex(0xFF_6040), hot * 0.75)
     let small = 1.0 - 0.22 * key.to_f32() / 88.0
     let up = -3.0 * hot
     if p.is_upright() {
@@ -362,7 +365,7 @@ priv fn paint_upright(mut c: panel.Canvas, p: Piano) {
     c.fill(panel.rect(35.0, 352.0, WIDTH - 70.0, 9.0), 2.0, panel.hex(f.dark).mix(panel.hex(f.light), 0.5))
     for key in 0..KEYS { hammer(mut c, p, key, 0.0) }
     for key in 0..FREE - LOWEST { damper(mut c, p, f, key, 0.0) }
-    if p == .Shroud { veil(mut c, f) }
+    if p.is_veiled() { veil(mut c, f) }
     shade(mut c, panel.rect(18.0, 360.0, WIDTH - 36.0, 12.0), panel.hex(0), 0.55, false)
 }
 /// The strip of felt between the hammers and the strings.

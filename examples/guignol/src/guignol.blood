@@ -1,4 +1,4 @@
-/// Grand Guignol: six pianos made of nothing but physics, with hammers, strings, dampers, pedals, a soundboard and a room.
+/// Grand Guignol: seven pianos made of nothing but physics, with hammers, strings, dampers, pedals, a soundboard and a room.
 ///
 /// keys and pedals -> hammers and strings (strings.blood, tuned in tuning.blood, built in pianos.blood) -> strings that nobody
 /// struck, ringing along -> the noises of the action (room.blood) -> soundboard, lid and microphones (board.blood) -> a room.
@@ -138,7 +138,7 @@ priv fn Guignol.press(mut plugin: Guignol, note: u8, velocity: f32, table: [f32]
     let speed = hammer_speed(velocity, p.dynamics) * b.speed * (1.0 - soft * (if b.shifts { 0.12 } else { 0.42 }))
     let bite = (3.381 + 0.535 * t + b.bite).max(1.5)
     // The felt beside the grooves that the strings have cut into it is softer.
-    let firm = (27.194 - ((n - 48.0) / 12.0).clamp(0.0, 1.0) + 4.977 * t + 0.335 * t * t) + b.hard + (p.hardness - 0.5) * 5.0 + 0.5 * uneven - (if b.shifts { 1.1 * soft } else { 0.0 })
+    let firm = (27.194 - ((n - 48.0) / 12.0).clamp(0.0, 1.0) + 4.977 * t + 0.335 * t * t) + b.hard + b.top * t.max(0.0) + (p.hardness - 0.5) * 5.0 + 0.5 * uneven - (if b.shifts { 1.1 * soft } else { 0.0 })
     // A softer felt that bites less would feel ten times as hard at the same number, so it's held where it is at a third of a millimetre.
     let firm = firm + b.bite * 8.1
     let weight = 0.006_57 * (-0.275 * t).exp() * b.weight
@@ -335,6 +335,7 @@ impl vst.Plugin<Params> for Guignol {
             vst.Preset { name: "Left in the Rain", set: ["Piano=Widow", "Age=100 %", "Detune=35 %", "Dampers=20 %", "Action=62 %", "Pedal Noise=70 %", "Room=22 %", "Level=-1 dB"] }
             vst.Preset { name: "Whispered", set: ["Piano=Shroud", "Action=48 %", "Pedal Noise=50 %", "Mic Distance=0 %", "Room=10 %", "Room Size=35 %", "Level=-1 dB"] }
             vst.Preset { name: "Small Hours", set: ["Piano=Shroud", "Room=36 %", "Room Size=80 %", "Sympathy=70 %", "Sustain=65 %", "Dynamics=35 %"] }
+            vst.Preset { name: "Moth", set: ["Piano=Moth", "Mic Distance=5 %", "Width=140 %", "Action=26 %", "Pedal Noise=45 %"] }
             vst.Preset { name: "Vienna, 1805", set: ["Piano=Revenant", "Temper=Werckmeister", "Tune=430 Hz", "Stretch=60 %", "Room=20 %", "Room Size=50 %"] }
             vst.Preset { name: "Last Call", set: ["Piano=Rattlebones", "Room=14 %", "Room Size=25 %", "Lid=Closed", "Action=45 %", "Level=-2.5 dB"] }
             vst.Preset { name: "Danse Macabre", set: ["Piano=Rattlebones", "Detune=30 %", "Hammers=70 %", "Room=30 %", "Room Size=65 %", "Sympathy=60 %", "Level=-1 dB"] }
