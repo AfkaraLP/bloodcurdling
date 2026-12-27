@@ -22,7 +22,6 @@ priv fn Desk.sound_at(d: Desk, path: str) -> str needs { std.sys.Fs } fails { St
 /// Compiles the plugin's tools as the source is now, with these of its numbers `wanted` in the table. What is wrong with it is
 /// the text.
 priv fn Desk.draft(d: Desk, at: str, name: str, wanted: Vec<str>) -> Draft needs { World } fails { Stop } {
-    forget_tries(at, true)
     if !wanted.is_empty() { d.ask_for(at, name, wanted)? }
     d.refresh(at, name, .Draft)?
     let (out, r) = d.compile_tool(at, name, false)?
@@ -60,19 +59,17 @@ pub fn Desk.tool(d: Desk, name: str, command: str, args: [str]) needs { World, s
     let r = d.go(d.plainly(program, both([command.clone()], all)), at, .Out)?
     if !r.is_fine() { fail Stop { text: r.stderr.trim() } }
 }
-/// Draws its window, and says what it costs.
-pub fn Desk.shown_and_timed(d: Desk, name: str, picture: str) -> str needs { World } fails { Stop } {
+/// What it costs, and its window. That can only be measured while nothing else runs.
+pub fn Desk.timed(d: Desk, name: str) -> str needs { World } fails { Stop } {
     let at = d.place(name, .Draft)
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
     let program = d.with_numbers(d.draft(at, name, [])?, [], 0)?
     d.bring_wgpu(name, here(), program)?
-    let window = "window=${if d.uses_gpu(name) { "gpu" } else { "cpu" }}"
-    let look = d.go(d.plainly(program, ["look", picture.clone(), window.clone()]), at, .Nothing)?
-    if !look.is_fine() { fail Stop { text: "$name's window can't be drawn:\n${look.stderr.trim()}" } }
-    let cost = d.go(d.plainly(program, ["cost", window.clone()]), at, .Nothing)?
-    "${look.stdout.trim()}\n${cost.stdout.trim()}\n${look.stderr}${cost.stderr}"
+    let cost = d.go(d.plainly(program, ["cost", d.window_of(name)]), at, .Nothing)?
+    "${cost.stdout.trim()}\n${cost.stderr}".trim()
 }
+priv fn Desk.window_of(d: Desk, name: str) -> str needs { std.sys.Fs } { "window=${if d.uses_gpu(name) { "gpu" } else { "cpu" }}" }
 /// Where a plugin's time goes, or its window's.
 pub fn Desk.profile_of(d: Desk, name: str, args: [str]) needs { World } fails { Stop } {
     let at = d.place(name, .Draft)
@@ -99,30 +96,71 @@ pub fn Desk.profile_of(d: Desk, name: str, args: [str]) needs { World } fails { 
 }
 
 /// How the long run went: whether something is wrong, and what.
-pub struct Verdict { pub wrong: bool, pub text: str }
+pub struct Verdict { pub wrong: bool, pub text: str, pub drawn: Option<Ran> = .None }
 /// The long run in seven parts: three in stereo, three in mono, and the rest. See `why` in `studio`.
 priv const PARTS: u64 = 7
 /// The one that takes the longest first.
 priv const ORDER: [u64; 7] = [4, 3, 0, 1, 2, 5, 6]
-pub fn Desk.why(d: Desk, name: str) -> Verdict needs { World, std.tasks.Tasks } fails { Stop } {
+/// Plays it for long, and draws its window into `picture` meanwhile, if that isn't empty. The same program always plays the same,
+/// so unless it's to play it `anew`, one that was fine before is fine.
+pub fn Desk.why(d: Desk, name: str, picture: str, anew: bool) -> Verdict needs { World, std.tasks.Tasks } fails { Stop } {
     let at = d.place(name, .Draft)
+    let (program, playing) = try { d.to_play(at, name)? } catch { Stop { text, .. } => return Verdict { wrong: true, text } }
+    let (fine, ran) = d.played(at, name, program, picture, anew, move playing)?
+    if fine is .Some(v) { return v.clone() }
+    // Finding out takes the compiler once more.
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
-    let program = try { d.with_numbers(d.draft(at, name, [])?, [], 0)? } catch { Stop { text, .. } => return Verdict { wrong: true, text } }
-    let done = std.tasks.for_n_bounded(PARTS, 4) { i => let k = ORDER[i]; try { d.go(d.plainly(program, ["why", "$k"]), at, .Nothing)? } catch { Stop { text, .. } => Ran { code: 2, stdout: "", stderr: text } } }
+    let v = d.judged(at, name, program, ran)?
+    if picture.is_empty() { v } else { Verdict { drawn: .Some(ran[PARTS].clone()), ..v } }
+}
+/// Compiles the program, and keeps others from replacing it. They can use the folder already, to compile the tests in.
+priv fn Desk.to_play(d: Desk, at: str, name: str) -> (str, std.os.Fd) needs { World } fails { Stop } {
+    let mine = lock(at)?
+    defer std.sys.Fs.close_quiet(move mine)
+    let program = d.with_numbers(d.draft(at, name, [])?, [], 0)?
+    (program, lock("$at/.made")?)
+}
+/// The long run itself. What each part said, and the verdict if nothing is wrong.
+priv fn Desk.played(d: Desk, at: str, name: str, program: str, picture: str, anew: bool, move playing: std.os.Fd) -> (Option<Verdict>, Vec<Ran>) needs { World, std.tasks.Tasks } fails { Stop } {
+    defer std.sys.Fs.close_quiet(move playing)
+    let (fine, said) = ("$at/.made/fine", "$at/.made/fine.said")
+    if !anew && exists(said) && exists(fine) && read_bytes(fine)? == read_bytes(program)? {
+        return (.Some(Verdict { wrong: false, text: read(said)?, drawn: if picture.is_empty() { .None } else { .Some(d.draw(at, name, program, picture)?) } }), [])
+    }
+    if !picture.is_empty() { d.bring_wgpu(name, here(), program)? }
+    let count = if picture.is_empty() { PARTS } else { PARTS + 1 }
+    let done = std.tasks.for_n_bounded(count, 4) { i =>
+        try { if i == PARTS { d.draw(at, name, program, picture)? } else { let s = d.plainly(program, ["why", "${ORDER[i]}"]); d.run_behind(s.program, s.args, at, .Nothing, s.env)? } }
+        catch { Stop { text, .. } => Ran { code: 2, stdout: "", stderr: text } }
+    }
     let ran: Vec<Ran> = []
     for k in 0..PARTS { for i in 0..PARTS { if ORDER[i] == k { ran.push(done[i].clone()) } } }
+    if !picture.is_empty() { ran.push(done[PARTS].clone()) }
+    if (for k in 0..PARTS { if ran[k].code != 0 || ran[k].stderr.contains("blood trap:") { break true } } else { false }) { return (.None, ran) }
+    let v = d.judged(at, name, program, ran)?
+    // The words last, as they say that the other one is whole.
+    remove_quietly(said)
+    write_bytes(fine, read_bytes(program)?)?
+    write(said, v.text)?
+    (.Some(if picture.is_empty() { v } else { Verdict { drawn: .Some(ran[PARTS].clone()), ..v } }), ran)
+}
+priv fn Desk.draw(d: Desk, at: str, name: str, program: str, picture: str) -> Ran needs { World } fails { Stop } {
+    d.bring_wgpu(name, here(), program)?
+    d.go(d.plainly(program, ["look", picture.clone(), d.window_of(name)]), at, .Nothing)?
+}
+/// What the parts of the long run found, in words.
+priv fn Desk.judged(d: Desk, at: str, name: str, program: str, ran: Vec<Ran>) -> Verdict needs { World, std.tasks.Tasks } fails { Stop } {
     for k in 0..PARTS {
         // A trap is the one thing to say.
         if ran[k].code >= 0 && ran[k].code < 2 && !ran[k].stderr.contains("blood trap:") { continue }
-        let r = ran[k].clone()
-        // Optimizing merges the places a program can stop at. So once more without.
-        let (slow, built) = d.slow_draft(at, name)?
-        if built.is_fine() && r.stderr.contains("blood trap:") {
-            r = d.go(if linux() { d.plainly(slow, ["why", "$k"]) } else { d.watched(.Nan, at, slow, ["why", "$k"])? }, at, .Nothing)?
-            program = slow
-        }
-        return d.verdict(r, program)?
+        if !ran[k].stderr.contains("blood trap:") { return d.verdict(ran[k], program, Trouble { nonsense: "", few: "" })? }
+        let index = last_case(ran[k].stdout)
+        // What allocates is only watched in the long run itself.
+        let alone = k < 6 && !ran[k].stderr.contains("budget_exceeded")
+        let ((slow, built), lead) = all { d.slow_draft(at, name)?, if alone { d.lead(at, program, k, index) } else { Option<u64>.None } }
+        let ((r, exact, nonsense), few) = all { d.exactly(at, if built.is_fine() { .Some(slow.clone()) } else { .None }, program, ran[k], k, index, lead)?, if lead is .Some(l) { d.narrowed(at, program, ["$k", "$index", "$l"])? } else { "" } }
+        return d.verdict(r, exact, Trouble { nonsense, few })?
     }
     let bad = false
     let said: Vec<str> = []
@@ -133,10 +171,10 @@ pub fn Desk.why(d: Desk, name: str) -> Verdict needs { World, std.tasks.Tasks } 
             // Optimizing moves lines into each other.
             let (slow, built) = d.slow_draft(at, name)?
             let exact = if built.is_fine() { slow } else { program.clone() }
-            let h = d.go(d.watched(.Nan, at, exact, ["why", "$k", "${number(m.groups[1]) / 4800}"])?, at, .Nothing)?
-            if d.plugin_line(h.stderr, exact)? is .Some(line) {
-                text = text.replace(m.groups[0], "${m.groups[0]}\n  the first thing in there that makes no number is ${at_word()} $line:  ${d.source(line)?}")
-            }
+            let index = number(m.groups[1]) / 4800
+            let nonsense = d.first_nonsense(at, exact, ["hunt", "$k", "$index", "0"])?
+            if nonsense.is_empty() { nonsense = d.first_nonsense(at, exact, ["why", "$k", "$index"])? }
+            if !nonsense.is_empty() { text = text.replace(m.groups[0], "${m.groups[0]}\n$nonsense") }
         }
         said.push(move text)
     }
@@ -144,6 +182,72 @@ pub fn Desk.why(d: Desk, name: str) -> Verdict needs { World, std.tasks.Tasks } 
     if !bad { lines.push("Every fact holds.") }
     Verdict { wrong: bad, text: std.text.join(lines, "\n") }
 }
+/// The case that a part was at when it stopped.
+priv fn last_case(said: str) -> u64 {
+    let index: u64 = 0
+    for m in find_all(r"(?m)^  from frame (\d+):", said) { index = number(m.groups[1]) / 4800 }
+    index
+}
+/// Where the first thing that makes no number is. Nothing if there is none, or if it traps before.
+priv fn Desk.first_nonsense(d: Desk, at: str, program: str, args: Vec<str>) -> str needs { World } fails { Stop } {
+    let h = d.go(d.watched(.Nan, at, program, args)?, at, .Nothing)?
+    if h.stderr.contains("blood trap:") { return "" }
+    if d.plugin_line(h.stderr, program)? is .Some(line) { "  the first thing in there that makes no number is ${at_word()} $line:  ${d.source(line)?}" } else { "" }
+}
+/// How much of what was played before case `index` it takes for it to go wrong, as little as possible. See `Trial.lead`.
+priv fn Desk.lead(d: Desk, at: str, program: str, k: u64, index: u64) -> Option<u64> needs { World, std.tasks.Tasks } {
+    let fine = std.tasks.for_n_bounded(3, 3) { i => try { d.go(d.plainly(program, ["again", "$k", "$index", "$i"]), at, .Nothing)?.is_fine() } catch { Stop { .. } => true } }
+    for i in 0..3 { if !fine[i] { return .Some(i) } }
+    .None
+}
+/// A trap once more, with the program that says where it really was. Optimizing merges the places a program can stop at.
+/// Also which program that is, and where the first thing is that makes no number.
+priv fn Desk.exactly(d: Desk, at: str, exact: Option<str>, program: str, was: Ran, k: u64, index: u64, lead: Option<u64>) -> (Ran, str, str) needs { World, std.tasks.Tasks } fails { Stop } {
+    let .Some(slow) = exact else { return (was.clone(), program.clone(), "") }
+    if lead is .Some(l) {
+        // Mostly it takes little of what was before, and so a fraction of the time.
+        let (r, nonsense) = all { d.go(d.trapping(at, slow, ["trace", "$k", "$index", "$l"])?, at, .Nothing)?, d.first_nonsense(at, slow, ["hunt", "$k", "$index", "$l"])? }
+        if r.stderr.contains("blood trap:") {
+            let loud = ""
+            for m in find_all(r"(?m)^loud (.*)$", r.stdout) { loud = "  by then it was at ${m.groups[1]}, so it was blowing up" }
+            let more = std.text.join([l.clone() for l in [nonsense, loud] if !l.is_empty()], "\n")
+            return (Ran { stdout: was.stdout.clone(), ..r }, slow.clone(), more)
+        }
+    }
+    (d.go(d.trapping(at, slow, ["why", "$k"])?, at, .Nothing)?, slow.clone(), "")
+}
+priv fn Desk.trapping(d: Desk, at: str, program: str, args: [str]) -> Start needs { World } fails { Stop } { if linux() { d.plainly(program, args) } else { d.watched(.Nan, at, program, args)? } }
+
+/// The settings that a case needs to go wrong, in words. `case` is its part, itself and its [[Desk.lead]]. It's played again and
+/// again, with more and more of the parameters where they start: first many at once, and then fewer. Nothing if there is nothing to leave out.
+priv fn Desk.narrowed(d: Desk, at: str, program: str, case: Vec<str>) -> str needs { World, std.tasks.Tasks } fails { Stop } {
+    let moved = d.go(d.plainly(program, both(["moved"], case)), at, .Nothing)?.stdout.lines()
+    if moved.is_empty() { return "" }
+    let there = [m.groups[0].clone() for m in find_all(r"\d+", moved[0])]
+    if there.len() < 2 { return "" }
+    let back: Vec<str> = []
+    let open = halves(there)
+    let until = std.sys.Clock.now() + 20_000_000_000
+    while !open.is_empty() && std.sys.Clock.now() < until {
+        let n = std.num.min(open.len(), 4)
+        let fine = std.tasks.for_n_bounded(n, 4) { i => try { d.go(d.plainly(program, both(both(["again"], case), both(back, open[i]))), at, .Nothing)?.is_fine() } catch { Stop { .. } => true } }
+        let (next, taken): (Vec<Vec<str>>, bool) = ([], false)
+        for i in 0..open.len() {
+            if i >= n || (!fine[i] && taken) { next.push(open[i].clone()) }
+            else if !fine[i] { for x in open[i] { back.push(x.clone()) }; taken = true }
+            else if open[i].len() > 1 { for h in halves(open[i]) { next.push(h.clone()) } }
+        }
+        open = next
+    }
+    let said = d.go(d.plainly(program, both(both(["moved"], case), back)), at, .Nothing)?.stdout.lines()
+    if back.is_empty() || said.len() < 2 { "" } else { "  it takes no more than ${said[1]}" }
+}
+test "a list is cut in two, and the last case is found" {
+    assert halves(["1", "2", "3"]) == [["1"], ["2", "3"]]
+    assert last_case("stereo, 48 kHz:\n  from frame 0: a\n  from frame 9600: b\n") == 2 && last_case("") == 0
+}
+priv fn halves(xs: Vec<str>) -> Vec<Vec<str>> { let half = xs.len() / 2; [[xs[i].clone() for i in 0..half], [xs[i].clone() for i in half..xs.len()]] }
+
 /// The one that has every line where it was, for finding out which it is.
 priv fn Desk.slow_draft(d: Desk, at: str, name: str) -> (str, Ran) needs { World } fails { Stop } {
     let (out, r) = d.compile_tool(at, name, true)?
@@ -165,16 +269,17 @@ priv fn once_each(said: Vec<str>) -> Vec<str> {
 }
 
 /// What went wrong: the last settings tried, and where it stopped.
-priv fn Desk.verdict(d: Desk, r: Ran, program: str) -> Verdict needs { World } fails { Stop } {
+priv struct Trouble { nonsense: str, few: str }
+priv fn Desk.verdict(d: Desk, r: Ran, program: str, more: Trouble) -> Verdict needs { World } fails { Stop } {
     let lines = r.stdout.lines()
-    if find(r"(?m)^blood trap: (\w+)(.*)$", r.stderr) is .Some(trap) { return Verdict { wrong: true, text: d.trapped(r, lines, trap.groups[1], trap.groups[2], program)? } }
+    if find(r"(?m)^blood trap: (\w+)(.*)$", r.stderr) is .Some(trap) { return Verdict { wrong: true, text: d.trapped(r, lines, trap.groups[1], trap.groups[2], program, more)? } }
     if r.code > 1 || r.code < 0 {
         let said = swap(r"(?m)^slide .*\n", r.stderr, "").trim()
         return Verdict { wrong: true, text: if !said.is_empty() { said } else if r.code < 0 { "it was stopped by signal ${-r.code}" } else { "it ended with ${r.code}" } }
     }
     Verdict { wrong: r.code != 0, text: std.text.join(once_each([r.stdout.clone()]), "\n") }
 }
-priv fn Desk.trapped(d: Desk, r: Ran, lines: Vec<str>, kind: str, rest: str, program: str) -> str needs { World } fails { Stop } {
+priv fn Desk.trapped(d: Desk, r: Ran, lines: Vec<str>, kind: str, rest: str, program: str, more: Trouble) -> str needs { World } fails { Stop } {
     let (place, detail) = if find(r"^(?: in \S+)?(?: at (\S+:\d+))?(?: \(expr \d+\))?(?:: (.*))?$", rest) is .Some(m) { (m.groups[1].clone(), m.groups[2].clone()) } else { ("", rest.trim()) }
     let copies = r.stderr.contains("buf_copy_val")
     let cases = [l.trim() for l in lines if l.starts_with("  from frame")]
@@ -196,9 +301,11 @@ priv fn Desk.trapped(d: Desk, r: Ran, lines: Vec<str>, kind: str, rest: str, pro
         out.push("\n  ${if !line.is_empty() && line != place { at_word() } else { "at" }} $shown${if code.is_empty() { "" } else { ":  $code" }}")
     }
     if copies { out.push("\n     This copies a whole buffer. Two things do: a `let` that is changed afterwards (change the original in place, or pass it to a function as `mut`), and a `Vec` that is somebody else's given to a function that takes `[f32]`, as in `f(io.sound(0).samples)` (say `io.sound(0).channel(0)`, or `.samples.view_of()`)") }
+    if !more.nonsense.is_empty() { out.push("\n${more.nonsense}") }
     out.push("\n  in $setup, $last")
+    if !more.few.is_empty() { out.push("\n${more.few}") }
     // Something that started under the settings before can be what fails.
-    if cases.len() > 1 && !last.contains("from frame 0:") {
+    if more.few.is_empty() && cases.len() > 1 && !last.contains("from frame 0:") {
         let (before, now) = (settings(cases[cases.len() - 2]), settings(last))
         if before != now { out.push("\n     and until then, $before") }
     }

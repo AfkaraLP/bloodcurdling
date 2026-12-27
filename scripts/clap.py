@@ -187,7 +187,7 @@ class Pane(host.Editor):
 
 def spots(e):
     """Where to try a drag, and how far, until something answers."""
-    return [(x, y, reach) for step, reach in ((24, 30), (24, 150)) for y in range(20, e.h, step) for x in range(20, e.w, step)]
+    return [(x, y, reach) for reach in (30, 150) for x, y in host.places(e)]
 def known_spots(v):
     """Where the VST3 plugin's window, which is the same one, answers to a drag, and then the first slider or knob, which moves
     either way. That window beats when it's told to, and a CLAP plugin's only by its own clock on macOS and Windows, where
@@ -328,7 +328,7 @@ def main():
             while not p.timers and time.monotonic() < quiet: e.beat()
             e.beat(2); p.start(); e.plays, kinds = True, []
             # Any control will do. That one may be at its end by now, or a menu, which only answers where it has an item.
-            for a, b, way in [(x, y, -1), (x, y, 1)] + [(a, b, way) for a, b, _ in known[1:] for way in (-1, 1)] + [(a, b, 1) for b in range(20, e.h, 24) for a in range(20, e.w, 24)]:
+            for a, b, way in [(x, y, -1), (x, y, 1)] + [(a, b, way) for a, b, _ in known[1:] for way in (-1, 1)] + [(a, b, 1) for a, b in host.places(e)]:
                 e.drag(a, b, a, b + 30 * way); end = time.monotonic() + 2
                 while True:
                     p.run([tone, tone]); kinds += [s.type for s in p.sent if s.type in (5, 7, 8)]

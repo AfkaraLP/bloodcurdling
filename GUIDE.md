@@ -187,7 +187,7 @@ The synth that `mise run new my_synth instrument` makes plays 8 notes in about 0
 - The *compiler* plays 6 ms: three sets of parameters, noise, a chord, a pedal. A plugin that fails can't be built, by any command.
 - *`mise run check`, `build` and `install`* also play it natively for a minute of sound or so, with every pair of parameters at its extremes, settings at random, what it [keeps](#what-isnt-a-parameter) at its limits, blocks from 1 to 4096 frames, 24 keys at once, and a song that stops and jumps back. **`blood check` and `blood build` on their own skip this one, so ship with `mise run build` or `install`.**
 
-When something fails, you get the fact, your line, the frame and the settings. Each fact is a constant, such as `Gain_BLOCK_SIZE_IS_INAUDIBLE`: `.Holds`, `.NotPlayed` with `huge`, or `.Waived`.
+When something fails, you get the fact, your line, the frame and the settings, and of those the few that it takes. If it sounds different when blocks are cut, you also get the frame where that begins, which may be long before it's heard. Each fact is a constant, such as `Gain_BLOCK_SIZE_IS_INAUDIBLE`: `.Holds`, `.NotPlayed` with `huge`, or `.Waived`.
 
 **It is evidence, not a proof,** and clicks and wrong pitches pass, so listen, and [test](#testing-your-own-plugin) what matters. `check` also warns about a wrong `tail` or `latency`, notes that never end, and what `Info` forgot to ask for.
 
@@ -212,6 +212,8 @@ test "12 dB is four times as loud" {
 ```
 
 For a sidechain, `r.play_with_side(4800, { frame, channel => 0.5 }) { frame, channel => 1.0 }`. **The song plays from the start unless you say `r.song_plays(false)`**, at 120 in 4/4. `tempo`, `time_signature(3, 4)`, `song_at(beat)` and `song_loops(from, to)` change that. It also has `press`, `release`, `event`, `bypass`, `watch`, `sent`, `meter`, `keep`, `kept`, `load` (a sound for a slot), `latency` and `tail`, and `Rehearsal.in_blocks` for blocks longer or shorter than 256.
+
+`mise run test gain` runs them all, and `mise run test gain twice as loud` only those with these words in their title. That also shows what a `dbg(x)` prints, in the plugin or in the test.
 
 To measure: `vst.peak(xs)`, `vst.loudness(xs)`, `vst.strength(xs, 440.0, rate)` for one frequency, and `vst.cents_off(xs, 440.0, rate)` for how far out of tune it is.
 

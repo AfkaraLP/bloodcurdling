@@ -70,7 +70,7 @@ pub fn Desk.blood_with(d: Desk, args: Vec<str>, cwd: str, clang: str) -> Ran nee
         if !r.is_fine() { return r }
         write("$cwd/.fetched", "")?
     }
-    d.compilers.with_permit(1) { => d.run("blood", args, cwd, .Nothing, more)? }
+    d.compilers.with_permit(1) { => d.run_behind("blood", args, cwd, .Nothing, more)? }
 }
 
 /// How many clangs may run at once, for all the compilers together. Blood reckons with 3 GB for each and often runs only
@@ -178,7 +178,10 @@ pub fn Desk.compile_tool(d: Desk, at: str, name: str, slow: bool) -> (str, Ran) 
     let out = made(at, slow)
     let by = "${d.which("blood") ?? ""} ${d.which("clang") ?? ""}"
     if exists("$out.of") && exists(out) && read("$out.of")? == by { return (out, Ran { code: 0, stdout: "", stderr: "" }) }
-    make_folder(above(out))?
+    // Not while somebody is using it.
+    let mine = lock(above(out))?
+    defer std.sys.Fs.close_quiet(move mine)
+    forget_tries(at, true)
     let args: Vec<str> = ["build", "--symbols"]
     if slow { args.push("--dev") }
     for a in ["$name.main", "-o", out.clone()] { args.push(a.clone()) }

@@ -37,7 +37,7 @@ description = "Typecheck, fuzz and test all plugins, or those you name. One alon
 run = [{ task = "tool" }, "bloodcurdling check"]
 
 [test]
-description = "Run a plugin's own `test` blocks, the framework's with `framework`, or everything"
+description = "Run a plugin's own `test` blocks, only those with some words in their title (`test NAME WORDS`), the framework's with `framework`, or everything"
 run = [{ task = "tool" }, "bloodcurdling test"]
 
 [build]

@@ -364,6 +364,11 @@ class Editor:
         assert call(self.view, 2, U) == 0, "the view should be freed"
         self.host.close()
 
+def places(e, step=24):
+    """Where to try something in a window: all over it, but far apart at first, as most controls are larger than a step."""
+    level = lambda at: next(k for k in (4, 2, 1) if all((v - 20) // step % k == 0 for v in at))
+    return sorted([(x, y) for y in range(20, e.h, step) for x in range(20, e.w, step)], key=level, reverse=True)
+
 def outlive(p):
     """A thread that used the plugin may end after the host has let go of its file."""
     used, gone = threading.Event(), threading.Event()
@@ -434,8 +439,8 @@ def main():
         e = Editor(p); before, at_first = call(p.k, 14, D, (U, knob)), p.save()
         # Somewhere there is a knob. Some need a long drag to reach their next step.
         spot, moves = None, []
-        for step, reach in (24, 30), (24, 150):
-            for x, y in [(x, y) for y in range(20, e.h, step) for x in range(20, e.w, step)]:
+        for reach in 30, 150:
+            for x, y in places(e):
                 e.log.clear(); e.drag(x, y, x, y - reach); moves = [l for l in e.log if l[0] == "set"]
                 if e.log: assert e.log[0][0] == "begin" and e.log[-1][0] == "end", f"the host should hear where a move begins and ends, and heard {e.log[:4]} for a drag at {x}, {y}"
                 if moves: spot = (x, y); break
@@ -451,7 +456,7 @@ def main():
             assert p.load(at_first) == 0; e.beat(2); e.log.clear()
             e.host.mouse("down", x, y); e.beat(2); heard = bool(e.log); e.host.mouse("up", x, y); e.beat(2)
             return heard
-        spot = next(((x, y) for y in range(20, e.h, 24) for x in range(20, e.w, 24) if answers(x, y) and answers(x, y)), None)
+        spot = next(((x, y) for x, y in places(e) if answers(x, y) and answers(x, y)), None)
         if spot:
             assert p.load(at_first) == 0; e.beat(2); e.log.clear(); e.host.mouse("down", *spot)
             assert e.ticks_alone(), "the editor's own timer doesn't run"

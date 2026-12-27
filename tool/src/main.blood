@@ -31,10 +31,13 @@ priv fn obey(all: Vec<str>) needs { World, std.sys.Env, std.sys.Random, std.task
         "install" => d.install(d.known(args)?)?
         "export" => d.export(d.known(args)?)?
         "test" => {
-            let named = [a.clone() for a in args if a != "framework"]
-            let names = if args.len() > 0 && named.is_empty() { [] } else { d.known(named)? }
-            if args.len() == 0 || named.len() < args.len() { d.test_framework()? }
-            d.test(names)?
+            // Names come first, and what follows is part of a test's title.
+            let k: u64 = 0
+            while k < args.len() && (args[k] == "framework" || d.plugins().contains(args[k])) { k += 1 }
+            let named = [args[i].clone() for i in 0..k if args[i] != "framework"]
+            if k < args.len() { return d.pick(named, named.len() < k, std.text.join([args[i].clone() for i in k..args.len()], " "))? }
+            if k == 0 || named.len() < k { d.test_framework()? }
+            d.test(if k == 0 { d.plugins() } else { named })?
         }
         _ => {
             if args.len() == 0 { fail Stop { text: "usage: mise run $command PLUGIN. There are: ${std.text.join(d.plugins(), ", ")}" } }
@@ -43,7 +46,7 @@ priv fn obey(all: Vec<str>) needs { World, std.sys.Env, std.sys.Random, std.task
                 "listen" => d.listen(name, args[1..])?
                 "profile" => d.profile_of(name, args[1..])?
                 "why" => {
-                    let v = d.why(name)?
+                    let v = d.why(name, "", true)?
                     say(v.text)
                     if v.wrong { fail Stop { text: "" } }
                 }

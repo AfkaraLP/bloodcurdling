@@ -36,6 +36,10 @@ pub fn run_with<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params, F: panel.Panel>(card
             if numbers.len() == 2 { hunt<T, P>(numbers[0], numbers[1]); return 0 }
             return why<T, P>(if numbers.len() > 0 { numbers[0] } else { 0 })
         }
+        if (args[0] == "again" || args[0] == "trace" || args[0] == "hunt" || args[0] == "moved") && rest.len() >= 3 {
+            let numbers = [std.num.parse_u64(r) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } for r in rest]
+            return once_more<T, P>(args[0], numbers[0], numbers[1], numbers[2], numbers[3..])
+        }
         if args[0] == "params" { params<T, P>() }
         else if args[0] == "speed" { speed<T, P, F>(rest)? }
         else if args[0] == "cost" { cost<T, P, F>(rest)? }
@@ -265,6 +269,28 @@ priv fn hunt<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(part: u64, index: u64) 
     }
 }
 
+/// For finding out why case `index` of a part went wrong: plays only that, or some of what was before it (`lead`), with the
+/// parameters `back` where they start. `again` returns 1 if it still does. `trace` plays it all, and says how loud it was where
+/// that was far too loud. `hunt` has the processor stop at the first thing in the case that makes no number. `moved` plays
+/// nothing: it lists what isn't where it starts.
+priv fn once_more<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(what: str, part: u64, index: u64, lead: u64, back: [u64]) -> u8 needs { std.sys.Stdio, vst.vst3.Floats } {
+    let t = vst.Trial.new<T, P>(plan_of(part))
+    if what == "moved" {
+        say(std.text.join(["$i" for i in t.moved(index, lead)], " "))
+        say(t.without(index, lead, back))
+        return 0
+    }
+    t.only(index, lead, back)
+    loop {
+        if what == "hunt" && t.case() == index { vst.vst3.stop_at_nonsense() }
+        let (wrong, peak) = (false, 0.0f32)
+        let more = t.step { h => if h.judge() is .NotFinite | .Insane { wrong = true }; peak = peak.max(h.whole.abs()) }
+        if wrong && what == "again" { return 1 }
+        if !more { return 0 }
+        if what == "trace" && peak > 100.0 { say("loud ${db(peak)}") }
+    }
+}
+
 priv fn plan_of(part: u64) -> vst.Plan { if part < 3 { vst.thorough(48000.0, 2, part) } else { vst.thorough(192000.0, 1, part - 3) } }
 /// Plays a part of [[vst.thorough]]. Returns whether something was wrong.
 priv fn listen<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(part: u64, name: str) -> bool needs { std.sys.Stdio } {
@@ -274,15 +300,23 @@ priv fn listen<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(part: u64, name: str)
     let t = vst.Trial.new<T, P>(plan)
     let peaks: Vec<f32> = []
     let seamless = vst.Fuzz.is_seamless<T>()
+    let first = t.case()
+    // Where the two ways began to differ, if they still did at the end of the last case.
+    let began: Option<vst.Heard> = .None
     loop {
         // A trap ends the program, and its message can't name the values. So say them first.
         let index = t.case()
         say("  from frame ${index * 4800}: ${t.settings(index)}")
         let found: Vec<(vst.Verdict, vst.Heard)> = []
         let peak: f32 = 0.0
+        let alike = true
         let more = t.step { h =>
             let v = h.judge()
             peak = peak.max(h.whole.abs())
+            if h.differs(peak) {
+                alike = false
+                if (if began is .Some(b) { h.frame < b.frame } else { true }) { began = .Some(h) }
+            }
             if v != .Fine && (v != .Seam || seamless) && !seen.contains(v) { seen.push(v); found.push((v, h)) }
         }
         if !more { break }
@@ -294,17 +328,21 @@ priv fn listen<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(part: u64, name: str)
                 .Seam => "BLOCK_SIZE_IS_INAUDIBLE: $where_ is ${std.text.show(h.whole)} in large blocks, and ${std.text.show(h.pieces)} in small ones"
                 .Fine => ""
             })
-            if v == .Seam { say_why(t.before(h.frame - index * 4800)) }
-            say("  in $name, with ${t.settings(index)}")
+            let from = if v == .Seam && began is .Some(b) { b } else { h }
+            let then = from.frame / 4800
+            if from.frame < h.frame { say("  It begins at frame ${from.frame}, where it's ${small(from.whole)} in large blocks, and ${small(from.pieces)} in small ones") }
+            if v == .Seam { say_why(t.before(then, from.frame - then * 4800), then == first && from.frame % 4800 < 400) }
+            say("  in $name, with ${t.settings(then)}")
             if v != .Seam && t.culprits(index) is .Some(few) { say("  it takes no more than $few") }
         }
         if t.stray() is .Some(found) && seamless && !seen.contains(.Seam) {
             let (s, large) = found
             seen.push(.Seam)
             say("BLOCK_SIZE_IS_INAUDIBLE: ${sent_text(index * 4800 + s.frame, s.event)} is only sent in ${if large { "large" } else { "small" }} blocks")
-            say_why(t.before(s.frame))
+            say_why(t.before(index, s.frame), index == first && s.frame < 400)
             say("  in $name, with ${t.settings(index)}")
         }
+        if alike { began = .None }
         let .Some(step) = t.steady(index) else { continue }
         if step == 0 { peaks.clear() }
         peaks.push(peak)
@@ -325,8 +363,10 @@ priv fn listen<T: vst.Plugin<P> + vst.Fuzz, P: vst.Params>(part: u64, name: str)
     }
     seen.len() > 0
 }
-/// What to look at when two ways of cutting blocks differ.
-priv fn say_why(before: (Option<(vst.Event, u64)>, u64)) needs { std.sys.Stdio } {
+/// A number that may be tiny.
+priv fn small(x: f32) -> str { if x != 0.0 && x.abs() < 0.001 { vst.fixed(x.to_f64(), 9) } else { std.text.show(x) } }
+/// What to look at when two ways of cutting blocks differ. `first` is while the first note of all is played.
+priv fn say_why(before: (Option<(vst.Event, u64)>, u64), first: bool) needs { std.sys.Stdio } {
     let (last, into) = before
     if last is .Some((event, ago)) {
         let what = match event {
@@ -340,11 +380,18 @@ priv fn say_why(before: (Option<(vst.Event, u64)>, u64)) needs { std.sys.Stdio }
             .Sustain { down } => if down { "the pedal went down" } else { "the pedal came up" }
             _ => "something happened"
         }
-        say("  $what ${if ago == 0 { "on this very frame" } else { "$ago frames before" }}, and the small block began $into frames before")
-        if event is .NoteOn { .. } { say("  The usual cause: something of the voice's that isn't put back when `key.fresh`, such as an oscillator, a filter or an envelope, or when `key.first`, if a whole group shares it, such as noise, a clock or a `dsp.Smooth`") }
+        let when = if ago == 0 { "on this very frame" } else if ago == 1 { "a frame before" } else { "$ago frames before" }
+        say("  $what $when, and ${if into == 0 { "this is where a small block begins" } else { "the small block began ${if into == 1 { "a frame" } else { "$into frames" }} before" }}")
+        let block = "something worked out once a block, such as a gain or a filter's settings: used before this block has set it, or on its way to where it's going for a whole block rather than for each frame"
+        if event is .NoteOn { .. } && first {
+            // Every voice is still as `new` made it, so nothing can be left from a note before.
+            say("  Nothing had played before, so it isn't what a note left behind. The usual cause: $block")
+            return
+        }
+        if event is .NoteOn { .. } { say("  The usual cause: something of the voice's that isn't put back when `key.fresh`, such as an oscillator, a filter or an envelope, or when `key.first`, if a whole group shares it, such as noise, a clock or a `dsp.Smooth`. Or $block") } else { say("  The usual cause: $block") }
         return
     }
-    say("  Nothing was played for a while, and the small block began $into frames before")
+    say("  Nothing was played for a while, and ${if into == 0 { "this is where a small block begins" } else { "the small block began $into frames before" }}")
 }
 priv fn db(x: f32) -> str { "${vst.fixed((20.0 * std.f32.log10(x.max(0.000001))).to_f64(), 1)} dB" }
 

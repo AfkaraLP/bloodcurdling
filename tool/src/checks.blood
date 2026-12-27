@@ -53,14 +53,16 @@ priv fn Desk.work_on(d: Desk, name: str, job: Job) -> Report needs { World, std.
 }
 
 /// The compiler's share of the fuzzing, with the plugin's tests if it has nothing against it, and the long native run at the same time.
-priv fn Desk.fuzzed(d: Desk, name: str, args: Vec<str>, tested: bool) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
-    let (native, (said, tests)) = all { d.why(name)?, d.compiled_and(name, args, tested)? }
+priv fn Desk.fuzzed(d: Desk, name: str, args: Vec<str>, tested: bool, picture: str) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
+    let (native, (said, tests)) = all { d.why(name, picture, false)?, d.compiled_and(name, args, tested)? }
     if !said.is_empty() { return Report { ok: false, text: d.explain(name, said, native)? } }
+    if native.drawn is .Some(r) && !r.is_fine() { return Report { ok: false, text: "$name's window can't be drawn:\n${r.stderr.trim()}" } }
     if native.wrong { return Report { ok: false, text: "$name is refused: it compiles, but goes wrong when played for longer.\n${native.text}" } }
     if !tests.ok { return tests }
     let lines: Vec<str> = if tested { [tests.text.clone()] } else { [] }
     for l in native.text.lines() { if l != "Every fact holds." { lines.push(l.clone()) } }
     for l in d.forgotten(name)? { lines.push(l.clone()) }
+    if native.drawn is .Some(r) { for l in "${r.stdout.trim()}\n${r.stderr.trim()}".trim().lines() { lines.push(l.clone()) } }
     Report { ok: true, text: std.text.join(lines, "\n") }
 }
 priv fn Desk.compiled_and(d: Desk, name: str, args: Vec<str>, tested: bool) -> (str, Report) needs { World } fails { Stop } {
@@ -103,15 +105,13 @@ priv fn Desk.forgotten(d: Desk, name: str) -> Vec<str> needs { std.sys.Fs } fail
 pub fn Desk.check(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } { d.each(names, if names.len() == 1 { .CheckAlone } else { .Check })? }
 /// Everything there is to know after an edit, at once. What it costs can only be measured while nothing else runs.
 priv fn Desk.check_one(d: Desk, name: str, alone: bool) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
-    let r = d.fuzzed(name, ["check", d.home(name)], true)?
+    let picture = if alone { "${d.work}/build/${title(name)}.png" } else { "" }
+    if alone { make_folder(above(picture))? }
+    let r = d.fuzzed(name, ["check", d.home(name)], true, picture)?
     if !r.ok { return r }
     let who = if d.says(name, "huge")? { "the long native run found nothing wrong. The compiler proved its types and effects, and didn't play it (`huge: true`)" } else { "neither the compiler nor the long native run found anything wrong" }
     let lines: Vec<str> = ["$name: $who.", r.text.clone()]
-    if alone {
-        let picture = "${d.work}/build/${title(name)}.png"
-        make_folder(above(picture))?
-        for l in d.shown_and_timed(name, picture)?.trim().lines() { lines.push(l.clone()) }
-    }
+    if alone { for l in d.timed(name)?.lines() { lines.push(l.clone()) } }
     Report { ok: true, text: std.text.join(lines, "\n") }
 }
 
@@ -136,16 +136,22 @@ priv fn once(text: str) -> str {
 }
 priv fn passed(text: str) -> u64 { if find(r"passed=(\d+)", text) is .Some(m) { number(m.groups[1]) } else { 0 } }
 
-/// Plugins' own tests, in the copy that `check` uses while the other one is busy.
+/// The copy to test a plugin in. In the one for its tools the compiler doesn't play it first, which `check` and `build` have
+/// it do anyway. But not if there are numbers in a table, as then its constants aren't quite what the source says.
+priv fn Desk.tested_in(d: Desk, name: str) -> Copied needs { std.sys.Fs } fails { Stop } {
+    if name == "framework" || !d.numbers(d.place(name, .Draft), name)?.is_empty() { .Fuzz } else { .Draft }
+}
+/// Plugins' own tests.
 pub fn Desk.test(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } { d.each(names, .Test)? }
 priv fn Desk.test_one(d: Desk, name: str) -> Report needs { World } fails { Stop } {
     let own: u64 = 0
     for (_, text) in d.sources(name)? { own += find_all(r#"(?m)^test ""#, text).len() }
     if own == 0 { return Report { ok: true, text: "$name: has no tests" } }
-    let at = d.place(name, .Fuzz)
+    let kind = d.tested_in(name)?
+    let at = d.place(name, kind)
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
-    d.refresh(at, name, .Fuzz)?
+    d.refresh(at, name, kind)?
     // Its folder, as a bare name could also mean a function, such as `gain`.
     // Optimized, as sound takes a lot of arithmetic, and it's what people get to hear.
     let r = d.blood(["test", "--release", "--timeout", "120", d.home(name)], at)?
@@ -155,6 +161,43 @@ priv fn Desk.test_one(d: Desk, name: str) -> Report needs { World } fails { Stop
     if passed(text) < own { return Report { ok: false, text: "$name: not every test ran\n$text" } }
     Report { ok: true, text: if own == 1 { "$name: 1 test passes" } else { "$name: $own tests pass" } }
 }
+/// Only the tests with `text` in their title: of these plugins, of the framework, or of every plugin that has one. Shows what
+/// they print. With a `dbg` in the plugin they aren't optimized, as that would leave it out.
+pub fn Desk.pick(d: Desk, names: Vec<str>, framework: bool, text: str) needs { World } fails { Stop } {
+    let all = if framework || !names.is_empty() { names.clone() } else { d.plugins() }
+    let (some, there): (Vec<str>, Vec<str>) = ([], [])
+    for n in all {
+        let titles: Vec<str> = []
+        for (_, code) in d.sources(n)? { for t in titles_in(code) { titles.push(t.clone()) } }
+        if titles.any({ t => t.contains(text) }) { some.push(n.clone()) }
+        for t in titles { there.push("  $n: $t") }
+    }
+    if some.is_empty() && !framework {
+        if names.is_empty() { fail Stop { text: "`$text` is neither a plugin nor in the title of a plugin's test. There are: ${std.text.join(d.plugins(), ", ")}. For the framework's tests, `framework` comes first" } }
+        fail Stop { text: if there.is_empty() { "${std.text.join(names, ", ")}: has no tests" } else { "no test has `$text` in its title. There are:\n${std.text.join(there, "\n")}" } }
+    }
+    if framework { say(d.picked("framework", [p.clone() for p in PACKAGES], text)?) }
+    for n in some { say(d.picked(n, [d.home(n)], text)?) }
+}
+priv fn titles_in(code: str) -> Vec<str> { [m.groups[1].clone() for m in find_all(r#"(?m)^test "((?:[^"\\]|\\.)*)""#, code)] }
+priv fn Desk.picked(d: Desk, name: str, where_: Vec<str>, text: str) -> str needs { World } fails { Stop } {
+    let kind = d.tested_in(name)?
+    let at = d.place(name, kind)
+    let mine = lock(at)?
+    defer std.sys.Fs.close_quiet(move mine)
+    d.refresh(at, name, kind)?
+    let printing = name != "framework" && has(r"\bdbg\(", d.code_and_tests(name)?)
+    let r = d.blood(both(["test", if printing || name == "framework" { "--dev" } else { "--release" }, "--timeout", "120", "--show-output", "-k", text.clone()], where_), at)?
+    let said = once("${r.stdout}${r.stderr}".trim())
+    if r.code == 2 && passed(said) == 0 && !said.contains("refused") { fail Stop { text: "$name: no test has `$text` in its title" } }
+    if !r.is_fine() { fail Stop { text: "$name:\n$said" } }
+    // What is left is what they printed.
+    let count = passed(said)
+    let printed = swap(r"(?m)^(?:ok listed=|query-v2 |  pass cases=|\S.* \(depth \d+, ).*\n?", "$said\n", "").trim()
+    "$name: ${if count == 1 { "1 test passes" } else { "$count tests pass" }}${if printed.is_empty() { "" } else { "\n$printed" }}"
+}
+priv fn Desk.code_and_tests(d: Desk, name: str) -> str needs { std.sys.Fs } fails { Stop } { std.text.join([s.1.clone() for s in d.sources(name)?], "\n") }
+
 /// The framework's own tests and facts, in a copy without any plugins, and this program's.
 pub fn Desk.test_framework(d: Desk) needs { World } fails { Stop } {
     let at = d.place("framework", .Fuzz)
@@ -178,7 +221,7 @@ pub fn Desk.build_one(d: Desk, name: str) -> Report needs { World, std.tasks.Tas
     let out = "$bundle/${inside(name, here())}"
     let fresh = "${swap(r"\.(so|vst3)$", out, "")}.new"
     make_folder(above(out))?
-    let r = d.fuzzed(name, ["build", name.clone(), "--emit", "cdylib", "-o", fresh.clone()], false)?
+    let r = d.fuzzed(name, ["build", name.clone(), "--emit", "cdylib", "-o", fresh.clone()], false, "")?
     if !r.ok { return r }
     put(fresh, out)?
     d.bring_wgpu(name, here(), out)?
@@ -205,5 +248,6 @@ pub fn Desk.install(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } f
 
 test "what the compiler repeats is said once" {
     assert once("refused a: [x] wrong at src/a.blood:1:2\nrefused b: [x] wrong at src/a.blood:1:2\nrefused c: [x] wrong at src/a.blood:9:9").lines().len() == 2
+    assert titles_in("test \"a \\\"b\\\" c\" {\n}\n// test \"no\"\ntest \"d\" {}") == ["a \\\"b\\\" c", "d"]
     assert passed("ok passed=12 failed=0") == 12 && passed("nothing") == 0
 }

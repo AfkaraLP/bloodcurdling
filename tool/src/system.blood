@@ -73,6 +73,13 @@ pub fn Desk.run(d: Desk, program: str, args: Vec<str>, cwd: str, show: Shown, mo
     let o = try { std.sys.Process.run_status(c)? } catch { std.sys.IoError { kind, .. } => fail Stop { text: "can't run $program: ${kind.message()}" } }
     Ran { code: std_code(o), stdout: o.stdout.replace("\r\n", "\n"), stderr: o.stderr.replace("\r\n", "\n") }
 }
+/// The same for what keeps all the cores busy for a while. Whatever else the computer is used for goes first.
+pub fn Desk.run_behind(d: Desk, program: str, args: Vec<str>, cwd: str, show: Shown, more: [(str, str)]) -> Ran needs { std.sys.Process, std.sys.Fs } fails { Stop } {
+    if windows() || d.which("nice") is .None { return d.run(program, args, cwd, show, more)? }
+    let all: Vec<str> = ["-n", "10", program.clone()]
+    for a in args { all.push(a.clone()) }
+    d.run("nice", all, cwd, show, more)?
+}
 pub fn Desk.quietly(d: Desk, program: str, args: Vec<str>, cwd: str) -> Ran needs { std.sys.Process } fails { Stop } { d.run(program, args, cwd, .Nothing, [])? }
 /// Runs a program that has to work, with everything it says.
 pub fn Desk.must(d: Desk, program: str, args: Vec<str>) needs { std.sys.Process } fails { Stop } {

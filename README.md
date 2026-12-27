@@ -225,6 +225,7 @@ mise run look tremolo bat.png                              # photograph the beas
 mise run speed beep                                        # take its pulse
 mise run profile beep                                      # perform the autopsy
 mise run why gain                                          # ask the dead what killed them
+mise run test gain twice as loud                            # interrogate one witness
 mise run params echo                                       # list its organs
 mise run api Note                                          # consult the grimoire
 ```

@@ -233,6 +233,10 @@ pub struct Heard { pub frame: u64, pub channel: u64, pub whole: f32, pub pieces:
 /// closely. The slack is for code that ramps across a block.
 @inline priv fn is_seamless(h: Heard) -> bool { (h.whole - h.pieces).abs() <= 0.001 * h.whole.abs().max(1.0) }
 
+/// Whether the two ways differ here at all, however little, where the loudest so far was `peak`. A mistake is often heard
+/// long after it was made. More than rounding, which is a millionth or so.
+pub fn Heard.differs(h: Heard, peak: f32) -> bool { !((h.whole - h.pieces).abs() <= 0.00001 * peak + 0.000000001) }
+
 /// What's wrong with a sample.
 @derive(Copy, Eq)
 pub enum Verdict { Fine, NotFinite, Insane, Seam }
@@ -261,19 +265,23 @@ pub struct Trial<T, P> {
     priv stray: Option<(Sent, bool)>
     priv next: u64
     priv until: u64
+    /// Parameters that stay where they start.
+    priv back: Vec<u64>
     priv beat: f64
 }
 pub fn Trial.new<T: Plugin<P> + Fuzz, P: Params>(plan: Plan) -> Trial<T, P> {
     let specs = Params.specs<P>()
     let starts = [specs[i].normal(specs[i].default) for i in 0..specs.len()]
     let setup = plan.setup
+    // Once for both, as it can take a while.
+    let sounds = first_sounds<T, P>(setup, starts)
     let a = Engine.start<T, P>(setup, starts)
     let b = Engine.start<T, P>(setup, starts)
-    let whole = Stage.new(setup, a.latency().to_u64(), false).keeping(Plugin.info<T>().keeps, first_kept<T, P>()).sounding(first_sounds<T, P>(setup, starts))
-    let part = Stage.new(setup, b.latency().to_u64(), false).keeping(Plugin.info<T>().keeps, first_kept<T, P>()).sounding(first_sounds<T, P>(setup, starts))
+    let whole = Stage.new(setup, a.latency().to_u64(), false).keeping(Plugin.info<T>().keeps, first_kept<T, P>()).sounding(sounds.clone())
+    let part = Stage.new(setup, b.latency().to_u64(), false).keeping(Plugin.info<T>().keeps, first_kept<T, P>()).sounding(sounds.clone())
     let first: Vec<f32> = Vec.filled(setup.channels * plan.hold, 0.0)
     let own = Plan { setup, hold: plan.hold, whole: plan.whole.clone(), pieces: plan.pieces.clone(), mixes: plan.mixes, alone: plan.alone, wander: plan.wander, steady: plan.steady, third: plan.third }
-    let t = Trial { plan: own, specs, starts, presets: ready_presets<T, P>(), a, b, whole, part, first, notes: ([], []), stray: .None, next: 0, until: 0, beat: 0.0 }
+    let t = Trial { plan: own, specs, starts, presets: ready_presets<T, P>(), a, b, whole, part, first, notes: ([], []), stray: .None, next: 0, until: 0, back: [], beat: 0.0 }
     let ends: [u64; 4] = [0, t.mixes() + 2 * t.specs.len() * t.stay(), t.cases() - 2 * t.plan.steady, t.cases()]
     if plan.third is .Some(k) { t.next = ends[k]; t.until = ends[k + 1] } else { t.until = t.cases() }
     t
@@ -360,6 +368,56 @@ pub fn Trial.settings<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64
     "${std.text.join(shown, ", ")}$more at the highest, the rest at the lowest"
 }
 
+/// From where case `index` can be played again. 0 is from itself, or where its stretch of noise begins, 1 is with the settings
+/// before it too, and 2 is all that was played before it.
+priv fn Trial.lead<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64, lead: u64) -> u64 {
+    if lead >= 2 { return t.next }
+    let first = if t.kind(index) is .Steady { at, .. } { index - at } else { index }
+    if lead == 0 || first <= t.next { return std.num.max(first, t.next) }
+    // Some cases in a row have the same settings.
+    let (now, before) = (t.settings(index), "")
+    while first > t.next {
+        let s = t.settings(first - 1)
+        if s != now && before == "" { before = s.clone() }
+        if s != now && s != before { break }
+        first -= 1
+    }
+    first
+}
+/// The parameters that aren't always where they start from there to case `index`.
+pub fn Trial.moved<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64, lead: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..t.starts.len() {
+        if (for c in t.lead(index, lead)..index + 1 { if t.places(c, [])[i] != t.starts[i] { break true } } else { false }) { out.push(i) }
+    }
+    out
+}
+priv fn Trial.places<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64, back: [u64]) -> Vec<f64> {
+    let (kind, starts) = (t.kind(index), t.from(t.kind(index)))
+    [if back.any({ b => b == i }) { t.starts[i] } else { kind.place(i, starts[i]) } for i in 0..starts.len()]
+}
+/// What of that is left, in words, with the parameters `back` where they start.
+pub fn Trial.without<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64, lead: u64, back: [u64]) -> str {
+    if lead >= 2 {
+        let names = [t.specs[i].name.clone() for i in t.moved(index, lead) if !back.any({ b => b == i })]
+        return if names.is_empty() { "everything where it starts" } else { "turning ${std.text.join(names, ", ")}" }
+    }
+    let first = t.lead(index, lead)
+    let (now, then) = (t.places(index, back), t.places(first, back))
+    let said = t.placed(now)
+    if now == then { said } else { "$said, and until then ${t.placed(then)}" }
+}
+priv fn Trial.placed<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, normal: Vec<f64>) -> str {
+    let all = ["${t.specs[i].name}=${t.specs[i].show(t.specs[i].plain(normal[i]))}" for i in 0..normal.len() if normal[i] != t.starts[i]]
+    if all.is_empty() { "everything where it starts" } else { std.text.join(all, ", ") }
+}
+/// Has a new trial play only case `index`, from [[Trial.lead]] on, and keep the parameters `back` where they start.
+pub fn Trial.only<T: Plugin<P> + Fuzz, P: Params>(mut t: Trial<T, P>, index: u64, lead: u64, back: [u64]) {
+    t.next = t.lead(index, lead)
+    t.until = index + 1
+    t.back = [b for b in back]
+}
+
 /// The settings that case `index` needs to go wrong, in words. It's played again on its own, with one
 /// parameter after the other back where it starts. `None` if it doesn't fail alone, or if
 /// [[Trial.settings]] says it already.
@@ -431,10 +489,9 @@ priv fn cue(mut s: Stage, normal: Vec<f64>, kept: Vec<f32>, plan: Plan, index: u
 }
 priv fn tempo_in(index: u64) -> f64 { if index % 3 == 0 { 120.0 } else if index % 3 == 1 { 63.0 } else { 187.0 } }
 
-/// What happened last before frame `frame` of the case that was just played, how many frames earlier,
-/// and how far into one of the small blocks the frame is.
-pub fn Trial.before<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, frame: u64) -> (Option<(Event, u64)>, u64) {
-    let index = t.next.saturating_sub(1)
+/// What happened last before frame `frame` of case `index`, how many frames earlier, and how far into one of the small
+/// blocks the frame is.
+pub fn Trial.before<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64, frame: u64) -> (Option<(Event, u64)>, u64) {
     let kind = t.kind(index)
     let part = t.plan.hold / 96
     let from: u64 = 0
@@ -455,8 +512,7 @@ pub fn Trial.before<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, frame: u64) 
 priv fn Trial.prepare<T: Plugin<P> + Fuzz, P: Params>(mut t: Trial<T, P>, kind: Case) {
     if t.whole.sounds() == 0 { return }
     let wanted = t.whole.take_wanted() | t.part.take_wanted()
-    let starts = t.from(kind)
-    let normal = [kind.place(i, starts[i]) for i in 0..starts.len()]
+    let normal = t.places(t.next, t.back)
     for slot in 0..t.whole.sounds() {
         let pick = if kind is .Wander { seed, turn: 0 } { (seed + slot) % 3 } else { 3 }
         if pick == 3 && (wanted >> slot) & 1 == 0 {
@@ -480,8 +536,7 @@ pub fn Trial.step<T: Plugin<P> + Fuzz, P: Params>(mut t: Trial<T, P>, each: (Hea
     if t.next >= t.until { return false }
     let index = t.next
     let kind = t.kind(index)
-    let (starts, kept) = (t.from(kind), t.own_kept(kind))
-    let normal = [kind.place(i, starts[i]) for i in 0..starts.len()]
+    let (kept, normal) = (t.own_kept(kind), t.places(index, t.back))
     // A loop in the song, back to its start.
     if kind is .Wander { seed, turn: 0 } && seed % 4 == 1 { t.beat = 0.0 }
     let hold = t.plan.hold
