@@ -126,11 +126,16 @@ priv fn drive(i: u32) -> str { "${std.text.from_utf8([(65 + i).to_u8()]) ?? ""}:
 
 test "a path is one word to the shell, whatever is in it" { assert quoted("/a b/it's") == "'/a b/it'\\''s'" }
 
+/// For tests: a folder that every system has, and a file in it.
+const SYSTEM_FOLDER: str = if std.os.target() is .Windows { "C:/Windows/System32/drivers/etc" } else { "/etc" }
+const SYSTEM_FILE: str = if std.os.target() is .Windows { "hosts" } else { "passwd" }
+
 test "files are read whole or not at all" {
     provide { std.Unsafe } { provide { System } {
-        assert (read_file("/etc/passwd", 1_000_000) ?? []).len() > 3
-        assert read_file("/etc/passwd", 3) is .None && read_file("/no such file", 100) is .None
-        assert data_folder().starts_with("/")
+        let path = "$SYSTEM_FOLDER/$SYSTEM_FILE"
+        assert (read_file(path, 1_000_000) ?? []).len() > 3
+        assert read_file(path, 3) is .None && read_file("/no such file", 100) is .None
+        assert data_folder().contains("/") && data_folder().len() > 3
     } }
 }
 

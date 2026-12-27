@@ -91,12 +91,12 @@ priv fn join_thread(thread: u64) needs { System } {
 
 test "a search finds what is there, and can be given up" {
     provide { std.Unsafe } { provide { System } {
-        let s = Search.start("/etc", "passwd", 1_000_000)
+        let s = Search.start(SYSTEM_FOLDER, SYSTEM_FILE, 1_000_000)
         let files: Vec<File> = []
         loop { if s.take() is .Some(f) { files = f; break } }
-        let there = read_file("/etc/passwd", 1_000_000) ?? []
-        assert files.any { f => f.name == "passwd" && f.bytes == there }
-        for _ in 0..50 { Search.start("/etc", "", 65_536).stop() }
+        let there = read_file("$SYSTEM_FOLDER/$SYSTEM_FILE", 1_000_000) ?? []
+        assert files.any { f => f.name == SYSTEM_FILE && f.bytes == there }
+        for _ in 0..50 { Search.start(SYSTEM_FOLDER, "", 65_536).stop() }
         let none = Search.start("/no such folder", "", 100)
         loop { if none.take() is .Some(f) { assert f.is_empty(); break } }
     } }
