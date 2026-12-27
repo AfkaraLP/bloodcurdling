@@ -16,7 +16,8 @@ ucrt ucrtbase.dll
     trunc truncf _wfopen _write
 
 kernel32 KERNEL32.dll
-    AcquireSRWLockExclusive CloseHandle CreateFileW CreateThread DeleteFileW ExitProcess FindClose FindFirstFileW
+    AcquireSRWLockExclusive CloseHandle CreateDirectoryW CreateFileW CreateThread DeleteFileW ExitProcess FindClose
+    FindFirstFileW
     FindNextFileW FlsAlloc FlsFree FlsGetValue FlsSetValue FlushInstructionCache FormatMessageW FreeLibrary
     GetCommandLineW GetCurrentDirectoryW GetCurrentProcess GetCurrentProcessId GetCurrentThread GetCurrentThreadId
     GetEnvironmentVariableW GetFileAttributesExW GetFileAttributesW GetFileSizeEx GetFileType GetFullPathNameW
@@ -39,6 +40,9 @@ user32 USER32.dll
     PostMessageW RedrawWindow RegisterClassExW ReleaseCapture ReleaseDC ScreenToClient SendMessageW SetCapture
     SetClipboardData SetCursor SetFocus SetParent SetTimer SetWindowLongPtrW SetWindowPos ShowWindow TrackMouseEvent
     TranslateMessage UnregisterClassW UpdateWindow ValidateRect
+
+shell32 SHELL32.dll
+    ShellExecuteW
 
 gdi32 GDI32.dll
     BitBlt CreateBitmap CreateCompatibleBitmap CreateCompatibleDC CreateDIBSection DeleteDC DeleteObject GetDIBits

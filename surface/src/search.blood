@@ -1,0 +1,103 @@
+/// Reading a folder's files on a thread of its own, so that a slow disk doesn't hold the host's windows up.
+namespace surface
+
+/// A small file that a [[Search]] found.
+pub struct File { pub name: str, pub bytes: Vec<u8> }
+
+/// One that has begun. Ask [[Search.take]] now and then, until it has the files, or [[Search.stop]] it.
+@derive(Copy)
+pub struct Search { priv thread: u64, priv job: u64 }
+
+/// More than this many aren't read.
+priv const MOST_FILES: u64 = 1000
+
+/// What both threads see. `found` is a handle to the files, and 0 until they're all there.
+priv struct Task { folder: str, ending: str, longest: u64, found: std.sync.Atomic<u64>, quit: std.sync.Atomic<u64> }
+/// One thread's share of it.
+priv linear struct Job { task: std.sync.Shared<Task> }
+
+/// Starts reading the files in `folder` whose names have this `ending`, except those with more than `longest` bytes.
+pub fn Search.start(folder: str, ending: str, longest: u64) -> Search needs { System } {
+    let task = std.sync.Shared.new(Task { folder: folder.clone(), ending: ending.clone(), longest, found: std.sync.Atomic.new(0), quit: std.sync.Atomic.new(0) })
+    let job = boxed(task.share())
+    let theirs = boxed(move task)
+    let thread = if theirs == 0 { 0 } else { create_thread(System.search_entry().raw(), theirs) }
+    // Without a thread to be had, it's read here.
+    if thread == 0 { search(theirs) }
+    Search { thread, job }
+}
+/// The files, sorted by name, or `None` if it isn't done yet. Once it had them the search is over, and is not to be asked again.
+pub fn Search.take(s: Search) -> Option<Vec<File>> needs { System } {
+    // There was no memory for it.
+    if s.job == 0 { return .Some([]) }
+    let found = std.hot.try_with_box<Job, u64>(s.job) { j => j.task.with { t => t.found.swap(0, .AcqRel) } } ?? 0
+    if found == 0 { return .None }
+    s.end()
+    .Some(std.hot.try_box_into_inner<Vec<File>>(found) ?? [])
+}
+/// Gives it up. This waits for the file that is being read, as no thread may be left when the plugin is unloaded.
+pub fn Search.stop(s: Search) needs { System } {
+    if s.job == 0 { return }
+    let _ = std.hot.try_with_box<Job, ()>(s.job) { j => j.task.with { t => t.quit.store(1, .Release) } }
+    s.end()
+}
+priv fn Search.end(s: Search) needs { System } {
+    if s.thread != 0 { join_thread(s.thread) }
+    let .Some(j) = move std.hot.try_box_into_inner<Job>(s.job) else { return }
+    let left = j.task.with { t => t.found.swap(0, .AcqRel) }
+    if left != 0 { let _ = std.hot.try_box_drop<Vec<File>>(left) }
+    free_job(move j)
+}
+
+priv fn boxed(move task: std.sync.Shared<Task>) -> u64 {
+    match move std.hot.try_box_new_shared<Job>(Job { task: move task }) {
+        .Ok(h) => h
+        .Err(j) => { free_job(move j); 0 }
+    }
+}
+priv fn free_job(move j: Job) {
+    let Job { task } = move j
+    task.release()
+}
+/// Reads them all, and lets go of its share.
+priv fn search(h: u64) needs { System } {
+    let .Some(j) = move std.hot.try_box_into_inner<Job>(h) else { return }
+    let (folder, ending, longest) = j.task.with { t => (t.folder.clone(), t.ending.clone(), t.longest) }
+    let names = [f.name.clone() for f in list_folder(folder) if !f.is_folder && f.name.ends_with(ending)]
+    names.sort()
+    let files: Vec<File> = []
+    for name in names {
+        if files.len() >= MOST_FILES || j.task.with({ t => t.quit.load(.Acquire) == 1 }) { break }
+        if read_file("$folder/$name", longest) is .Some(bytes) { files.push(File { name: name.clone(), bytes }) }
+    }
+    let found = std.hot.box_new_shared<Vec<File>>(move files)
+    j.task.with { t => t.found.store(found, .Release) }
+    free_job(move j)
+}
+@c_fn("surface_search") pub fn search_entry(h: u64) -> u64 {
+    provide { std.Unsafe } { provide { System } { search(h) } }
+    0
+}
+
+/// Runs `entry` on a thread of its own. 0 if there is none to be had.
+priv fn create_thread(entry: u64, arg: u64) -> u64 needs { System } {
+    if std.os.target() is .Windows { return System.win_create_thread(0, 0, entry, arg, 0, 0) }
+    let out: u64 = 0
+    if System.create_thread(mut out, 0, entry, arg) == 0 { out } else { 0 }
+}
+priv fn join_thread(thread: u64) needs { System } {
+    if std.os.target() is .Windows { let _ = System.win_wait(thread, 0xFFFF_FFFF); let _ = System.win_close_handle(thread) } else { let _ = System.join_thread(thread, 0) }
+}
+
+test "a search finds what is there, and can be given up" {
+    provide { std.Unsafe } { provide { System } {
+        let s = Search.start("/etc", "passwd", 1_000_000)
+        let files: Vec<File> = []
+        loop { if s.take() is .Some(f) { files = f; break } }
+        let there = read_file("/etc/passwd", 1_000_000) ?? []
+        assert files.any { f => f.name == "passwd" && f.bytes == there }
+        for _ in 0..50 { Search.start("/etc", "", 65_536).stop() }
+        let none = Search.start("/no such folder", "", 100)
+        loop { if none.take() is .Some(f) { assert f.is_empty(); break } }
+    } }
+}

@@ -121,7 +121,14 @@ pub struct Ui {
     priv presets: Vec<str>
     priv preset: u64
     priv picked: Option<u64>
+    /// The names that [[Ui.presets_and]] was given, which of them was picked last, and whether that was just now.
+    priv own: Vec<str>
+    priv own_now: Option<u64>
+    priv own_picked: bool
     priv last_folder: str
+    /// What [[Ui.find_files]] and [[Ui.show_folder]] asked for, and what was found.
+    priv errands: Vec<Errand>
+    priv files: Option<Vec<surface.File>>
     priv chosen: Vec<(u64, str)>
 }
 /// An edit, by the parameter's place.
@@ -136,7 +143,7 @@ pub fn Ui.new(specs: [vst.ParamSpec], size: Size, width: u64, height: u64) -> Ui
         normal: [s.normal(s.default) for s in specs]
         meters: Vec.filled(vst.METERS, 0.0), marks: []
         limits: vst.keeps_nothing(), kept: []
-        edits: [], slots: [], browser: .None, typing: .None, presets: [], preset: 0, picked: .None, last_folder: "", chosen: []
+        edits: [], slots: [], browser: .None, typing: .None, presets: [], preset: 0, picked: .None, own: [], own_now: .None, own_picked: false, last_folder: "", errands: [], files: .None, chosen: []
     }
 }
 
@@ -497,7 +504,9 @@ pub fn Ui.clip(mut ui: Ui, r: Rect) { ui.canvas.clip(r) }
 pub fn Ui.unclip(mut ui: Ui) { ui.canvas.unclip() }
 
 /// A parameter's value, which a click turns into a field to type another one in.
-priv fn Ui.value_text(mut ui: Ui, r: Rect, size: f32, align: Align, color: Color, index: u64) {
+/// A parameter's value as a knob writes it. Draw it over something that [[Ui.turn_at]] made of the same parameter, and a click on
+/// it lets you type another one.
+pub fn Ui.value_text(mut ui: Ui, r: Rect, size: f32, align: Align, color: Color, index: u64) {
     if ui.typing is .Some(t) && t.index == index {
         let text: str = "${t.text}|"
         ui.canvas.fill(r, 3.0, ui.theme.track)
@@ -662,11 +671,23 @@ pub fn Ui.menu_at(mut ui: Ui, r: Rect, index: u64) {
 }
 /// The plugin's [[vst.Plugin.presets]]: the name of the one that was picked last, a list of them on a
 /// click, and an arrow to either side for the next one. Draws nothing if there are none.
-pub fn Ui.presets(mut ui: Ui, r: Rect) {
-    if ui.presets.is_empty() { return }
+pub fn Ui.presets(mut ui: Ui, r: Rect) { let _ = ui.presets_and(r, []) }
+/// The same with more names at the end, such as those of files that the panel got from [[Ui.find_files]]. Returns which of them
+/// was just picked, for the panel to set the parameters.
+///
+/// ```blood
+/// if ui.presets_and(r, face.names) is .Some(k) { for i in 0..ui.count() { ui.set_at(i, face.values[k][i]) } }
+/// ```
+pub fn Ui.presets_and(mut ui: Ui, r: Rect, own: [str]) -> Option<u64> {
+    // Among other names the one that was picked can be somewhere else.
+    if ui.own_now is .Some(k) { ui.own_now = for i in 0..own.len() { if own[i] == ui.own[k] { break .Some(i) } } else { .None } }
+    ui.own = [o.clone() for o in own]
+    let names = ui.preset_names()
+    if names.is_empty() { return .None }
+    let now = ui.preset_now()
     let theme = ui.theme
     let face = r.middle(r.width, r.height.min(26.0))
-    let (all, count) = (face, ui.presets.len())
+    let (all, count) = (face, names.len())
     let (back, on) = (all.cut_left(24.0), all.cut_right(24.0))
     ui.canvas.fill(face, 6.0, theme.track)
     for (arrow, by, name) in [(back, count - 1, "panel.preset.back"), (on, 1u64, "panel.preset.on")] {
@@ -674,17 +695,33 @@ pub fn Ui.presets(mut ui: Ui, r: Rect) {
         let color = if ui.hovered(arrow) { theme.text } else { theme.dim }
         ui.canvas.line(Point { x: c.x - 2.0 * side, y: c.y - 4.0 }, Point { x: c.x + 2.0 * side, y: c.y }, 1.5, color)
         ui.canvas.line(Point { x: c.x + 2.0 * side, y: c.y }, Point { x: c.x - 2.0 * side, y: c.y + 4.0 }, 1.5, color)
-        if ui.clicked(name, arrow) { ui.pick_preset((ui.preset + by) % count) }
+        if ui.clicked(name, arrow) { ui.pick_preset((now + by) % count) }
     }
     if ui.clicked("panel.preset", all) { ui.menu = .Some(Menu { index: PRESETS, from: face }); ui.mouse.pressed = false }
-    let name: str = ui.presets[ui.preset].clone()
+    let name: str = names[ui.preset_now()].clone()
     ui.text(all, fit(name, all.width), .Center, theme.text, name)
+    if std.mem.replace(mut ui.own_picked, false) { ui.own_now } else { .None }
 }
+/// Whether the list of presets is open, such as to look for new files then.
+pub fn Ui.presets_open(ui: Ui) -> bool { if ui.menu is .Some(m) { m.index == PRESETS } else { false } }
+priv fn Ui.preset_names(ui: Ui) -> Vec<str> {
+    let out = [p.clone() for p in ui.presets]
+    for o in ui.own { out.push(o.clone()) }
+    out
+}
+priv fn Ui.preset_now(ui: Ui) -> u64 { if ui.own_now is .Some(k) { ui.presets.len() + k } else { ui.preset } }
 /// The menu that isn't a parameter's.
 priv const PRESETS: u64 = std.u64.MAX
-priv fn Ui.pick_preset(mut ui: Ui, index: u64) { ui.preset = index; ui.picked = .Some(index) }
+priv fn Ui.pick_preset(mut ui: Ui, index: u64) {
+    let first = ui.presets.len()
+    if index >= first { ui.own_now = .Some(index - first); ui.own_picked = true; return }
+    ui.own_now = .None
+    ui.preset = index
+    ui.picked = .Some(index)
+}
 pub fn Ui.sync_presets(mut ui: Ui, names: Vec<str>, now: u64) {
     ui.presets = [n.clone() for n in names]
+    ui.own_now = .None
     ui.preset = std.num.min(now, names.len().saturating_sub(1))
 }
 /// The preset that was picked since the last time, for whoever has the plugin to load.
@@ -695,7 +732,7 @@ pub fn Ui.draw_menu(mut ui: Ui) {
     let .Some(m) = ui.menu else { return }
     let theme = ui.theme
     let ours = m.index == PRESETS
-    let labels = [l.clone() for l in if ours { ui.presets } else { ui.specs[m.index].labels }]
+    let labels = [l.clone() for l in if ours { ui.preset_names() } else { ui.specs[m.index].labels }]
     let count = labels.len()
     let area = ui.area()
     // As many columns as it takes to fit between the top and the bottom.
@@ -707,7 +744,7 @@ pub fn Ui.draw_menu(mut ui: Ui) {
     let box = rect(m.from.x.min(area.width - width - 4.0).max(4.0), if below + height <= area.height - 4.0 { below } else { (area.height - height - 4.0).max(4.0) }, width, height)
     ui.canvas.fill(box, 6.0, theme.card.mix(theme.text, 0.06))
     ui.canvas.stroke(box, 6.0, 1.0, theme.track)
-    let now = if ours { ui.preset } else { ui.value_at(m.index).to_u64() }
+    let now = if ours { ui.preset_now() } else { ui.value_at(m.index).to_u64() }
     let cells = box.inset(4.0).columns(columns)
     for i in 0..count {
         let c = cells[i / deep]

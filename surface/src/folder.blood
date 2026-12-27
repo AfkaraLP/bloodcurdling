@@ -14,6 +14,54 @@ pub fn list_folder(path: str) -> Vec<Entry> needs { System } {
     if std.os.target() is .Windows { win_list(path) } else { unix_list(path) }
 }
 
+/// Where programs keep what is the user's, for a folder with the plugin's name in it: `~/.local/share`, `~/Library/Application
+/// Support` or `AppData/Roaming`.
+pub fn data_folder() -> str needs { System } {
+    if std.os.target() is .Windows { return win_variable("APPDATA") }
+    if std.os.target() is .MacOs { return "${unix_home()}/Library/Application Support" }
+    if System.getenv(c"XDG_DATA_HOME") is .Some(h) {
+        let path = h.to_str() catch { std.Malformed { .. } => "" }
+        if path.starts_with("/") { return path }
+    }
+    "${unix_home()}/.local/share"
+}
+/// Makes a folder and those above it. What is there already stays as it is.
+pub fn make_folder(path: str) needs { System } {
+    if path.contains("\0") { return }
+    let so_far = ""
+    for part in path.split("/") {
+        so_far = if so_far == "" && !path.starts_with("/") { part } else if part == "" { so_far } else { "$so_far/$part" }
+        if so_far == "" { continue }
+        if std.os.target() is .Windows { let _ = System.win_make_folder(wide(so_far), 0) } else { let _ = System.mkdir(ended(so_far), 0o755) }
+    }
+}
+/// What is in a file. `.None` if it can't be read, or is longer than `most` bytes.
+pub fn read_file(path: str, most: u64) -> Option<Vec<u8>> needs { System } {
+    if path.contains("\0") { return .None }
+    let file = if std.os.target() is .Windows { System.win_open(wide(path), wide("rb")) } else { System.open(ended(path), c"rb") }
+    if file == 0 { return .None }
+    let out: Vec<u8> = Vec.filled(most + 1, 0)
+    let n = System.read_some(mut out, std.ffi.CSize.from_u64(1), std.ffi.CSize.from_u64(most + 1), file).to_u64()
+    let _ = System.close(file)
+    if n > most { return .None }
+    .Some(out.view_of()[..n].to_vec())
+}
+/// Opens a folder in the system's own file manager, without waiting for it.
+pub fn show_folder(path: str) needs { System } {
+    if path.contains("\0") { return }
+    if std.os.target() is .Windows { let _ = System.win_show(0, wide("open"), wide(path.replace("/", "\\")), 0, 0, 1); return }
+    let program = if std.os.target() is .MacOs { "open" } else { "xdg-open" }
+    let _ = System.run(ended("$program ${quoted(path)} >/dev/null 2>&1 &"))
+}
+/// As the shell reads it back unchanged.
+priv fn quoted(path: str) -> str { "'${path.replace("'", "'\\''")}'" }
+/// The way C has text.
+priv fn ended(text: str) -> Vec<u8> {
+    let out = std.bytes.of_str(text)
+    out.push(0)
+    out
+}
+
 priv fn unix_home() -> str needs { System } {
     if System.getenv(c"HOME") is .Some(h) { h.to_str() catch { std.Malformed { .. } => "/" } } else { "/" }
 }
@@ -48,9 +96,10 @@ priv fn unix_list(path: str) -> Vec<Entry> needs { System } {
 }
 priv fn byte_of(words: [u32; 70], i: u64) -> u8 { ((words[i / 4] >> (8 * (i % 4)).to_u32()) & 255).to_u8() }
 
-priv fn win_home() -> str needs { System } {
+priv fn win_home() -> str needs { System } { win_variable("USERPROFILE") }
+priv fn win_variable(name: str) -> str needs { System } {
     let out: Vec<u16> = Vec.filled(1024, 0)
-    let n = System.win_getenv(wide("USERPROFILE"), mut out, 1024).to_u64()
+    let n = System.win_getenv(wide(name), mut out, 1024).to_u64()
     if n == 0 || n >= 1024 { return "/" }
     std.utf16.utf16_to_utf8_lossy(out.view_of()[..n]).replace("\\", "/")
 }
@@ -74,6 +123,16 @@ priv fn win_list(path: str) -> Vec<Entry> needs { System } {
 }
 /// `C:` for 2.
 priv fn drive(i: u32) -> str { "${std.text.from_utf8([(65 + i).to_u8()]) ?? ""}:" }
+
+test "a path is one word to the shell, whatever is in it" { assert quoted("/a b/it's") == "'/a b/it'\\''s'" }
+
+test "files are read whole or not at all" {
+    provide { std.Unsafe } { provide { System } {
+        assert (read_file("/etc/passwd", 1_000_000) ?? []).len() > 3
+        assert read_file("/etc/passwd", 3) is .None && read_file("/no such file", 100) is .None
+        assert data_folder().starts_with("/")
+    } }
+}
 
 test "folders are read as the system has them" {
     provide { std.Unsafe } { provide { System } {

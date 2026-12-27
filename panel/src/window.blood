@@ -19,6 +19,9 @@ pub struct Window<P> {
     priv heard: u64
     /// Until when nothing is drawn that only moves by itself. See [[Window.took]].
     priv rests: f64
+    /// The folder that is being read, and what to read after that.
+    priv search: Option<surface.Search>
+    priv next: Option<Errand>
 }
 
 /// Answers an editor's [[vst.Ask]] with the panel `P`.
@@ -43,7 +46,7 @@ priv fn on<P: Panel + std.Storable>(view: u64, step: Step) needs { surface.Syste
     match step {
         .Tick => slot[0].tick()
         .Resize { width, height } => { slot[0].surface.resize(width, height); slot[0].tick() }
-        .Close => slot[0].surface.close()
+        .Close => slot[0].close()
     }
     std.hot.box_put<Box<Window<P>>>(view, move boxed)
     if step is .Close { std.hot.box_drop<Box<Window<P>>>(view) }
@@ -60,9 +63,15 @@ pub fn Window.open<P: Panel>(parent: vst.Parent, link: vst.Link, width: u32, hei
     let .Some(s) = move surface.Surface.open(parent, width, height) else { return .None }
     let specs = [link.spec_at(i) for i in 0..link.count()]
     let ui = Ui.new(specs, Panel.size<P>(), s.width(), s.height())
-    let w = Window<P> { surface: move s, link, face: Panel.new<P>(), ui, version: std.u64.MAX, marked: link.marks_since(std.u64.MAX).1, heard: std.u64.MAX, dirty: true, stale: false, since: 0, rests: 0.0 }
+    let w = Window<P> { surface: move s, link, face: Panel.new<P>(), ui, version: std.u64.MAX, marked: link.marks_since(std.u64.MAX).1, heard: std.u64.MAX, dirty: true, stale: false, since: 0, rests: 0.0, search: .None, next: .None }
     w.ui.sync_presets(link.presets(), link.preset())
     .Some(move w)
+}
+
+/// Takes it off the screen, and ends what it still has going on.
+pub fn Window.close<P>(mut w: Window<P>) needs { surface.System } {
+    if std.mem.take(mut w.search) is .Some(s) { s.stop() }
+    w.surface.close()
 }
 
 /// Handles what the user did, and shows it if anything changed.
@@ -82,6 +91,7 @@ pub fn Window.took<P>(mut w: Window<P>, begun: f64) -> f64 needs { surface.Syste
 pub fn Window.turn<P: Panel>(mut w: Window<P>, shapes: bool) -> bool needs { surface.System } {
     w.ui.beat()
     w.sync()
+    w.look()
     w.since += 1
     let drew = false
     // A press and its release can arrive together. Drawing between them lets a click be seen.
@@ -109,6 +119,11 @@ pub fn Window.turn<P: Panel>(mut w: Window<P>, shapes: bool) -> bool needs { sur
             if w.ui.take_preset() is .Some(k) { w.link.load_preset(k); w.sync(); w.dirty = true }
             w.surface.take_keys(w.ui.is_typing())
             for (slot, path) in w.ui.take_chosen() { w.link.choose(slot, path); w.dirty = true }
+            for e in w.ui.take_errands() {
+                let folder = "${surface.data_folder()}/${e.folder}"
+                if e.ending is .Some(_) { w.next = .Some(Errand { folder, ending: e.ending.clone() }) } else { surface.make_folder(folder); surface.show_folder(folder) }
+            }
+            w.look()
             if w.ui.wants_folder() is .Some(folder) {
                 let at: str = if folder == "" { surface.home() } else { folder.clone() }
                 w.ui.sync_folder(at, surface.list_folder(at))
@@ -118,6 +133,17 @@ pub fn Window.turn<P: Panel>(mut w: Window<P>, shapes: bool) -> bool needs { sur
         if !more { break }
     }
     drew
+}
+
+/// Hands over the files that were found, and starts the next search. Of those asked for during one, only the last is made.
+priv fn Window.look<P>(mut w: Window<P>) needs { surface.System } {
+    if w.search is .Some(s) {
+        let .Some(files) = s.take() else { return }
+        w.search = .None
+        w.ui.sync_files(files)
+        w.dirty = true
+    }
+    if std.mem.take(mut w.next) is .Some(e) { w.search = .Some(surface.Search.start(e.folder, e.ending ?? "", LONGEST_FILE)) }
 }
 
 /// Picks up what moved in the plugin.

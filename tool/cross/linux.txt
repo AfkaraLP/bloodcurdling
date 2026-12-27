@@ -13,7 +13,7 @@ libc libc.so.6
     pthread_mutex_trylock pthread_mutex_unlock pthread_once pthread_self pthread_setspecific putchar puts pwrite
     qsort read readdir readlink realloc realpath __register_atfork rename rmdir sched_yield _setjmp setjmp snprintf
     __stack_chk_fail stat strchr strcmp strlen strncmp strrchr strstr strtod strtol strtoul strtoull syscall sysconf
-    __tls_get_addr unlink usleep vsnprintf write
+    system __tls_get_addr unlink usleep vsnprintf write
 
 libm libm.so.6
     acos acosf acosh acoshf asin asinf asinh asinhf atan atan2 atan2f atanf atanh atanhf cbrt cbrtf ceil ceilf
