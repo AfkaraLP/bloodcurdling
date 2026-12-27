@@ -65,7 +65,12 @@ pub fn Desk.clap_validator(d: Desk) -> str needs { World } fails { Stop } {
         let all = zip.Archive.from_bytes(bytes)?
         for e in all.entries() { if e.path.ends_with(".tar.gz") || e.path.ends_with(".exe") { inner = e.path.clone(); write_bytes("$folder/inner", all.bytes(e.path, zip.Options.default())?)? } }
     } catch { Stop { text, .. } => fail Stop { text }, _ => fail Stop { text: "can't read $file" } }
-    if inner.ends_with(".exe") { put("$folder/inner", out)? } else { d.must("tar", ["-xzf", "$folder/inner", "-C", folder.clone(), "clap-validator"])?; remove("$folder/inner")? }
+    if inner.ends_with(".exe") { put("$folder/inner", out)? } else {
+        let inside = if mac() { "binaries/clap-validator" } else { "clap-validator" }
+        d.must("tar", ["-xzf", "$folder/inner", "-C", folder.clone(), inside.clone()])?
+        remove("$folder/inner")?
+        if mac() { put("$folder/$inside", out)? }
+    }
     remove(packed)?
     if !exists(out) { fail Stop { text: "there is no clap-validator in $file" } }
     out

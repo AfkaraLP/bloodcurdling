@@ -17,7 +17,7 @@ if [ -d "$own" ] && [ -z "$BLOOD_CC" ]; then
   mkdir -p ../.cache/clang/first
   printf '#!/bin/sh\ncase " $* " in *" -c "*|*" --version "*) ;; *) set -- "$@" "--sysroot=%s" ;; esac\nexec "%s" "$@"\n' "$own" "$(command -v clang)" > ../.cache/clang/first/clang
   chmod +x ../.cache/clang/first/clang
-  export BLOOD_CC="$PWD/../.cache/clang/first/clang"
+  export BLOOD_CC="$PWD/../.cache/clang/first/clang" BLOOD_DIRECT_LD=0
 fi
 rm -f ../.cache/bin/bloodcurdling  # or it stays old if it comes out the same
 blood pkg fetch && blood build tool.main --dev -o ../.cache/bin/bloodcurdling
