@@ -181,6 +181,18 @@ class Pane(host.Editor):
         for _ in range(5): self.host.pump(); time.sleep(0.02)
         self.host.close()
 
+def spots(e):
+    """Where to try a drag, and how far, until something answers."""
+    return [(x, y, reach) for step, reach in ((24, 30), (24, 150)) for y in range(20, e.h, step) for x in range(20, e.w, step)]
+def first_spot(v):
+    """A place that answers in the VST3 plugin's window, which is the same one. That one beats when it's told to, and a
+    CLAP plugin's only by its own clock on macOS and Windows, where trying them all takes a minute."""
+    e = host.Editor(v); found = []
+    for x, y, reach in spots(e):
+        e.log.clear(); e.drag(x, y, x, y - reach)
+        if any(l[0] == "set" for l in e.log): found = [(x, y, reach)]; break
+    e.close(); return found
+
 def apart(a, b): return max(abs(x - y) for c, d in zip(a, b) for x, y in zip(c, d))
 
 def alike(p, v, tone):
@@ -266,9 +278,11 @@ def main():
     t = song(0, 7.5, 120.0, True); t.flags = 1 | 2 | 4 | 8 | 16; u = song(100, 2.0, 90.0, True); u.flags = 1 | 2 | 8 | 16; u2 = song(n, 2.0, 90.0, True); u2.flags = 16
     assert all(math.isfinite(v) for c in p.run([tone, tone], [u, u2] + ev, transport=t) for v in c)
     if p.sent: print(f"  sends {len(p.sent)} events")
-    modulation(p, tone); notes(p, tone)
+    modulation(p, tone); notes(p, tone); known = []
     if "--like" in sys.argv:
-        v = host.Plugin(sys.argv[sys.argv.index("--like") + 1]); alike(p, v, tone); v.stop(); v.close()
+        v = host.Plugin(sys.argv[sys.argv.index("--like") + 1]); alike(p, v, tone); v.stop()
+        if "--window" in sys.argv: known = first_spot(v)
+        v.close()
     assert not p.load(b"nonsense that isn't a session")
     if not p.instrument:
         p.stop(); two = U(2); assert p.of("audio-ports-config", 2, B, (U, 2)), "mono in and stereo out should be fine"
@@ -285,11 +299,9 @@ def main():
     print(f"  cost: {loud * 100:.3f} % of one core, and {small * 100:.3f} % for sound too quiet to hear"); assert p.instrument or small < loud * 1.5 + 0.0002, "tiny numbers should cost no more"
     if "--window" in sys.argv:
         p.stop(); e = Pane(p); moves = []
-        for step, reach in (24, 30), (24, 150):
-            for x, y in [(x, y) for y in range(20, e.h, step) for x in range(20, e.w, step)]:
-                e.log.clear(); before = p.save(); e.drag(x, y, x, y - reach); moves = [l for l in e.log if l[0] == "set"]
-                if e.log: assert e.log[0][0] == "begin" and e.log[-1][0] == "end", f"the host should hear where a move begins and ends, and heard {e.log[:4]}"
-                if moves: break
+        for x, y, reach in known + spots(e):
+            e.log.clear(); e.drag(x, y, x, y - reach); moves = [l for l in e.log if l[0] == "set"]
+            if e.log: assert e.log[0][0] == "begin" and e.log[-1][0] == "end", f"the host should hear where a move begins and ends, and heard {e.log[:4]}"
             if moves: break
         if moves: assert abs(p.get(moves[-1][1]) - moves[-1][2]) < 1e-4, "the host should hear where the parameter is"
         # The same while it plays, where the host hears of it along with the sound.
