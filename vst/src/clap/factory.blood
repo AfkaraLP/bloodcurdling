@@ -85,10 +85,11 @@ priv fn poke_version(at: u64) needs { std.Unsafe } { vst.vst3.poke<u32>(at, 1); 
 /// Makes that block, and never lets go of it. `entry.c` calls this for a host, which asks once for each factory.
 @export("vst_clap_factory") pub fn clap_factory(id: u64) -> u64 {
     provide { std.Unsafe } { provide { Reach, Slots, vst.vst3.Slots3 } {
+        // Before anything else: a host that only asks for what isn't here lets go of the plugin too.
+        vst.vst3.stay_loaded()
         let want = text_at(id)
         let presets = want == "clap.preset-discovery-factory/2" || want == "clap.preset-discovery-factory/draft-2"
         if !presets && want != "clap.plugin-factory" { return 0 }
-        vst.vst3.stay_loaded()
         let all = everything()
         if !presets { return all }
         if all == 0 || vst.vst3.peek<u64>(all + WITH_PRESETS_AT) == 0 { 0 } else { all + PRESETS_AT }
