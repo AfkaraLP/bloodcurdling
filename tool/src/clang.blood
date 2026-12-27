@@ -1,0 +1,86 @@
+/// The clang that Blood links with. It gives a program its C library, but nothing in Blood can tell it where ours is, or
+/// that a plugin has one more name to show. So what Blood gets to run is a copy of this very program that is called
+/// `clang`: with the options written beside it, it passes everything on to the real one.
+namespace tool
+
+/// Only for a library, and not for a program.
+priv const LIBRARY_ONLY: str = "library "
+/// The name CLAP hosts look for. Blood hides everything but its own exports, and this one isn't, as it's a struct.
+pub const ENTRY: str = "clap_entry"
+
+/// What to tell clang for a plugin of a system, besides where its libraries are.
+pub fn Desk.shows(d: Desk, system: System) -> Vec<str> needs { std.sys.Fs } fails { Stop } {
+    match system {
+        // There the C source says so itself.
+        .Windows => []
+        .Mac => ["${LIBRARY_ONLY}-Wl,-exported_symbol,_$ENTRY"]
+        .Linux => {
+            let list = "${d.root}/.cache/clang/shown.txt"
+            let text = "{ global: $ENTRY; };\n"
+            if (read(list) ?? "") != text { write(list, text)? }
+            // GNU's linker takes one such list, and Blood has its own.
+            ["-fuse-ld=lld", "$LIBRARY_ONLY-Wl,--version-script=$list"]
+        }
+    }
+}
+
+/// A clang that adds `options`, in a folder called `name`.
+pub fn Desk.clang(d: Desk, name: str, options: [str]) -> str needs { std.sys.Fs, std.sys.Clock } fails { Stop } {
+    let folder = "${d.root}/.cache/clang/$name"
+    let at = "$folder/clang${exe()}"
+    let real = if d.var("BLOOD_CC").is_empty() { d.which("clang") ?? "clang" } else { d.var("BLOOD_CC") }
+    let told = "$real\n${std.text.join([o.clone() for o in options], "\n")}\n"
+    let me = read_bytes("${d.root}/.cache/bin/bloodcurdling${exe()}")?
+    let mine = lock(folder)?
+    defer std.sys.Fs.close_quiet(move mine)
+    if (read("$folder/options.txt") ?? "") != told { write("$folder/options.txt", told)? }
+    if !exists(at) || read_bytes(at)? != me {
+        let fresh = "$folder/fresh${exe()}"
+        try { let _ = std.sys.Fs.copy_file("${d.root}/.cache/bin/bloodcurdling${exe()}", fresh)? } catch { e => fail Stop { text: "can't make $at: $e" } }
+        put(fresh, at)?
+    }
+    at
+}
+/// The one for this system, if it takes one.
+pub fn Desk.own_clang(d: Desk) -> Option<str> needs { World } fails { Stop } {
+    if windows() { return .None }
+    let options = d.shows(here())?
+    if linux() && d.which("clang") is .Some(clang) {
+        // The clang in mise.toml brings its own C library to link with, but forgets where that is once it's
+        // told what system to build for, as Blood does. Then only systems with a /lib64/libm.so.6 would do.
+        let own = "${above(above(resolved(clang)))}/x86_64-conda-linux-gnu/sysroot"
+        if is_folder(own) { options.push("--sysroot=$own") }
+    }
+    .Some(d.clang("own", options)?)
+}
+
+/// Whether clang is asked to link, and not to compile or to say something about itself.
+priv fn links(args: [str]) -> bool { !args.any({ a => one_of(["-c", "-E", "-S", "-v", "-###", "--version", "-fsyntax-only"], a) || has(r"^--?(?:dump|print)", a) }) }
+/// What the real one is told.
+priv fn passed_on(args: [str], options: [str]) -> Vec<str> {
+    let out = [a.clone() for a in args]
+    if !links(args) { return out }
+    let library = one_of(args, "-shared") || one_of(args, "-dynamiclib")
+    for o in options {
+        if !o.starts_with(LIBRARY_ONLY) { out.push(o.clone()) } else if library { out.push(o[LIBRARY_ONLY.len()..].clone()) }
+    }
+    out
+}
+/// Does the work of clang if this program is called that, and returns its exit status.
+pub fn as_clang(args: [str]) -> Option<u8> needs { World } {
+    let me = slashes(std.sys.Process.self_path() ?? return .None)
+    if leaf(me) != "clang${exe()}" { return .None }
+    let lines = [l.clone() for l in (read("${above(me)}/options.txt") ?? "").lines() if !l.is_empty()]
+    if lines.is_empty() { complain("$me has no options.txt beside it"); return .Some(1) }
+    let c = std.sys.Command { program: lines[0].clone(), args: passed_on(args, lines[1..]), cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }
+    let code = try { std_code(std.sys.Process.run_status(c)?) } catch { e => { complain("can't run ${lines[0]}: $e"); 1 } }
+    // Blood tells compilers apart by this, and keeps what each has made.
+    if code == 0 && one_of(args, "--version") { say("with ${std.text.join(lines[1..].to_vec(), " ")}") }
+    .Some(if code >= 0 && code < 256 { code.to_u8() } else { 1 })
+}
+
+test "options are for linking, and some only for libraries" {
+    let own = ["--sysroot=/a b", "library -Wl,-x"]
+    assert passed_on(["-c", "a.c"], own) == ["-c", "a.c"] && passed_on(["-print-prog-name=ld"], own).len() == 1 && passed_on(["--version"], own).len() == 1
+    assert passed_on(["a.o"], own) == ["a.o", "--sysroot=/a b"] && passed_on(["-shared", "a.o"], own) == ["-shared", "a.o", "--sysroot=/a b", "-Wl,-x"]
+}

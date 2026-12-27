@@ -67,6 +67,32 @@ pub linear struct Audio {
     /// Which key each of the last notes with an id was on, as what bends one names only its id.
     named: Vec<Named>
     next_name: u64
+    /// How many steps each parameter has, as CLAP counts in them, and how far its host moves each one away
+    /// from where it is.
+    steps: Vec<u32>
+    mods: Vec<f64>
+    /// The channels each key is held on, a bit for each, for CLAP's "every note there is".
+    held: Vec<u16>
+    /// The latency and the tail that a CLAP host knows of.
+    told_late: u32
+    told_tail: u32
+}
+/// Where the host has a parameter now, from 0 to 1.
+pub fn Audio.moved(a: Audio, index: u64, normal: f64) -> f64 { (normal + a.mods[index]).clamp(0.0, 1.0) }
+/// Notes which key a note with an id is on.
+pub fn Audio.name(mut a: Audio, id: i32, note: u8, channel: u8) {
+    if id < 0 { return }
+    a.named[a.next_name] = Named { id, note, channel }
+    a.next_name = (a.next_name + 1) % a.named.len()
+}
+/// The newest note with that id, as hosts use ids again.
+pub fn Audio.find(a: Audio, id: i32) -> Option<Named> {
+    if id < 0 { return .None }
+    for i in 1..=a.named.len() {
+        let n = a.named[(a.next_name + a.named.len() - i) % a.named.len()]
+        if n.id == id { return .Some(n) }
+    }
+    .None
 }
 @derive(Copy)
 pub struct Named { id: i32, note: u8, channel: u8 }

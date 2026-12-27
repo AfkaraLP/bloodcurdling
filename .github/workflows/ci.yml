@@ -10,6 +10,7 @@ on:
       - "gpu/**"
       - "package.lock"
       - "vst/src/vst3/**"
+      - "vst/src/clap/**"
       - "vst/src/editor.blood"
       - "vst/package.blood"
       - "tool/**"
@@ -35,15 +36,15 @@ jobs:
       - name: Blood, on Linux and macOS
         if: runner.os != 'Windows'
         run: |
-          curl -fsSL --retry 5 --retry-all-errors -O https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.sh
-          sh install.sh --version 0.0.23
+          curl -fsSL --retry 5 --retry-all-errors -O https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh
+          sh install.sh --version 0.0.25
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Blood, on Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Invoke-WebRequest -MaximumRetryCount 5 -RetryIntervalSec 3 https://raw.githubusercontent.com/anomalyco/blood/v0.0.23/tools/install/install.ps1 -OutFile install.ps1
-          ./install.ps1 -Version 0.0.23
+          Invoke-WebRequest -MaximumRetryCount 5 -RetryIntervalSec 3 https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1 -OutFile install.ps1
+          ./install.ps1 -Version 0.0.25
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
       - uses: jdx/mise-action@v3
         if: runner.os != 'Windows'
@@ -135,4 +136,16 @@ jobs:
             [ $how = --window ] || grep -q "gpu: .* draws, through" said.txt || bad=1
             played=$((played + 1))
           done
+          [ $bad = 0 ] && [ $played = 6 ]
+      - name: The same as CLAP plugins
+        if: "!cancelled()"
+        run: |
+          case "$RUNNER_OS" in Linux) system=linux ;; macOS) system=macos ;; *) system=windows ;; esac
+          bad=0; played=0
+          for name in Beep Ectoplasm; do for from in exported/*/; do
+            plugin=$(find "$from/clap/$system" -name "$name.clap" | head -1)
+            echo "== $plugin"
+            python scripts/clap.py "$plugin" --like "$from/$name.vst3" --window "$from/$name.clap.png" || bad=1
+            played=$((played + 1))
+          done; done
           [ $bad = 0 ] && [ $played = 6 ]

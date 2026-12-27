@@ -29,13 +29,14 @@
 
 <div align="center">
 
-### ⚡🎃 VST3 PLUGINS SO TIGHT THEY'LL STOP YOUR HEART 🎃⚡
+### ⚡🎃 VST3 AND CLAP PLUGINS SO TIGHT THEY'LL STOP YOUR HEART 🎃⚡
 
 *A framework for audio effects and instruments, written in [Blood](https://github.com/anomalyco/blood).*<br>
 *The compiler PLAYS your plugin before it lets you ship it. It has no mercy. It has no ears either. (See [the fine print](#%EF%B8%8F-the-fine-print-written-in-blood).)*
 
 ![type O negative](https://img.shields.io/badge/blood_type-O_negative-8a0303?style=for-the-badge)
 ![VST3](https://img.shields.io/badge/VST-3-ff0000?style=for-the-badge)
+![CLAP](https://img.shields.io/badge/CLAP-1.2-ff0000?style=for-the-badge)
 ![Linux](https://img.shields.io/badge/linux-x86--64-black?style=for-the-badge&logo=linux&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-apple_silicon-black?style=for-the-badge&logo=apple&logoColor=white)
 ![Windows](https://img.shields.io/badge/windows-x86--64-black?style=for-the-badge)
@@ -70,12 +71,13 @@
 | 🔬 | **Then it gets tortured natively**, for about a minute of sound: knobs at their extremes, 24 keys at once, blocks from 1 to 4096 frames. | `mise run check` |
 | 🪟 | **A window for free**, with a control for every parameter. Draw your own when you feel fancy. | `Face {}` |
 | 🔮 | **Or let the graphics card draw it**, on all three systems. The same `draw`, a millisecond a frame at any size, and shaders that are structs. | `mise run new hex effect gpu` |
+| 🧟 | **Two bodies, one soul.** Every build is a VST3 plugin and a CLAP one, with the same sound and the same sessions. | nothing at all |
 | 🎹 | **Voices, MPE, sidechain, presets, tempo, samples in the background**, all handled. | reading [the guide](GUIDE.md) |
 | 🚀 | **Eight notes at once with SIMD.** The synth that `mise run new` digs up plays 8 notes on **about 0.2 %** of one i5-1135G7 core. | your soul (MIT licensed) |
 
 ## 🔪 YOUR FIRST VICTIM
 
-**You will need** a haunted house, [mise](https://mise.jdx.dev), and the Blood compiler, version 0.0.23. Three kinds of house will do:
+**You will need** a haunted house, [mise](https://mise.jdx.dev), and the Blood compiler, version 0.0.25. Three kinds of house will do:
 
 - 🐧 **Linux**, x86-64. Nothing else.
 - 🍎 **macOS 15 or newer**, Apple silicon. And Xcode's command line tools: `xcode-select --install`
@@ -86,7 +88,7 @@ On Linux and macOS, summon the compiler like this:
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
 less install.sh                    # never invite a stranger in without looking
-sh install.sh --version 0.0.23
+sh install.sh --version 0.0.25
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
@@ -95,7 +97,7 @@ On Windows, like this, in PowerShell 7:
 ```powershell
 irm https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile install.ps1
 Get-Content install.ps1            # strangers knock here too
-pwsh -File install.ps1 -Version 0.0.23
+pwsh -File install.ps1 -Version 0.0.25
 $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:PATH"
 ```
 
@@ -233,10 +235,10 @@ mise run api Note                                          # consult the grimoir
 
 Even vampires have to be honest in a README:
 
-- 🏠 **VST3 only.** 32-bit audio, mono or stereo. No Intel Macs.
+- 🏠 **VST3 and CLAP, and nothing else.** 32-bit audio, mono or stereo. No Intel Macs.
 - 🪟 **Blood itself calls its Windows support experimental.** All our plugins pass the same checks there as anywhere, but now you know.
 - 🍎 **Macs fear strangers.** A plugin somebody downloads needs Apple's blessing first: your own certificate, and notarization.
-- 🧪 **Not yet tried in a real DAW.** Be the first one into the haunted house, and please tell us what you find.
+- 🧪 **Hardly tried in real DAWs.** REAPER on Linux plays both kinds, and they sound the same there to the last bit. The other houses are still haunted: go in, and please tell us what you find.
 - 🔍 **The playing is evidence, not a proof for every sound.** What the types and effects say (no I/O, no locks, no parameter out of range) holds for every input. A trap that needs a rare combination can still slip through.
 - 👂 **Nothing here knows what sounds good.** Clicks (`dsp.Smooth` your knobs!) and wrong pitches pass every check, so listen.
 - 🚢 **Ship with `mise run build` or `mise run install`.** Plain `blood build` skips the long native run, and brands the plugin for it: hosts show "Gain (not fully checked)".

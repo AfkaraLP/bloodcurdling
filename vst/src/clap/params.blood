@@ -1,0 +1,99 @@
+/// Parameters as CLAP sees them: the plugin's own, and then bypass.
+///
+/// One that is continuous goes from 0 to 1, as far as its knob has turned, so that a host's own knobs and curves feel
+/// like the plugin's. One with steps counts them from 0. What a value means, in hertz or decibels, the host asks.
+namespace vst.clap
+
+priv const STEPPED: u32 = 1
+priv const BYPASS: u32 = 16
+priv const AUTOMATABLE: u32 = 32
+priv const MODULATABLE: u32 = 1024
+priv const LIST: u32 = 65536
+
+/// The largest value of a parameter with that many steps.
+pub fn largest(steps: u32) -> f64 { if steps == 0 { 1.0 } else { steps.to_f64() } }
+/// A host's value from 0 to 1, or `None` if it's not a number.
+pub fn normal_of(steps: u32, value: f64) -> Option<f64> {
+    if !value.is_finite() { return .None }
+    .Some(((if steps == 0 { value } else { value.round() }) / largest(steps)).clamp(0.0, 1.0))
+}
+test "steps are counted, and the rest goes from 0 to 1" {
+    assert normal_of(0, 0.3) == .Some(0.3) && normal_of(0, 7.0) == .Some(1.0) && normal_of(4, 3.0) == .Some(0.75) && normal_of(4, -1.0) == .Some(0.0)
+    assert normal_of(0, 0.0 / 0.0) is .None && largest(0) == 1.0 && largest(7) == 7.0
+}
+
+priv fn index_of(specs: [vst.ParamSpec], id: u32) -> Option<u64> { for i in 0..specs.len() { if specs[i].id == id { return .Some(i) } }; .None }
+
+@c_fn("vst_k_param_count") pub fn k_param_count(plugin: u64) -> u32 { provide { std.Unsafe } { (vst.vst3.with_main(cell_of(plugin)) { m => m.specs.len() + 1 } ?? 0).to_u32() } }
+
+@c_fn("vst_k_param_info") pub fn k_param_info(plugin: u64, index: u32, out: u64) -> bool {
+    provide { std.Unsafe } {
+        if out == 0 { return false }
+        let i = index.to_u64()
+        let found = vst.vst3.with_main<Option<Option<vst.ParamSpec>>>(cell_of(plugin)) { m => if i < m.specs.len() { .Some(.Some(m.specs[i].clone())) } else if i == m.specs.len() { .Some(.None) } else { .None } }
+        let .Some(.Some(own)) = move found else { return false }
+        let (id, flags, name, module, steps, start) = match own {
+            .Some(s) => {
+                let steps = s.steps()
+                let stepped = if steps == 0 { 0 } else if s.kind is .Choice { STEPPED | LIST } else { STEPPED }
+                // The groups it's in: "Bands 2" for "Bands 2 Threshold".
+                let group = (std.text.strip_suffix(s.name, s.short) ?? "").trim()
+                (s.id, AUTOMATABLE | MODULATABLE | stepped, s.name.clone(), group, steps, s.normal(s.default) * largest(steps))
+            }
+            .None => (vst.vst3.BYPASS_ID, AUTOMATABLE | STEPPED | BYPASS, "Bypass", "", 1u32, 0.0f64)
+        }
+        vst.vst3.poke<u32>(out, id)
+        vst.vst3.poke<u32>(out + 4, flags)
+        vst.vst3.poke<u64>(out + 8, 0)
+        vst.vst3.poke_text(out + 16, NAME, name)
+        vst.vst3.poke_text(out + 272, PATH, module)
+        vst.vst3.poke<f64>(out + 1296, 0.0)
+        vst.vst3.poke<f64>(out + 1304, largest(steps))
+        vst.vst3.poke<f64>(out + 1312, start)
+        true
+    }
+}
+@c_fn("vst_k_param_get") pub fn k_param_get(plugin: u64, id: u32, out: u64) -> bool {
+    provide { std.Unsafe } {
+        if out == 0 { return false }
+        let x = vst.vst3.with_main<Option<f64>>(cell_of(plugin)) { m =>
+            if id == vst.vst3.BYPASS_ID { let on = m.board.with { b => b.bypassed() }; return .Some(if on { 1.0 } else { 0.0 }) }
+            let .Some(i) = index_of(m.specs, id) else { return .None }
+            let s = m.specs[i]
+            // As a song brings it back, which saves what people see.
+            .Some(s.normal(s.plain(m.board.with { b => b.get(i) })) * largest(s.steps()))
+        } ?? .None
+        let .Some(value) = x else { return false }
+        vst.vst3.poke<f64>(out, value)
+        true
+    }
+}
+@c_fn("vst_k_param_show") pub fn k_param_show(plugin: u64, id: u32, value: f64, out: u64, room: u32) -> bool {
+    provide { std.Unsafe } {
+        if out == 0 || room == 0 { return false }
+        let text = vst.vst3.with_main<Option<str>>(cell_of(plugin)) { m =>
+            if id == vst.vst3.BYPASS_ID { return .Some(if value >= 0.5 { "On" } else { "Off" }) }
+            let .Some(i) = index_of(m.specs, id) else { return .None }
+            let .Some(x) = normal_of(m.specs[i].steps(), value) else { return .None }
+            .Some(m.specs[i].show(m.specs[i].plain(x)))
+        }
+        let .Some(.Some(t)) = move text else { return false }
+        vst.vst3.poke_text(out, room.to_u64(), t)
+        true
+    }
+}
+@c_fn("vst_k_param_read") pub fn k_param_read(plugin: u64, id: u32, text: u64, out: u64) -> bool {
+    provide { std.Unsafe } {
+        if text == 0 || out == 0 { return false }
+        let said = text_at(text)
+        let x = vst.vst3.with_main<Option<f64>>(cell_of(plugin)) { m =>
+            if id == vst.vst3.BYPASS_ID { return if said == "On" || said == "on" || said == "1" { .Some(1.0) } else if said == "Off" || said == "off" || said == "0" { .Some(0.0) } else { .None } }
+            let .Some(i) = index_of(m.specs, id) else { return .None }
+            let .Some(plain) = m.specs[i].read(said) else { return .None }
+            .Some(m.specs[i].normal(plain) * largest(m.specs[i].steps()))
+        } ?? .None
+        let .Some(value) = x else { return false }
+        vst.vst3.poke<f64>(out, value)
+        true
+    }
+}

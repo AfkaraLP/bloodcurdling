@@ -6,6 +6,7 @@ pub bundle World = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdi
 
 pub fn main() -> u8 {
     provide { std.sys.Host } { provide { std.tasks.PoolTasks } {
+        if as_clang(std.os.args()) is .Some(code) { return code }
         try { obey(std.os.args())?; 0 } catch { Stop { text, code } => {
             if !text.is_empty() { complain(if std.sys.Stdio.is_tty(2) { "\u{1b}[31m$text\u{1b}[0m" } else { text }) }
             code

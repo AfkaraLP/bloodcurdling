@@ -67,9 +67,10 @@ priv const SCRATCH_AT: u64 = CELL_SIZE
 priv const TABLES_AT: u64 = SCRATCH_AT + 64
 priv const TABLES: u64 = 128
 
-/// Makes plugin number `plugin`, and returns its cell with one reference held.
-pub fn new_cell(plugin: u32, d: vst.Described) -> u64 needs { std.Unsafe, Mem, Slots } {
-    let cell = Mem.calloc(bytes_of(1), bytes_of(TABLES_AT + 8 * TABLES))
+/// Makes plugin number `plugin` in a new cell of `size` bytes, with one reference held. What follows
+/// [[CELL_SIZE]] is up to the format.
+pub fn new_state(plugin: u32, d: vst.Described, size: u64) -> u64 needs { std.Unsafe, Mem } {
+    let cell = Mem.calloc(bytes_of(1), bytes_of(size))
     if cell == 0 { return 0 }
     let effect = d.info.role is .Effect
     let notes = !effect || d.info.takes_notes
@@ -86,6 +87,11 @@ pub fn new_cell(plugin: u32, d: vst.Described) -> u64 needs { std.Unsafe, Mem, S
         stage: 0
         named: Vec.filled(256, Named { id: -1, note: 0, channel: 0 })
         next_name: 0
+        steps: [s.steps() for s in d.specs]
+        mods: Vec.filled(d.specs.len(), 0.0)
+        held: Vec.filled(128, 0)
+        told_late: 0
+        told_tail: 0
     }
     let main = Main {
         board: move board, plugin, info: d.info.clone(), specs: d.specs.clone(), channels: 2, heard: 2, beside: 2, side: d.info.sidechain
@@ -94,7 +100,12 @@ pub fn new_cell(plugin: u32, d: vst.Described) -> u64 needs { std.Unsafe, Mem, S
     poke<u64>(cell + EFFECT_AT, if effect { 1 } else { 0 })
     poke<u64>(cell + MAIN_AT, box_it(move std.hot.try_box_new_shared<Main>(move main)))
     poke<u64>(cell + AUDIO_AT, box_audio(move std.hot.try_box_new_shared<Audio>(move audio)))
-
+    cell
+}
+/// The same as the objects VST3 wants.
+pub fn new_cell(plugin: u32, d: vst.Described) -> u64 needs { std.Unsafe, Mem, Slots } {
+    let cell = new_state(plugin, d, TABLES_AT + 8 * TABLES)
+    if cell == 0 { return 0 }
     let unknown = [Slots.query().raw(), Slots.retain().raw(), Slots.release().raw()]
     let tables: [Vec<u64>; 8] = [
         [
@@ -211,9 +222,9 @@ pub fn c_terminate(f: Face) -> i32 needs { std.Unsafe, Host } {
 // Buses. Audio is media type 0 and notes are 1; inputs are direction 0 and outputs are 1.
 
 @derive(Copy)
-priv struct Bus { channels: i32, side: bool }
+pub struct Bus { channels: i32, side: bool }
 
-priv fn bus(m: Main, media: i32, dir: i32, index: i32) -> Option<Bus> {
+pub fn bus(m: Main, media: i32, dir: i32, index: i32) -> Option<Bus> {
     let main = index == 0
     if media == 1 && main {
         let there = if dir == 0 { m.notes } else { m.info.sends_notes }
@@ -276,7 +287,7 @@ pub fn c_arrangement(f: Face, dir: i32, index: i32, out: u64) -> i32 needs { std
 // Starting and stopping.
 
 /// Throws away the running plugin, if there is one, and returns the sounds it had.
-priv fn drop_engine(cell: u64) -> Vec<vst.Sound> needs { std.Unsafe, Code } {
+pub fn drop_engine(cell: u64) -> Vec<vst.Sound> needs { std.Unsafe, Code } {
     let held = std.hot.try_with_box_mut<Audio, (u32, u64, u64)>(peek<u64>(cell + AUDIO_AT)) { a =>
         let was = (a.plugin, a.engine, a.stage)
         a.engine = 0
@@ -294,7 +305,7 @@ priv fn drop_engine(cell: u64) -> Vec<vst.Sound> needs { std.Unsafe, Code } {
 }
 
 /// Starts the plugin afresh with the current parameters.
-priv fn start_engine(cell: u64) needs { std.Unsafe, Code, Threads } {
+pub fn start_engine(cell: u64) needs { std.Unsafe, Code, Threads } {
     let had = drop_engine(cell)
     let ready = with_main(cell) { m =>
         m.used = false
@@ -402,7 +413,7 @@ pub fn tell_latency(cell: u64) needs { std.Unsafe, Host } {
 
 // Sessions.
 
-priv const CHUNK: u64 = 4096
+pub const CHUNK: u64 = 4096
 
 pub fn c_get_state(f: Face, stream: u64) -> i32 needs { std.Unsafe, Mem, Host } {
     if stream == 0 { return BAD_ARGUMENT }

@@ -8,11 +8,17 @@ silent = "stdout"
 dir = "{{vars.framework}}/tool"
 sources = ["package.blood", "package.lock", "src/*.blood"]
 outputs = ["../.cache/bin/bloodcurdling{% if os() == 'windows' %}.exe{% endif %}"]
-# The clang in mise.toml has to be told where its own C library is, as `Desk.blood` in tool/src/compiler.blood says.
+# The clang in mise.toml has to be told where its own C library is, as tool/src/clang.blood says. That does it for
+# everything else, once it's compiled.
 run = '''
 echo "Compiling the tool behind these commands..." >&2
 own="$(dirname "$(dirname "$(readlink -f "$(command -v clang)")")")/x86_64-conda-linux-gnu/sysroot"
-if [ -d "$own" ] && [ -z "$CCC_OVERRIDE_OPTIONS" ]; then export CCC_OVERRIDE_OPTIONS="# +--sysroot=$own"; fi
+if [ -d "$own" ] && [ -z "$BLOOD_CC" ]; then
+  mkdir -p ../.cache/clang/first
+  printf '#!/bin/sh\ncase " $* " in *" -c "*|*" --version "*) ;; *) set -- "$@" "--sysroot=%s" ;; esac\nexec "%s" "$@"\n' "$own" "$(command -v clang)" > ../.cache/clang/first/clang
+  chmod +x ../.cache/clang/first/clang
+  export BLOOD_CC="$PWD/../.cache/clang/first/clang"
+fi
 rm -f ../.cache/bin/bloodcurdling  # or it stays old if it comes out the same
 blood pkg fetch && blood build tool.main --dev -o ../.cache/bin/bloodcurdling
 '''
@@ -39,9 +45,9 @@ description = "Build every plugin into build/, or the ones you name"
 run = [{ task = "tool" }, "bloodcurdling build"]
 
 [validate]
-description = "Build, then run Steinberg's validator and open the editor off screen"
+description = "Build, then run the validators of VST3 and CLAP and open the windows off screen"
 run = [{ task = "tool" }, "bloodcurdling validate"]
-tools = { python = "3.14.11" }  # scripts/host.py
+tools = { python = "3.14.11" }  # scripts/host.py and clap.py
 env = { PYTHONUTF8 = "1" }
 
 [install]
@@ -49,7 +55,7 @@ description = "Build, then copy to where hosts look for plugins"
 run = [{ task = "tool" }, "bloodcurdling install"]
 
 [export]
-description = "Build one bundle for Linux, macOS and Windows, on any of them, into build/export/"
+description = "Build for Linux, macOS and Windows, on any of them, into build/export/"
 run = [{ task = "tool" }, "bloodcurdling export"]
 tools = { "conda:lld" = "23.1.7" }  # a Mac's own only links for Macs
 

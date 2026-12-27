@@ -95,7 +95,7 @@ priv fn new_view(owner: u64) -> u64 needs { std.Unsafe, Mem, Code, ViewSlots } {
 
 /// Shows what the meters say in silence, in a window that opens before the host has played anything. One in
 /// decibels would look full at 0.
-priv fn rest_meters(owner: u64, plugin: u32) needs { std.Unsafe, Code } {
+pub fn rest_meters(owner: u64, plugin: u32) needs { std.Unsafe, Code } {
     if (with_main(owner) { m => m.board.with { b => b.note_meters() } }) ?? true { return }
     let h = Code.ask(vst.Call.rest(plugin))
     if h == 0 { say_trap(); return }
@@ -197,7 +197,7 @@ pub fn v_attached(f: Face, parent: u64, kind: u64) -> i32 needs { std.Unsafe, Me
         poke<u64>(scratch + 16, 0)
         if Host.query(method(v.frame, 0), v.frame, scratch, scratch + 16) == OK { run_loop = peek<u64>(scratch + 16) }
     }
-    put(f.cell, View { open, run_loop, parent, clock: start_clock(f.cell, parent), ..v })
+    put(f.cell, View { open, run_loop, parent, clock: start_clock(f.cell, parent, view_beat()), ..v })
     let _ = with_main(v.owner) { m => m.board.with { b => b.open_window() } }
     if run_loop != 0 { let _ = Host.timer(method(run_loop, 5), run_loop, f.cell + TIMER_FACE, 16) }
     OK

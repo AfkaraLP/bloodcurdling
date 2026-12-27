@@ -1,0 +1,108 @@
+/// CLAP as it looks in memory: a plugin is a C struct that starts with a table of functions, and so is everything
+/// a host hands over. What takes an *extension* asks for one by name, and gets another table.
+///
+/// The layouts are those of CLAP 1.2.7 on 64-bit systems. Nothing here comes from its headers. What is the same in
+/// every format is next door: `vst3/` has the running plugin, its threads and its clock.
+///
+/// Every function here is an export or like one, where Blood contains a trap: the call then returns 0, which is how
+/// CLAP says that something didn't work.
+namespace vst.clap
+
+/// Everything a call from the host may need.
+pub bundle Reach = { vst.vst3.Mem, vst.vst3.Host, vst.vst3.Code, vst.vst3.Threads, vst.vst3.Clock, Caller }
+
+/// Calls through the host's tables, named after the shape of their arguments.
+pub extern service Caller {
+    @indirect fn tell(f: u64, host: u64)
+    @indirect fn tell_flags(f: u64, host: u64, flags: u32)
+    @indirect fn extension(f: u64, host: u64, id: u64) -> u64
+    @indirect fn start_timer(f: u64, host: u64, ms: u32, id: u64) -> bool
+    @indirect fn stop_timer(f: u64, host: u64, id: u32) -> bool
+    @indirect fn resize(f: u64, host: u64, width: u32, height: u32) -> bool
+    @indirect fn loaded(f: u64, host: u64, kind: u32, location: u64, key: u64)
+    @indirect fn count(f: u64, list: u64) -> u32
+    @indirect fn item(f: u64, list: u64, index: u32) -> u64
+    /// Hands over a struct, or a stretch of a session.
+    @indirect fn give(f: u64, to: u64, what: u64) -> bool
+    @indirect fn give_two(f: u64, to: u64, a: u64, b: u64) -> bool
+    @indirect fn note(f: u64, to: u64, what: u64)
+    @indirect fn stream(f: u64, stream: u64, bytes: u64, count: u64) -> i64
+}
+
+// What follows [[vst.vst3.CELL_SIZE]] in a plugin's cell. The cell's address is in the struct's `plugin_data`.
+
+/// The struct the host holds.
+pub const PLUGIN_AT: u64 = vst.vst3.CELL_SIZE
+pub const HOST_AT: u64 = PLUGIN_AT + 96
+/// The host's extensions, looked up once, or 0 where it has none.
+pub const HOST_PARAMS_AT: u64 = HOST_AT + 8
+pub const HOST_STATE_AT: u64 = HOST_AT + 16
+pub const HOST_LATENCY_AT: u64 = HOST_AT + 24
+pub const HOST_TAIL_AT: u64 = HOST_AT + 32
+pub const HOST_GUI_AT: u64 = HOST_AT + 40
+pub const HOST_TIMER_AT: u64 = HOST_AT + 48
+pub const HOST_PRESETS_AT: u64 = HOST_AT + 56
+/// The handle to the window, or 0.
+pub const PANE_AT: u64 = HOST_AT + 64
+/// 1 between `activate` and `deactivate`, and while the host renders to a file.
+pub const ACTIVE_AT: u64 = HOST_AT + 72
+pub const OFFLINE_AT: u64 = HOST_AT + 80
+/// Room for one event on its way to the host.
+pub const EVENT_AT: u64 = HOST_AT + 88
+/// Our own extensions' tables.
+pub const TABLES_AT: u64 = EVENT_AT + 64
+pub const PLUGIN_CELL: u64 = TABLES_AT + 8 * 48
+
+pub fn cell_of(plugin: u64) -> u64 needs { std.Unsafe } { vst.vst3.peek<u64>(plugin + 8) }
+/// The host's function at `at` bytes into one of its extensions, or 0 if it has no such extension.
+pub fn host_function(cell: u64, extension: u64, at: u64) -> u64 needs { std.Unsafe } {
+    let table = vst.vst3.peek<u64>(cell + extension)
+    if table == 0 { 0 } else { vst.vst3.peek<u64>(table + at) }
+}
+pub fn host_of(cell: u64) -> u64 needs { std.Unsafe } { vst.vst3.peek<u64>(cell + HOST_AT) }
+
+pub const RESTART: u64 = 64
+pub const PROCESS: u64 = 72
+/// Asks the host for one of the things every host has: to stop and start the plugin, or to have it play. Any thread may.
+pub fn request(cell: u64, what: u64) needs { std.Unsafe, Caller } {
+    let host = host_of(cell)
+    let f = vst.vst3.peek<u64>(host + what)
+    if f != 0 { Caller.tell(f, host) }
+}
+/// Has the host read every parameter again.
+pub fn moved_all(cell: u64) needs { std.Unsafe, Caller } {
+    let f = host_function(cell, HOST_PARAMS_AT, 0)
+    if f != 0 { Caller.tell_flags(f, host_of(cell), 1) }
+}
+
+/// The longest names of CLAP's structs.
+pub const NAME: u64 = 256
+pub const PATH: u64 = 1024
+/// An id that is nobody's.
+pub const NOBODY: u32 = 0xFFFF_FFFF
+
+/// Copies text to memory of its own, as a C string.
+pub fn keep_text(text: str) -> u64 needs { std.Unsafe, vst.vst3.Mem } {
+    let p = vst.vst3.Mem.calloc(vst.vst3.bytes_of(text.len() + 1), vst.vst3.bytes_of(1))
+    if p != 0 { vst.vst3.poke_text(p, text.len() + 1, text) }
+    p
+}
+/// Text from the host, or `""` for none.
+pub fn text_at(at: u64) -> str needs { std.Unsafe } { if at == 0 { "" } else { vst.vst3.peek_text(at, 4096) } }
+
+// Events, by their place in `clap_event_*`. All start with their size, the frame, the space of kinds and the kind.
+
+pub const NOTE_ON: u16 = 0
+pub const NOTE_OFF: u16 = 1
+pub const NOTE_CHOKE: u16 = 2
+pub const EXPRESSION: u16 = 4
+pub const PARAM_VALUE: u16 = 5
+pub const PARAM_MOD: u16 = 6
+pub const GESTURE_BEGIN: u16 = 7
+pub const GESTURE_END: u16 = 8
+pub const TRANSPORT: u16 = 9
+pub const MIDI: u16 = 10
+
+/// The kinds of [[EXPRESSION]] that a plugin here can hear.
+pub const TUNING: i32 = 2
+pub const PRESSURE: i32 = 6

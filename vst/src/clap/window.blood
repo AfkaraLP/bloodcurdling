@@ -1,0 +1,218 @@
+/// The plugin's window in a CLAP host. The host asks for it in steps: make it, say how large, and put it into a
+/// window of the host's, where a timer keeps it alive.
+namespace vst.clap
+
+priv extern service Beats {
+    @target(os: "windows") @c_symbol("vst_k_win_beat") fn win() -> std.ffi.CFn<fn(u64, u32, u64, u32)>
+    @target(os: "macos") @c_symbol("vst_k_mac_beat") fn mac() -> std.ffi.CFn<fn(u64, u64)>
+}
+
+@derive(Copy)
+priv struct Pane {
+    plugin: u32
+    link: vst.Link
+    width: u32
+    height: u32
+    stretches: bool
+    /// How much larger than usual the host's screen shows things.
+    scale: f32
+    /// The host's window, and the plugin's handle to its own. 0 before they meet.
+    parent: u64
+    open: u64
+    /// The system's timer, or the host's.
+    clock: u64
+    timer: Option<u32>
+}
+
+/// What CLAP calls this system's windows.
+priv const WINDOWS: str = if std.os.target() is .Windows { "win32" } else if std.os.target() is .MacOs { "cocoa" } else { "x11" }
+priv fn windows_name() -> u64 { if std.os.target() is .Windows { c"win32".as_ptr() } else if std.os.target() is .MacOs { c"cocoa".as_ptr() } else { c"x11".as_ptr() } }
+
+priv fn first_size(cell: u64) -> (u32, u32, bool) needs { std.Unsafe, vst.vst3.Code } {
+    let .Some(plugin) = vst.vst3.with_main(cell) { m => m.plugin } else { return (0, 0, false) }
+    vst.window_size(vst.vst3.Code.ask(vst.Call.edit(plugin, .Size)))
+}
+pub fn has_window(cell: u64) -> bool needs { std.Unsafe, vst.vst3.Code } { let (width, height, _) = first_size(cell); width > 0 && height > 0 }
+
+priv fn get(cell: u64) -> Option<Pane> needs { std.Unsafe } {
+    let h = vst.vst3.peek<u64>(cell + PANE_AT)
+    if h == 0 { .None } else { std.hot.try_with_box<Pane, Pane>(h) { p => p } }
+}
+priv fn put(cell: u64, x: Pane) needs { std.Unsafe } { let _ = std.hot.try_with_box_mut<Pane, ()>(vst.vst3.peek<u64>(cell + PANE_AT)) { p => p = x } }
+
+@c_fn("vst_k_g_supports") pub fn k_g_supports(plugin: u64, api: u64, floating: bool) -> bool { provide { std.Unsafe } { !floating && text_at(api) == WINDOWS } }
+@c_fn("vst_k_g_prefers") pub fn k_g_prefers(plugin: u64, api: u64, floating: u64) -> bool {
+    provide { std.Unsafe } {
+        if api == 0 || floating == 0 { return false }
+        vst.vst3.poke<u64>(api, windows_name())
+        vst.vst3.poke<bool>(floating, false)
+        true
+    }
+}
+@c_fn("vst_k_g_create") pub fn k_g_create(plugin: u64, api: u64, floating: bool) -> bool {
+    provide { std.Unsafe } { provide { Reach } {
+        let cell = cell_of(plugin)
+        if floating || text_at(api) != WINDOWS { return false }
+        // On Linux nothing but the host can make it tick.
+        if std.os.target() is .Linux && host_function(cell, HOST_TIMER_AT, 0) == 0 { return false }
+        close_pane(cell)
+        let (width, height, stretches) = first_size(cell)
+        if width == 0 || height == 0 { return false }
+        let .Some(plugin) = vst.vst3.with_main(cell) { m => m.plugin } else { return false }
+        vst.vst3.rest_meters(cell, plugin)
+        let .Some(link) = vst.vst3.with_main(cell) { m => vst.Link.of(vst.Desk.new(move m.board.share(), m.specs)) } else { return false }
+        vst.vst3.poke<u64>(cell + PANE_AT, std.hot.box_new_shared<Pane>(Pane { plugin, link, width, height, stretches, scale: 1.0, parent: 0, open: 0, clock: 0, timer: .None }))
+        true
+    } }
+}
+@c_fn("vst_k_g_destroy") pub fn k_g_destroy(plugin: u64) { provide { std.Unsafe } { provide { Reach } { close_pane(cell_of(plugin)) } } }
+
+/// Closes the window, if there is one, and forgets it.
+pub fn close_pane(cell: u64) needs { std.Unsafe, Reach } {
+    let .Some(p) = get(cell) else { return }
+    // First of all, so that a beat can't arrive in the middle.
+    put(cell, Pane { open: 0, clock: 0, timer: .None, ..p })
+    vst.vst3.stop_clock(cell, p.parent, p.clock)
+    if p.timer is .Some(id) {
+        let stop = host_function(cell, HOST_TIMER_AT, 8)
+        if stop != 0 { let _ = Caller.stop_timer(stop, host_of(cell), id) }
+    }
+    if p.open != 0 {
+        let _ = vst.vst3.with_main(cell) { m => m.board.with { b => b.close_window() } }
+        let _ = vst.vst3.Code.ask(vst.Call.edit(p.plugin, .Close { view: p.open }))
+        pass_edits(cell, p)
+    }
+    p.link.close()
+    let _ = std.hot.try_box_drop<Pane>(vst.vst3.peek<u64>(cell + PANE_AT))
+    vst.vst3.poke<u64>(cell + PANE_AT, 0)
+}
+
+@c_fn("vst_k_g_attach") pub fn k_g_attach(plugin: u64, window: u64) -> bool {
+    provide { std.Unsafe } { provide { Reach, Beats } {
+        let cell = cell_of(plugin)
+        if window == 0 || text_at(vst.vst3.peek<u64>(window)) != WINDOWS { return false }
+        let parent = vst.vst3.peek<u64>(window + 8)
+        let .Some(p) = get(cell) else { return false }
+        if parent == 0 || p.open != 0 { return false }
+        let open = vst.vst3.Code.ask(vst.Call.edit(p.plugin, .Open { parent: vst.Parent.of(parent), link: p.link, width: p.width, height: p.height }))
+        if open == 0 { return false }
+        let _ = vst.vst3.with_main(cell) { m => m.board.with { b => b.open_window() } }
+        put(cell, Pane { open, parent, clock: vst.vst3.start_clock(cell, parent, on_beat()), timer: host_timer(cell), ..p })
+        true
+    } }
+}
+priv fn on_beat() -> u64 needs { Beats } { if std.os.target() is .Windows { Beats.win().raw() } else if std.os.target() is .MacOs { Beats.mac().raw() } else { 0 } }
+/// On Linux it's the host that keeps the time.
+priv fn host_timer(cell: u64) -> Option<u32> needs { std.Unsafe, Caller } {
+    let start = host_function(cell, HOST_TIMER_AT, 0)
+    if !(std.os.target() is .Linux) || start == 0 { return .None }
+    let at = cell + EVENT_AT + 64 - 8
+    vst.vst3.poke<u32>(at, NOBODY)
+    if Caller.start_timer(start, host_of(cell), 16, at) { .Some(vst.vst3.peek<u32>(at)) } else { .None }
+}
+@target(os: "windows") @c_fn("vst_k_win_beat") pub fn win_beat(window: u64, message: u32, id: u64, time: u32) { provide { std.Unsafe } { provide { Reach } { beat(id) } } }
+@target(os: "macos") @c_fn("vst_k_mac_beat") pub fn mac_beat(timer: u64, cell: u64) {
+    provide { std.Unsafe } { provide { Reach } {
+        let pool = vst.vst3.Clock.mac_pool()
+        beat(cell)
+        vst.vst3.Clock.mac_drain(pool)
+    } }
+}
+@c_fn("vst_k_timer") pub fn k_timer(plugin: u64, id: u32) {
+    provide { std.Unsafe } { provide { Reach } {
+        let cell = cell_of(plugin)
+        if get(cell) is .Some(p) && p.timer == .Some(id) { beat(cell) }
+    } }
+}
+priv fn beat(cell: u64) needs { std.Unsafe, Reach } {
+    let .Some(p) = get(cell) else { return }
+    if p.open == 0 { return }
+    let _ = vst.vst3.Code.ask(vst.Call.edit(p.plugin, .Tick { view: p.open }))
+    pass_edits(cell, p)
+}
+/// Puts what the user did on its way. CLAP hosts hear of it on the thread that plays, or when they flush.
+priv fn pass_edits(cell: u64, p: Pane) needs { std.Unsafe, Reach } {
+    let edits = p.link.take_edits()
+    if p.link.take_unsaved() {
+        let dirty = host_function(cell, HOST_STATE_AT, 0)
+        if dirty != 0 { Caller.tell(dirty, host_of(cell)) }
+    }
+    // A key that was pressed in the window should sound, even if the host has put the plugin to sleep.
+    if (vst.vst3.with_main(cell) { m => m.board.with { b => b.has_keys() } }) ?? false { request(cell, PROCESS) }
+    if edits.is_empty() { return }
+    let fits = vst.vst3.with_main(cell) { m => m.board.with { b => !edits.any({ e => !is_preset(e) && !b.put_edit(e) }) } } ?? false
+    // Nobody has listened for a while. The host reads them all when it does.
+    if !fits { moved_all(cell) }
+    let flush = host_function(cell, HOST_PARAMS_AT, 16)
+    if flush != 0 { Caller.tell(flush, host_of(cell)) }
+}
+/// Which preset it is isn't a parameter here. Those that it moved are among the edits.
+priv fn is_preset(e: vst.Edit) -> bool { match e { .Begin { id } => id == vst.PRESET_ID, .Set { id, .. } => id == vst.PRESET_ID, .End { id } => id == vst.PRESET_ID } }
+
+// Its size.
+
+@c_fn("vst_k_g_size") pub fn k_g_size(plugin: u64, width: u64, height: u64) -> bool {
+    provide { std.Unsafe } {
+        let .Some(p) = get(cell_of(plugin)) else { return false }
+        if width == 0 || height == 0 { return false }
+        vst.vst3.poke<u32>(width, p.width)
+        vst.vst3.poke<u32>(height, p.height)
+        true
+    }
+}
+@c_fn("vst_k_g_stretches") pub fn k_g_stretches(plugin: u64) -> bool { provide { std.Unsafe } { if get(cell_of(plugin)) is .Some(p) { p.stretches } else { false } } }
+/// Both ways, in any proportion.
+@c_fn("vst_k_g_hints") pub fn k_g_hints(plugin: u64, out: u64) -> bool {
+    provide { std.Unsafe } {
+        let .Some(p) = get(cell_of(plugin)) else { return false }
+        if out == 0 || !p.stretches { return false }
+        vst.vst3.poke<bool>(out, true)
+        vst.vst3.poke<bool>(out + 1, true)
+        vst.vst3.poke<bool>(out + 2, false)
+        vst.vst3.poke<u32>(out + 4, 1)
+        vst.vst3.poke<u32>(out + 8, 1)
+        true
+    }
+}
+@c_fn("vst_k_g_adjust") pub fn k_g_adjust(plugin: u64, width: u64, height: u64) -> bool {
+    provide { std.Unsafe } {
+        let .Some(p) = get(cell_of(plugin)) else { return false }
+        if width == 0 || height == 0 { return false }
+        let (w, h) = if p.stretches { (std.num.max(vst.vst3.peek<u32>(width), 1), std.num.max(vst.vst3.peek<u32>(height), 1)) } else { (p.width, p.height) }
+        vst.vst3.poke<u32>(width, w)
+        vst.vst3.poke<u32>(height, h)
+        true
+    }
+}
+@c_fn("vst_k_g_resize") pub fn k_g_resize(plugin: u64, width: u32, height: u32) -> bool { provide { std.Unsafe } { provide { Reach } { resize(cell_of(plugin), width, height) } } }
+priv fn resize(cell: u64, width: u32, height: u32) -> bool needs { std.Unsafe, Reach } {
+    let .Some(p) = get(cell) else { return false }
+    if width == p.width && height == p.height { return true }
+    if !p.stretches || width == 0 || height == 0 { return false }
+    put(cell, Pane { width, height, ..p })
+    if p.open != 0 { let _ = vst.vst3.Code.ask(vst.Call.edit(p.plugin, .Resize { view: p.open, width, height })) }
+    true
+}
+/// On a screen with small pixels everything needs more of them. A Mac's hosts count in points, and don't ask.
+@c_fn("vst_k_g_scale") pub fn k_g_scale(plugin: u64, scale: f64) -> bool {
+    provide { std.Unsafe } { provide { Reach } {
+        let cell = cell_of(plugin)
+        let .Some(p) = get(cell) else { return false }
+        let to = scale.to_f32()
+        if !(to >= 0.25 && to <= 8.0) || !p.stretches || std.os.target() is .MacOs { return false }
+        if to == p.scale { return true }
+        let width = std.num.max((p.width.to_f32() * to / p.scale).round().to_u32(), 1)
+        let height = std.num.max((p.height.to_f32() * to / p.scale).round().to_u32(), 1)
+        if p.open == 0 { put(cell, Pane { scale: to, width, height, ..p }); return true }
+        // The host has to make room first.
+        let ask = host_function(cell, HOST_GUI_AT, 8)
+        if ask == 0 || !Caller.resize(ask, host_of(cell), width, height) { return false }
+        // It may have called `set_size` along the way, or leave that to us.
+        if !resize(cell, width, height) { return false }
+        if get(cell) is .Some(now) { put(cell, Pane { scale: to, ..now }) }
+        true
+    } }
+}
+/// It never has a window of its own.
+@c_fn("vst_k_g_float") pub fn k_g_float(plugin: u64, window: u64) -> bool { false }
+@c_fn("vst_k_g_title") pub fn k_g_title(plugin: u64, title: u64) {}

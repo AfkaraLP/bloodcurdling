@@ -1,0 +1,204 @@
+/// What a CLAP host finds in the file: the plugins, and the presets they come with.
+namespace vst.clap
+
+extern service Slots {
+    @c_symbol("vst_k_count") fn count() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vst_k_about") fn about() -> std.ffi.CFn<fn(u64, u32) -> u64>
+    @c_symbol("vst_k_create") fn create() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("vst_k_p_count") fn preset_count() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vst_k_p_about") fn preset_about() -> std.ffi.CFn<fn(u64, u32) -> u64>
+    @c_symbol("vst_k_p_create") fn preset_create() -> std.ffi.CFn<fn(u64, u64, u64) -> u64>
+    @c_symbol("vst_k_p_init") fn preset_init() -> std.ffi.CFn<fn(u64) -> bool>
+    @c_symbol("vst_k_p_destroy") fn preset_destroy() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("vst_k_p_read") fn preset_read() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> bool>
+    @c_symbol("vst_k_p_extension") fn preset_extension() -> std.ffi.CFn<fn(u64, u64) -> u64>
+}
+
+// Everything about the file in one block of memory, which stays for as long as the host runs:
+//
+//   0   the plugin factory: three functions
+//   24  how many plugins there are
+//   32  their descriptors, one after the other
+//   40  the preset factory: three functions
+//   64  how many of the plugins have presets
+//   72  the descriptor of what lists them
+priv const COUNT_AT: u64 = 24
+priv const ABOUT_AT: u64 = 32
+priv const PRESETS_AT: u64 = 40
+priv const WITH_PRESETS_AT: u64 = 64
+priv const PROVIDER_AT: u64 = 72
+priv const ALL_SIZE: u64 = 112
+priv const DESCRIPTOR: u64 = 88
+
+/// What hosts and songs know a plugin by. Its name and its vendor's, unless it has an id of its own.
+pub fn clap_id(info: vst.Info) -> str {
+    if info.id != "" { return info.id.clone() }
+    let out = ""
+    for c in "${info.vendor}.${info.name}".chars() {
+        if c >= 'A' && c <= 'Z' { out.push(std.text.from_scalar(c + 32)) } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' { out.push(std.text.from_scalar(c)) } else { out.push("-") }
+    }
+    out
+}
+
+/// Where hosts file it, in CLAP's words. A plugin says it in VST3's, and what has no word here is left out.
+pub fn features(info: vst.Info) -> Vec<str> {
+    let out: Vec<str> = [if info.role is .Effect { "audio-effect" } else { "instrument" }]
+    if info.role is .Effect && info.takes_notes && info.sends_notes { out.push("note-effect") }
+    for part in info.category.split("|") {
+        let known: [str] = match part.trim() {
+            "Analyzer" => ["analyzer"]
+            "Delay" => ["delay"]
+            "Distortion" => ["distortion"]
+            "Drum" => if info.role is .Effect { [] } else { ["drum"] }
+            "Dynamics" => ["compressor"]
+            "EQ" => ["equalizer"]
+            "Filter" => ["filter"]
+            "Mastering" => ["mastering"]
+            "Modulation" => ["chorus"]
+            "Pitch Shift" => ["pitch-shifter"]
+            "Restoration" => ["restoration"]
+            "Reverb" => ["reverb"]
+            "Sampler" => ["sampler"]
+            "Surround" => ["surround"]
+            "Synth" => ["synthesizer"]
+            "Tools" => ["utility"]
+            _ => []
+        }
+        for k in known { if !out.contains(k) { out.push(k.clone()) } }
+    }
+    if info.role is .Instrument && out.len() == 1 { out.push("synthesizer") }
+    out.push("stereo")
+    out
+}
+test "a plugin's id and its features" {
+    let of = vst.Info { name: "Tape Écho 2", vendor: "Some One" }
+    assert clap_id(of) == "some-one.tape--cho-2" && clap_id(vst.Info { id: "Kept/As It Is", ..of.clone() }) == "Kept/As It Is"
+    assert features(of) == ["audio-effect", "stereo"]
+    assert features(vst.Info { category: "Fx|Distortion", ..of.clone() }) == ["audio-effect", "distortion", "stereo"]
+    assert features(vst.Info { takes_notes: true, sends_notes: true, ..of.clone() }) == ["audio-effect", "note-effect", "stereo"]
+    assert features(vst.Info { role: .Instrument, category: "Drum", ..of.clone() }) == ["instrument", "drum", "stereo"]
+    assert features(vst.Info { role: .Instrument, ..of }) == ["instrument", "synthesizer", "stereo"]
+}
+
+priv fn poke_version(at: u64) needs { std.Unsafe } { vst.vst3.poke<u32>(at, 1); vst.vst3.poke<u32>(at + 4, 2); vst.vst3.poke<u32>(at + 8, 7) }
+
+/// Makes that block, and never lets go of it. `entry.c` calls this for a host, which asks once for each factory.
+@export("vst_clap_factory") pub fn clap_factory(id: u64) -> u64 {
+    provide { std.Unsafe } { provide { Reach, Slots, vst.vst3.Slots3 } {
+        let want = text_at(id)
+        let presets = want == "clap.preset-discovery-factory/2" || want == "clap.preset-discovery-factory/draft-2"
+        if !presets && want != "clap.plugin-factory" { return 0 }
+        vst.vst3.stay_loaded()
+        let all = everything()
+        if !presets { return all }
+        if all == 0 || vst.vst3.peek<u64>(all + WITH_PRESETS_AT) == 0 { 0 } else { all + PRESETS_AT }
+    } }
+}
+priv fn everything() -> u64 needs { std.Unsafe, Reach, Slots } {
+    let classes = vst.vst3.all_classes()
+    let all = vst.vst3.Mem.calloc(vst.vst3.bytes_of(1), vst.vst3.bytes_of(ALL_SIZE + DESCRIPTOR * classes.len()))
+    if all == 0 { return 0 }
+    let own = [Slots.count().raw(), Slots.about().raw(), Slots.create().raw()]
+    let presets = [Slots.preset_count().raw(), Slots.preset_about().raw(), Slots.preset_create().raw()]
+    for i in 0..3 { vst.vst3.poke<u64>(all + 8 * i, own[i]); vst.vst3.poke<u64>(all + PRESETS_AT + 8 * i, presets[i]) }
+    vst.vst3.poke<u64>(all + COUNT_AT, classes.len())
+    vst.vst3.poke<u64>(all + ABOUT_AT, all + ALL_SIZE)
+    let with_presets: u64 = 0
+    for i in 0..classes.len() {
+        let info = classes[i].info
+        if !classes[i].presets.is_empty() { with_presets += 1 }
+        let at = all + ALL_SIZE + DESCRIPTOR * i
+        poke_version(at)
+        let texts: [str] = [clap_id(info), "${info.name}${classes[i].caveat}", info.vendor.clone(), info.url.clone(), "", "", info.version.clone(), ""]
+        for k in 0..texts.len() { vst.vst3.poke<u64>(at + 16 + 8 * k, keep_text(texts[k])) }
+        let words = features(info)
+        // Ends with a 0.
+        let list = vst.vst3.Mem.calloc(vst.vst3.bytes_of(words.len() + 1), vst.vst3.bytes_of(8))
+        if list == 0 { return 0 }
+        for k in 0..words.len() { vst.vst3.poke<u64>(list + 8 * k, keep_text(words[k])) }
+        vst.vst3.poke<u64>(at + 80, list)
+    }
+    vst.vst3.poke<u64>(all + WITH_PRESETS_AT, with_presets)
+    if classes.len() > 0 {
+        poke_version(all + PROVIDER_AT)
+        vst.vst3.poke<u64>(all + PROVIDER_AT + 16, keep_text("${clap_id(classes[0].info)}.presets"))
+        vst.vst3.poke<u64>(all + PROVIDER_AT + 24, keep_text("Presets"))
+        vst.vst3.poke<u64>(all + PROVIDER_AT + 32, keep_text(classes[0].info.vendor))
+    }
+    all
+}
+
+@c_fn("vst_k_count") pub fn k_count(all: u64) -> u32 { provide { std.Unsafe } { vst.vst3.peek<u64>(all + COUNT_AT).to_u32() } }
+@c_fn("vst_k_about") pub fn k_about(all: u64, index: u32) -> u64 { provide { std.Unsafe } { about(all, index) } }
+priv fn about(all: u64, index: u32) -> u64 needs { std.Unsafe } {
+    if index.to_u64() >= vst.vst3.peek<u64>(all + COUNT_AT) { 0 } else { vst.vst3.peek<u64>(all + ABOUT_AT) + DESCRIPTOR * index.to_u64() }
+}
+@c_fn("vst_k_create") pub fn k_create(all: u64, host: u64, id: u64) -> u64 {
+    provide { std.Unsafe } { provide { Reach, PluginSlots } {
+        if host == 0 || vst.vst3.peek<u32>(host) < 1 { return 0 }
+        let want = text_at(id)
+        for i in 0..vst.vst3.peek<u64>(all + COUNT_AT).to_u32() {
+            let d = about(all, i)
+            if text_at(vst.vst3.peek<u64>(d + 16)) == want { return new_plugin(i, d, host) }
+        }
+        0
+    } }
+}
+
+// Presets. They are in the plugin and not in files, so there is one place to look, and each has a key that names the
+// plugin and the preset.
+
+pub fn preset_key(plugin: str, name: str) -> str { "$plugin/$name" }
+
+@c_fn("vst_k_p_count") pub fn k_p_count(factory: u64) -> u32 { 1 }
+@c_fn("vst_k_p_about") pub fn k_p_about(factory: u64, index: u32) -> u64 { if index == 0 { factory - PRESETS_AT + PROVIDER_AT } else { 0 } }
+@c_fn("vst_k_p_create") pub fn k_p_create(factory: u64, indexer: u64, id: u64) -> u64 {
+    provide { std.Unsafe } { provide { Reach, Slots } {
+        let d = factory - PRESETS_AT + PROVIDER_AT
+        if indexer == 0 || text_at(id) != text_at(vst.vst3.peek<u64>(d + 16)) { return 0 }
+        let p = vst.vst3.Mem.calloc(vst.vst3.bytes_of(1), vst.vst3.bytes_of(48))
+        if p == 0 { return 0 }
+        let table = [d, indexer, Slots.preset_init().raw(), Slots.preset_destroy().raw(), Slots.preset_read().raw(), Slots.preset_extension().raw()]
+        for i in 0..table.len() { vst.vst3.poke<u64>(p + 8 * i, table[i]) }
+        p
+    } }
+}
+@c_fn("vst_k_p_destroy") pub fn k_p_destroy(provider: u64) { provide { Reach } { vst.vst3.Mem.free(provider) } }
+@c_fn("vst_k_p_extension") pub fn k_p_extension(provider: u64, id: u64) -> u64 { 0 }
+@c_fn("vst_k_p_init") pub fn k_p_init(provider: u64) -> bool {
+    provide { std.Unsafe } { provide { Reach } {
+        let indexer = vst.vst3.peek<u64>(provider + 8)
+        // Flags (what the maker made), a name, the kind (in the plugin), and no path.
+        let place = vst.vst3.Mem.calloc(vst.vst3.bytes_of(1), vst.vst3.bytes_of(32))
+        if place == 0 { return false }
+        vst.vst3.poke<u32>(place, 1)
+        vst.vst3.poke<u64>(place + 8, c"Presets".as_ptr())
+        vst.vst3.poke<u32>(place + 16, 1)
+        let ok = Caller.give(vst.vst3.peek<u64>(indexer + 64), indexer, place)
+        vst.vst3.Mem.free(place)
+        ok
+    } }
+}
+@c_fn("vst_k_p_read") pub fn k_p_read(provider: u64, kind: u32, location: u64, to: u64) -> bool {
+    provide { std.Unsafe } { provide { Reach } {
+        if kind != 1 || to == 0 { return false }
+        let (begin, belongs) = (vst.vst3.peek<u64>(to + 16), vst.vst3.peek<u64>(to + 24))
+        for d in vst.vst3.all_classes() {
+            let id = clap_id(d.info)
+            for preset in d.presets {
+                let (name, key, plugin) = (keep_text(preset.name), keep_text(preset_key(id, preset.name)), keep_text(id))
+                let pair = vst.vst3.Mem.calloc(vst.vst3.bytes_of(2), vst.vst3.bytes_of(8))
+                let more = name != 0 && key != 0 && plugin != 0 && pair != 0 && Caller.give_two(begin, to, name, key)
+                if more {
+                    vst.vst3.poke<u64>(pair, c"clap".as_ptr())
+                    vst.vst3.poke<u64>(pair + 8, plugin)
+                    Caller.note(belongs, to, pair)
+                }
+                for p in [name, key, plugin, pair] { vst.vst3.Mem.free(p) }
+                // The host has heard enough.
+                if !more { return true }
+            }
+        }
+        true
+    } }
+}

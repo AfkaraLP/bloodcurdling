@@ -57,16 +57,10 @@ pub fn hints(text: str) -> str {
 }
 
 pub fn Desk.blood(d: Desk, args: Vec<str>, cwd: str) -> Ran needs { World } fails { Stop } { d.blood_with(args, cwd, "")? }
-/// The same, with `options` for the clang that Blood links with.
-pub fn Desk.blood_with(d: Desk, args: Vec<str>, cwd: str, options: str) -> Ran needs { World } fails { Stop } {
+/// The same with another clang than [[Desk.own_clang]].
+pub fn Desk.blood_with(d: Desk, args: Vec<str>, cwd: str, clang: str) -> Ran needs { World } fails { Stop } {
     let more: Vec<(str, str)> = []
-    if !options.is_empty() { more.push(("CCC_OVERRIDE_OPTIONS", "# $options")) }
-    else if linux() && d.var("CCC_OVERRIDE_OPTIONS").is_empty() && d.which("clang") is .Some(clang) {
-        // The clang in mise.toml brings its own C library to link with, but forgets where that is once it's
-        // told what system to build for, as Blood does. Then only systems with a /lib64/libm.so.6 would do.
-        let own = "${above(above(resolved(clang)))}/x86_64-conda-linux-gnu/sysroot"
-        if is_folder(own) { more.push(("CCC_OVERRIDE_OPTIONS", "# +--sysroot=$own")) }
-    }
+    if !clang.is_empty() { more.push(("BLOOD_CC", clang.clone())) } else if d.own_clang()? is .Some(own) { more.push(("BLOOD_CC", own.clone())) }
     // The compiler doesn't fetch what the lock file names by itself.
     if exists("$cwd/package.lock") && !exists("$cwd/.fetched") && cwd != "${d.root}/tool" {
         let r = d.run("blood", ["pkg", "fetch"], cwd, .Nothing, more)?

@@ -33,18 +33,17 @@ priv fn Library.assembly(l: Library) -> str {
     "$out.section .note.GNU-stack, \"\", @progbits\n"
 }
 
-/// Everything there is to link with for a system, in `.cache/cross`, and what clang has to be told about it. Paths
-/// are from a plugin's copy, as clang takes these apart at every space.
+/// Everything there is to link with for a system, in `.cache/cross`, and the clang that knows about it.
 priv fn Desk.ready(d: Desk, system: System) -> str needs { World } fails { Stop } {
     let name = system.name()
-    let (from, at, near) = ("${d.root}/tool/cross/$name", "${d.work}/.cache/cross/$name", "../../cross/$name")
+    let (from, at) = ("${d.root}/tool/cross/$name", "${d.work}/.cache/cross/$name")
     make_folder(at)?
     let all = libraries(read("$from.txt")?)
-    match system {
+    let options: Vec<str> = match system {
         .Mac => {
             for l in all { write("$at/${l.name}.tbd", l.tbd())? }
             write("$at/SDKSettings.json", "{ \"CanonicalName\": \"macosx15.0\", \"Version\": \"15.0\", \"MaximumDeploymentTarget\": \"15.0.99\" }\n")?
-            "+-fuse-ld=lld +-isysroot$near +-lobjc"
+            ["-fuse-ld=lld", "-isysroot", at.clone(), "-lobjc"]
         }
         .Windows => {
             for l in all {
@@ -53,7 +52,7 @@ priv fn Desk.ready(d: Desk, system: System) -> str needs { World } fails { Stop 
                 d.makes("lld-link", ["/lib", "/machine:x64", "/def:${l.name}.def", "/out:${l.name}.lib"], at)?
             }
             d.makes("clang", ["--target=x86_64-pc-windows-msvc", "-O2", "-c", "$from.c", "-o", "startup.obj"], at)?
-            "+$near/startup.obj +-Wl,/libpath:$near"
+            ["$at/startup.obj", "-Wl,/libpath:$at"]
         }
         .Linux => {
             for l in all {
@@ -61,9 +60,11 @@ priv fn Desk.ready(d: Desk, system: System) -> str needs { World } fails { Stop 
                 d.makes("clang", ["--target=x86_64-unknown-linux-gnu", "-fuse-ld=lld", "-shared", "-nostdlib", "-Wl,-soname,${l.real}", "${l.name}.s", "-o", "${l.name}.so"], at)?
             }
             d.makes("clang", ["--target=x86_64-unknown-linux-gnu", "-O2", "-fPIC", "-c", "$from.c", "-o", "startup.o"], at)?
-            "+$near/startup.o +-fuse-ld=lld +-nostartfiles +-nodefaultlibs +-L$near +-lm +-lc"
+            ["$at/startup.o", "-nostartfiles", "-nodefaultlibs", "-L$at", "-lm", "-lc"]
         }
     }
+    for s in d.shows(system)? { options.push(s.clone()) }
+    d.clang(name, options)?
 }
 priv fn Desk.makes(d: Desk, program: str, args: Vec<str>, at: str) needs { World } fails { Stop } {
     let r = d.quietly(program, args, at)?
@@ -71,15 +72,16 @@ priv fn Desk.makes(d: Desk, program: str, args: Vec<str>, at: str) needs { World
 }
 
 /// Another system than this one, and how to link for it.
-pub struct Abroad { pub system: System, pub options: str }
+pub struct Abroad { pub system: System, pub clang: str }
 
-/// One bundle per plugin, which has a program for each system and works on all of them.
+/// One bundle per plugin, which has a program for each system and works on all of them. CLAP has no such thing, so there
+/// it's one for each.
 pub fn Desk.export(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } {
     make_folder("${d.work}/.cache/cross")?
     let mine = lock("${d.work}/.cache/cross")?
     defer std.sys.Fs.close_quiet(move mine)
     let others: Vec<Abroad> = []
-    for system in SYSTEMS { if system != here() { others.push(Abroad { system, options: d.ready(system)? }) } }
+    for system in SYSTEMS { if system != here() { others.push(Abroad { system, clang: d.ready(system)? }) } }
     d.each(names, .Export(others))?
 }
 /// This system's goes first, as it's fuzzed natively too. The sound is the same code everywhere.
@@ -90,18 +92,20 @@ pub fn Desk.export_one(d: Desk, name: str, others: [Abroad]) -> Report needs { W
     let own = inside(name, here())
     write_bytes("$bundle/$own", read_bytes("${d.bundle(name)}/$own")?)?
     d.bring_wgpu(name, here(), "$bundle/$own")?
+    let _ = d.put_clap("$bundle/$own", "${d.work}/build/export/clap/${here().name()}", name, here())?
     for o in others {
         let out = "$bundle/${inside(name, o.system)}"
         make_folder(above(out))?
-        let said = d.compiled(name, ["build", name.clone(), "--emit", "cdylib", "--target", o.system.target(), "-o", out.clone()], o.options)?
+        let said = d.compiled(name, ["build", name.clone(), "--emit", "cdylib", "--target", o.system.target(), "-o", out.clone()], o.clang)?
         if !said.is_empty() { return Report { ok: false, text: "$name can't be built for ${o.system.name()}: ${unknown(said, o.system)}" } }
         d.bring_wgpu(name, o.system, out)?
+        let _ = d.put_clap(out, "${d.work}/build/export/clap/${o.system.name()}", name, o.system)?
     }
     // For whoever would link with the plugin, which nobody does.
     let _ = try std.sys.Fs.remove("$bundle/${inside(name, .Windows)}.lib")
     describe(bundle)?
     let more = swap(r"^[^\n]*\n?", r.text, "")
-    Report { ok: true, text: "build/export/${leaf(bundle)}  for Linux, macOS and Windows\n$more".trim_end() }
+    Report { ok: true, text: "build/export/${leaf(bundle)}  for Linux, macOS and Windows, and ${leaf(bundle).replace(".vst3", ".clap")} for each in build/export/clap/\n$more".trim_end() }
 }
 /// What the linker didn't find is missing in a list.
 priv fn unknown(said: str, system: System) -> str {

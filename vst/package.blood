@@ -12,8 +12,8 @@ Package {
             // macOS.
             "CFRunLoopGetMain", "CFRunLoopTimerCreate", "CFRunLoopAddTimer", "CFRunLoopTimerInvalidate", "CFRelease", "dlsym", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop"
         ]
-        linux: Link { libs: ["m"] }
-        windows: Link { libs: ["user32"], c_sources: ["src/vst3/only_in_plugins.c"] }
-        macos: Link { frameworks: ["CoreFoundation", "Foundation"], c_sources: ["src/vst3/only_in_plugins.c"] }
+        linux: Link { libs: ["m"], c_sources: ["src/clap/entry.c"] }
+        windows: Link { libs: ["user32"], c_sources: ["src/vst3/only_in_plugins.c", "src/clap/entry.c"] }
+        macos: Link { frameworks: ["CoreFoundation", "Foundation"], c_sources: ["src/vst3/only_in_plugins.c", "src/clap/entry.c"] }
     }
 }

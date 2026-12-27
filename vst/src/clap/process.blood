@@ -1,0 +1,381 @@
+/// One block of sound for a CLAP host. Its events arrive in one list, with the frame each belongs to.
+namespace vst.clap
+
+priv const PLAYED: u32 = 1
+/// The answers of `process`: go on, and go on until the tail has ended.
+priv const CONTINUE: i32 = 1
+priv const UNTIL_TAIL: i32 = 3
+
+extern service Safe {
+    /// [[PLAYED]], or 0 if the plugin isn't running or just trapped.
+    fn play(cell: u64, p: u64) -> u32 = "vst_safe_k_play"
+}
+
+/// Where the sound of one side of a port is, or 0. A port with one channel is heard on both sides.
+priv fn side_at(ports: u64, count: u32, port: u32, ch: u64, spread: bool) -> u64 needs { std.Unsafe } {
+    if ports == 0 || port >= count { return 0 }
+    let b = ports + 32 * port.to_u64()
+    let (channels, data) = (vst.vst3.peek<u32>(b + 16).to_u64(), vst.vst3.peek<u64>(b))
+    let c = if spread && channels == 1 { 0 } else { ch }
+    if data == 0 || c >= channels { 0 } else { vst.vst3.peek<u64>(data + 8 * c) }
+}
+/// Both sides of the input, and of the sidechain.
+priv fn sources(effect: bool, p: u64) -> [u64; 4] needs { std.Unsafe } {
+    let (ports, count) = (vst.vst3.peek<u64>(p + 24), vst.vst3.peek<u32>(p + 40))
+    let out: [u64; 4] = [0; 4]
+    for ch in 0..2 {
+        if effect { out[ch] = side_at(ports, count, 0, ch, true) }
+        out[2 + ch] = side_at(ports, count, if effect { 1 } else { 0 }, ch, true)
+    }
+    out
+}
+priv fn target(p: u64) -> [u64; 2] needs { std.Unsafe } {
+    let (ports, count) = (vst.vst3.peek<u64>(p + 32), vst.vst3.peek<u32>(p + 44))
+    [side_at(ports, count, 0, 0, false), side_at(ports, count, 0, 1, false)]
+}
+
+/// Whatever happens, the host gets sound, and its thread's own settings back.
+@c_fn("vst_k_process") pub fn k_process(plugin: u64, p: u64) -> i32 {
+    provide { std.Unsafe } { provide { Reach, vst.vst3.Floats, Safe } {
+        let cell = cell_of(plugin)
+        let floats = vst.vst3.skip_tiny_numbers()
+        let ok = Safe.play(cell, p)
+        vst.vst3.restore_floats(floats)
+        let effect = vst.vst3.peek<u64>(cell + vst.vst3.EFFECT_AT) == 1
+        if ok != PLAYED {
+            let (from, to) = (sources(effect, p), target(p))
+            for ch in 0..2 { vst.vst3.let_through(from[ch], to[ch], vst.vst3.peek<u32>(p + 8).to_u64()) }
+        }
+        // No channel is promised to be constant.
+        let outs = vst.vst3.peek<u64>(p + 32)
+        if outs != 0 { for i in 0..vst.vst3.peek<u32>(p + 44).to_u64() { vst.vst3.poke<u64>(outs + 32 * i + 24, 0) } }
+        // An instrument may start to sound by itself: when a key is pressed in its window, or in time with the song.
+        if effect && k_note_port_count(plugin, true) == 0 { UNTIL_TAIL } else { CONTINUE }
+    } }
+}
+@export("vst_safe_k_play") pub fn safe_k_play(cell: u64, p: u64) -> u32 {
+    provide { std.Unsafe } { provide { Reach } {
+        let ok = std.hot.try_with_box_mut<vst.vst3.Audio, bool>(vst.vst3.peek<u64>(cell + vst.vst3.AUDIO_AT)) { a => play(mut a, cell, p) }
+        if ok ?? false { PLAYED } else { 0 }
+    } }
+}
+
+/// The host's events, as a list to walk through.
+@derive(Copy)
+priv struct Events { list: u64, get: u64, count: u32 }
+priv fn events_at(list: u64) -> Events needs { std.Unsafe, Caller } {
+    if list == 0 { return Events { list, get: 0, count: 0 } }
+    Events { list, get: vst.vst3.peek<u64>(list + 16), count: Caller.count(vst.vst3.peek<u64>(list + 8), list) }
+}
+/// The event at a place, unless it's of a kind that somebody else made up.
+priv fn Events.at(e: Events, i: u32) -> Option<u64> needs { std.Unsafe, Caller } {
+    let at = Caller.item(e.get, e.list, i)
+    if at == 0 || vst.vst3.peek<u16>(at + 8) != 0 { .None } else { .Some(at) }
+}
+priv fn kind(event: u64) -> u16 needs { std.Unsafe } { vst.vst3.peek<u16>(event + 10) }
+priv fn frame(event: u64) -> i32 needs { std.Unsafe } { std.num.min(vst.vst3.peek<u32>(event + 4), 0x7FFF_FFFF).to_i32() }
+
+/// Processes one block. Returns false if the plugin isn't running or just trapped.
+priv fn play(mut a: vst.vst3.Audio, cell: u64, p: u64) -> bool needs { std.Unsafe, Reach } {
+    if a.engine == 0 || a.stage == 0 { return false }
+    let frames = vst.vst3.peek<u32>(p + 8).to_u64()
+    let (events, out) = (events_at(vst.vst3.peek<u64>(p + 48)), vst.vst3.peek<u64>(p + 56))
+    let (from, to) = (sources(a.effect, p), target(p))
+    // At the block's first frame, and so before everything else.
+    send_edits(a, cell, out)
+    let offset: u64 = 0
+    // A piece ends where the host said a block may, and where the song jumps or changes its tempo.
+    loop {
+        let (song, next) = song_at(p, events, offset, frames, a.setup.rate)
+        let n = std.num.min(next - offset, a.setup.max_frames)
+        let piece = vst.vst3.Piece { from: offset, frames: n, last: offset + n >= frames }
+        let filled = std.hot.try_with_box_mut<Box<vst.Stage>, ()>(a.stage) { b =>
+            let s = b.view_of_mut()
+            vst.vst3.fill(mut s[0], a, from, song, offset, n)
+            vst.vst3.cue_news(mut s[0], a)
+            for i in 0..events.count { if events.at(i) is .Some(e) && piece.place(frame(e)) is .Some(at) { cue(mut s[0], mut a, e, at) } }
+        }
+        if filled is .None || !vst.vst3.run(mut a, n) { return false }
+        let _ = std.hot.try_with_box_mut<Box<vst.Stage>, ()>(a.stage) { b =>
+            let s = b.view_of_mut()
+            vst.vst3.settle(mut s[0], a, to, song is .Some(_), offset, n)
+            if a.sends_notes && out != 0 { for sent in s[0].sent() { send_note(cell, out, offset + sent.frame, sent.event) } }
+        }
+        offset += n
+        if offset >= frames { break }
+    }
+    let (late, tail) = a.board.with { b => (b.late(), b.tail()) }
+    // The host compensates for the latency it knows, and asks for it again when it starts the plugin.
+    if late != a.told_late { a.told_late = late; request(cell, RESTART) }
+    if tail != a.told_tail {
+        a.told_tail = tail
+        let changed = host_function(cell, HOST_TAIL_AT, 0)
+        if changed != 0 { Caller.tell(changed, host_of(cell)) }
+    }
+    true
+}
+
+/// The song at frame `offset` of the block, and the frame where the host next says something about it.
+priv fn song_at(p: u64, events: Events, offset: u64, frames: u64, rate: f32) -> (Option<vst.Transport>, u64) needs { std.Unsafe, Caller } {
+    let (at, since, next) = (vst.vst3.peek<u64>(p + 16), 0u64, frames)
+    for i in 0..events.count {
+        let .Some(e) = events.at(i) else { continue }
+        if kind(e) != TRANSPORT { continue }
+        let when = std.num.max(frame(e), 0).to_u64()
+        if when <= offset { at = e; since = when } else { next = std.num.min(next, when) }
+    }
+    if at == 0 { return (.None, next) }
+    (.Some(vst.vst3.later(transport(at, rate), offset - since, rate)), next)
+}
+priv fn transport(at: u64, rate: f32) -> vst.Transport needs { std.Unsafe } {
+    let has = vst.vst3.peek<u32>(at + 16)
+    let t = vst.Transport { playing: has & 16 != 0, recording: has & 32 != 0 }
+    let (beat, seconds) = (fixed(vst.vst3.peek<i64>(at + 24)), fixed(vst.vst3.peek<i64>(at + 32)))
+    let tempo = vst.vst3.peek<f64>(at + 40)
+    if has & 1 != 0 && tempo > 0.0 && tempo.is_finite() { t.tempo = tempo }
+    if has & 2 != 0 { t.beat = beat; t.bar = fixed(vst.vst3.peek<i64>(at + 88)) }
+    if has & 4 != 0 { t.frame = (seconds * rate.to_f64()).round().to_i64() }
+    if has & 8 != 0 && vst.vst3.peek<u16>(at + 100) > 0 && vst.vst3.peek<u16>(at + 102) > 0 {
+        t.beats_per_bar = vst.vst3.peek<u16>(at + 100).to_u32()
+        t.beat_unit = vst.vst3.peek<u16>(at + 102).to_u32()
+    }
+    t
+}
+/// CLAP counts beats and seconds in steps of 2^-31.
+priv fn fixed(x: i64) -> f64 { x.to_f64() / 2147483648.0 }
+
+/// Queues one event for the plugin.
+priv fn cue(mut s: vst.Stage, mut a: vst.vst3.Audio, e: u64, at: u64) needs { std.Unsafe } {
+    match kind(e) {
+        PARAM_VALUE => match take_value(mut a, e) {
+            .Own { index } => s.push(at, .Param { index, normal: a.moved(index, a.board.with { b => b.get(index) }) })
+            .Bypass { on } => s.push(at, .Bypass { on })
+            .Nothing => {}
+        }
+        PARAM_MOD => if take_mod(mut a, e) is .Some(index) { s.push(at, .Param { index, normal: a.moved(index, a.board.with { b => b.get(index) }) }) }
+        NOTE_ON => {
+            let (id, channel, key) = whom(e, 16)
+            if key < 0 || channel < 0 { return }
+            start_note(mut s, mut a, at, narrow(key), narrow(channel) & 15, id, vst.vst3.peek<f64>(e + 32).to_f32())
+        }
+        NOTE_OFF => { let (id, channel, key) = whom(e, 16); end_notes(mut s, mut a, at, id, channel, key, vst.vst3.peek<f64>(e + 32).to_f32()) }
+        // The plugin decides how fast a note fades, as it does for every other end.
+        NOTE_CHOKE => { let (id, channel, key) = whom(e, 16); end_notes(mut s, mut a, at, id, channel, key, 1.0) }
+        EXPRESSION => { let (id, channel, key) = whom(e, 20); shape_notes(mut s, a, at, id, channel, key, vst.vst3.peek<i32>(e + 16), vst.vst3.peek<f64>(e + 32)) }
+        MIDI => midi(mut s, mut a, at, vst.vst3.peek<u8>(e + 18), vst.vst3.peek<u8>(e + 19) & 127, vst.vst3.peek<u8>(e + 20) & 127)
+        _ => {}
+    }
+}
+/// The note's id, channel and key, each -1 for any. Its id is at `at` in the event.
+priv fn whom(e: u64, at: u64) -> (i32, i32, i32) needs { std.Unsafe } { (vst.vst3.peek<i32>(e + at), vst.vst3.peek<i16>(e + at + 6).to_i32(), vst.vst3.peek<i16>(e + at + 8).to_i32()) }
+priv fn narrow(x: i32) -> u8 { std.num.clamp(x, 0, 127).to_u8() }
+
+@derive(Copy)
+priv enum Moved { Own { index: u64 }, Bypass { on: bool }, Nothing }
+/// Whether the event is about the parameter as a whole. We never say that a single note could have its own.
+priv fn is_global(e: u64) -> bool needs { std.Unsafe } { vst.vst3.peek<i32>(e + 32) < 0 && vst.vst3.peek<i16>(e + 40) < 0 }
+priv fn index_in(a: vst.vst3.Audio, id: u32) -> Option<u64> { for i in 0..a.ids.len() { if a.ids[i] == id { return .Some(i) } }; .None }
+
+/// Sets what the host set.
+priv fn take_value(mut a: vst.vst3.Audio, e: u64) -> Moved needs { std.Unsafe } {
+    let (id, value) = (vst.vst3.peek<u32>(e + 16), vst.vst3.peek<f64>(e + 48))
+    if !is_global(e) || !value.is_finite() { return .Nothing }
+    if id == vst.vst3.BYPASS_ID {
+        a.board.with { b => b.set_bypassed(value >= 0.5) }
+        return .Bypass { on: value >= 0.5 }
+    }
+    let .Some(index) = index_in(a, id) else { return .Nothing }
+    let .Some(x) = normal_of(a.steps[index], value) else { return .Nothing }
+    a.board.with { b => b.set(index, x) }
+    .Own { index }
+}
+/// Modulation adds to where the parameter is, which stays there in the window and in the song.
+priv fn take_mod(mut a: vst.vst3.Audio, e: u64) -> Option<u64> needs { std.Unsafe } {
+    let amount = vst.vst3.peek<f64>(e + 48)
+    if !is_global(e) || !amount.is_finite() { return .None }
+    let .Some(index) = index_in(a, vst.vst3.peek<u32>(e + 16)) else { return .None }
+    a.mods[index] = amount / largest(a.steps[index])
+    .Some(index)
+}
+
+priv fn start_note(mut s: vst.Stage, mut a: vst.vst3.Audio, at: u64, note: u8, channel: u8, id: i32, velocity: f32) {
+    a.name(id, note, channel)
+    a.held[note.to_u64()] = a.held[note.to_u64()] | (1u16 << channel.to_u16())
+    // It may be 0 here, and still be a note. MIDI's quietest is as quiet as a plugin has to know.
+    s.push(at, .Event { event: .NoteOn { note, velocity: velocity.clamp(1.0 / 127.0, 1.0), channel, id } })
+}
+/// The keys and channels an event is about: the one it names, or that its id was given to, or all that are held.
+priv fn found(a: vst.vst3.Audio, id: i32, channel: i32, key: i32) -> (i32, i32) {
+    if (key < 0 || channel < 0) && a.find(id) is .Some(n) { (n.channel.to_i32(), n.note.to_i32()) } else { (channel, key) }
+}
+priv fn range(x: i32, all: u32) -> (u32, u32) { if x < 0 { (0, all) } else { let n = std.num.min(x.to_u32(), all - 1); (n, n + 1) } }
+
+priv fn end_notes(mut s: vst.Stage, mut a: vst.vst3.Audio, at: u64, id: i32, channel: i32, key: i32, velocity: f32) {
+    let (channel, key) = found(a, id, channel, key)
+    let ((k0, k1), (c0, c1)) = (range(key, 128), range(channel, 16))
+    for k in k0..k1 { for c in c0..c1 {
+        let bit = 1u16 << c.to_u16()
+        if (channel < 0 || key < 0) && a.held[k.to_u64()] & bit == 0 { continue }
+        a.held[k.to_u64()] = a.held[k.to_u64()] & ~bit
+        s.push(at, .Event { event: .NoteOff { note: k.to_u8(), velocity: velocity.clamp(0.0, 1.0), channel: c.to_u8(), id } })
+    } }
+}
+/// A value of single notes: how far they are bent, or how hard they are pressed.
+priv fn shape_notes(mut s: vst.Stage, a: vst.vst3.Audio, at: u64, id: i32, channel: i32, key: i32, what: i32, value: f64) {
+    if !value.is_finite() || (what != TUNING && what != PRESSURE) { return }
+    let (channel, key) = found(a, id, channel, key)
+    let ((k0, k1), (c0, c1)) = (range(key, 128), range(channel, 16))
+    for k in k0..k1 { for c in c0..c1 {
+        if (channel < 0 || key < 0) && a.held[k.to_u64()] & (1u16 << c.to_u16()) == 0 { continue }
+        let (note, on) = (k.to_u8(), c.to_u8())
+        s.push(at, .Event { event: if what == TUNING { .NoteBend { note, semitones: value.clamp(-120.0, 120.0).to_f32(), channel: on, id } } else { .NotePressure { note, amount: value.clamp(0.0, 1.0).to_f32(), channel: on, id } } })
+    } }
+}
+/// Three bytes of MIDI.
+priv fn midi(mut s: vst.Stage, mut a: vst.vst3.Audio, at: u64, status: u8, one: u8, two: u8) {
+    let channel = status & 15
+    let amount = two.to_f32() / 127.0
+    // The controllers have the numbers VST3 gives them, where 128 is the pressure and 129 the bend.
+    let (number, x): (u32, f64) = match status >> 4 {
+        8 => { end_notes(mut s, mut a, at, -1, channel.to_i32(), one.to_i32(), amount); return }
+        9 => {
+            if two == 0 { end_notes(mut s, mut a, at, -1, channel.to_i32(), one.to_i32(), 0.0) } else { start_note(mut s, mut a, at, one, channel, -1, amount) }
+            return
+        }
+        10 => { s.push(at, .Event { event: .NotePressure { note: one, amount, channel, id: -1 } }); return }
+        11 => (one.to_u32(), two.to_f64() / 127.0)
+        13 => (128, one.to_f64() / 127.0)
+        14 => (129, (one.to_u32() | (two.to_u32() << 7)).to_f64() / 16383.0)
+        _ => return
+    }
+    // All sound off, and all notes off.
+    if number == 120 || number == 123 { end_notes(mut s, mut a, at, -1, channel.to_i32(), -1, 0.0) }
+    if vst.vst3.controller_event(number, x) is .Some(event) { s.push(at, .Event { event }) }
+    if a.controllers { s.push(at, .Event { event: .Controller { number: number.to_u8(), amount: x.to_f32(), channel } }) }
+}
+
+// What goes to the host.
+
+/// Starts an event in the cell's room for one.
+priv fn head(cell: u64, size: u32, at: u64, what: u16) -> u64 needs { std.Unsafe, vst.vst3.Mem } {
+    let e = cell + EVENT_AT
+    let _ = vst.vst3.Mem.memset(e, 0, vst.vst3.bytes_of(64))
+    vst.vst3.poke<u32>(e, size)
+    vst.vst3.poke<u32>(e + 4, at.to_u32())
+    vst.vst3.poke<u16>(e + 10, what)
+    e
+}
+priv fn push(out: u64, e: u64) needs { std.Unsafe, Caller } { let _ = Caller.give(vst.vst3.peek<u64>(out + 8), out, e) }
+
+/// Tells the host what the user did in the window.
+priv fn send_edits(a: vst.vst3.Audio, cell: u64, out: u64) needs { std.Unsafe, Reach } {
+    if out == 0 { return }
+    loop {
+        let .Some(edit) = a.board.with { b => b.take_edit() } else { break }
+        let e = match edit {
+            .Begin { id } => { let e = head(cell, 20, 0, GESTURE_BEGIN); vst.vst3.poke<u32>(e + 16, id); e }
+            .End { id } => { let e = head(cell, 20, 0, GESTURE_END); vst.vst3.poke<u32>(e + 16, id); e }
+            .Set { id, normal } => {
+                let .Some(index) = index_in(a, id) else { continue }
+                let e = head(cell, 56, 0, PARAM_VALUE)
+                vst.vst3.poke<u32>(e + 16, id)
+                vst.vst3.poke<i32>(e + 32, -1)
+                for at in [36u64, 38, 40] { vst.vst3.poke<i16>(e + at, -1) }
+                vst.vst3.poke<f64>(e + 48, normal * largest(a.steps[index]))
+                e
+            }
+        }
+        // A person did it, just now.
+        vst.vst3.poke<u32>(e + 12, 1)
+        push(out, e)
+    }
+}
+/// Sends one of the plugin's own notes, and what it does to them. The rest goes as MIDI.
+priv fn send_note(cell: u64, out: u64, at: u64, event: vst.Event) needs { std.Unsafe, Reach } {
+    let e = match event {
+        .NoteOn { note, velocity, channel, id } => one_note(cell, at, NOTE_ON, note, channel, id, velocity)
+        .NoteOff { note, velocity, channel, id } => one_note(cell, at, NOTE_OFF, note, channel, id, velocity)
+        .NotePressure { note, amount, channel, id } => expression(cell, at, PRESSURE, note, channel, id, amount.to_f64())
+        .NoteBend { note, semitones, channel, id } => expression(cell, at, TUNING, note, channel, id, semitones.to_f64())
+        .Wheel { amount } => bytes(cell, at, 0xB0, 1, seven(amount))
+        .Breath { amount } => bytes(cell, at, 0xB0, 2, seven(amount))
+        .Expression { amount } => bytes(cell, at, 0xB0, 11, seven(amount))
+        .Sustain { down } => bytes(cell, at, 0xB0, 64, if down { 127 } else { 0 })
+        .Pressure { amount } => bytes(cell, at, 0xD0, seven(amount), 0)
+        .Bend { amount } => {
+            let x = ((amount + 1.0) * 8192.0).round().clamp(0.0, 16383.0).to_u32()
+            bytes(cell, at, 0xE0, (x & 127).to_u8(), (x >> 7).to_u8())
+        }
+        _ => return
+    }
+    push(out, e)
+}
+priv fn seven(amount: f32) -> u8 { (amount.clamp(0.0, 1.0) * 127.0).round().to_u8() }
+priv fn one_note(cell: u64, at: u64, what: u16, note: u8, channel: u8, id: i32, velocity: f32) -> u64 needs { std.Unsafe, vst.vst3.Mem } {
+    let e = head(cell, 40, at, what)
+    vst.vst3.poke<i32>(e + 16, id)
+    vst.vst3.poke<i16>(e + 22, channel.to_i16())
+    vst.vst3.poke<i16>(e + 24, note.to_i16())
+    vst.vst3.poke<f64>(e + 32, velocity.clamp(0.0, 1.0).to_f64())
+    e
+}
+priv fn expression(cell: u64, at: u64, what: i32, note: u8, channel: u8, id: i32, value: f64) -> u64 needs { std.Unsafe, vst.vst3.Mem } {
+    let e = head(cell, 40, at, EXPRESSION)
+    vst.vst3.poke<i32>(e + 16, what)
+    vst.vst3.poke<i32>(e + 20, id)
+    vst.vst3.poke<i16>(e + 26, channel.to_i16())
+    vst.vst3.poke<i16>(e + 28, note.to_i16())
+    vst.vst3.poke<f64>(e + 32, value)
+    e
+}
+priv fn bytes(cell: u64, at: u64, status: u8, one: u8, two: u8) -> u64 needs { std.Unsafe, vst.vst3.Mem } {
+    let e = head(cell, 24, at, MIDI)
+    vst.vst3.poke<u8>(e + 18, status)
+    vst.vst3.poke<u8>(e + 19, one)
+    vst.vst3.poke<u8>(e + 20, two)
+    e
+}
+
+/// Takes and gives parameters while nothing plays. The plugin itself hears of them with its next block.
+@c_fn("vst_k_flush") pub fn k_flush(plugin: u64, list: u64, out: u64) {
+    provide { std.Unsafe } { provide { Reach } {
+        let cell = cell_of(plugin)
+        let _ = std.hot.try_with_box_mut<vst.vst3.Audio, ()>(vst.vst3.peek<u64>(cell + vst.vst3.AUDIO_AT)) { a =>
+            let events = events_at(list)
+            for i in 0..events.count {
+                let .Some(e) = events.at(i) else { continue }
+                if kind(e) == PARAM_VALUE { let _ = take_value(mut a, e) } else if kind(e) == PARAM_MOD { let _ = take_mod(mut a, e) }
+            }
+            if events.count > 0 { a.board.with { b => b.touch() } }
+            send_edits(a, cell, out)
+        }
+    } }
+}
+
+/// Forgets everything that sounds. The plugin starts afresh with what it is set to, and keeps its sounds. That
+/// takes memory on the thread that plays, but only when a host resets it, and then nothing is playing.
+@c_fn("vst_k_reset") pub fn k_reset(plugin: u64) {
+    provide { std.Unsafe } { provide { Reach } {
+        let cell = cell_of(plugin)
+        let _ = std.hot.try_with_box_mut<vst.vst3.Audio, ()>(vst.vst3.peek<u64>(cell + vst.vst3.AUDIO_AT)) { a => start_over(mut a) }
+    } }
+}
+priv fn start_over(mut a: vst.vst3.Audio) needs { vst.vst3.Code } {
+    if a.engine == 0 || a.stage == 0 { return }
+    let values = [a.moved(i, a.board.with { b => b.get(i) }) for i in 0..a.ids.len()]
+    let started = vst.vst3.Code.ask(vst.Call.start(a.plugin, a.setup, std.hot.box_new_shared<Vec<f64>>(move values)))
+    // It plays on as it was if it can't start.
+    if started == 0 { vst.vst3.say_trap(); return }
+    let .Some(new) = std.hot.try_box_into_inner<vst.Started>(started) else { return }
+    let (keeps, bypassed) = a.board.with { b => (b.limits(), b.bypassed()) }
+    let _ = std.hot.try_with_box_mut<Box<vst.Stage>, ()>(a.stage) { b =>
+        let s = b.view_of_mut()
+        let sounds = s[0].take_sounds()
+        s[0] = vst.Stage.new(a.setup, new.latency.to_u64(), bypassed).keeping(keeps, Vec.filled(std.num.min(keeps.count, vst.MOST_KEPT), 0.0f32)).sounding(move sounds)
+    }
+    let old = a.engine
+    a.engine = new.engine
+    for i in 0..a.held.len() { a.held[i] = 0 }
+    a.board.with { b => b.renew_kept() }
+    let _ = vst.vst3.Code.ask(vst.Call.drop(a.plugin, old))
+}

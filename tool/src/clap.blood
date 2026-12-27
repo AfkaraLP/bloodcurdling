@@ -1,0 +1,77 @@
+/// The same plugins as CLAP hosts want them. A library that Blood has built is a plugin of both kinds, and only where it
+/// goes and what it's called differs: a bundle for VST3, on every system, and for CLAP a file, except on a Mac.
+namespace tool
+
+/// Where hosts look for those of one user.
+pub fn Desk.clap_folder(d: Desk) -> str {
+    let home = d.var("HOME")
+    if mac() { "$home/Library/Audio/Plug-Ins/CLAP" }
+    else if windows() { "${slashes(d.var("LOCALAPPDATA"))}/Programs/Common/CLAP" }
+    else { "$home/.clap" }
+}
+/// What a host opens. A plugin that has wgpu beside it gets a folder, or two of them would share one file and
+/// the user couldn't tell whose it is. Hosts look into those too.
+priv fn clap_at(folder: str, name: str, system: System, graphics: bool) -> str {
+    let t = title(name)
+    if graphics && system != .Mac { "$folder/$t/$t.clap" } else { "$folder/$t.clap" }
+}
+priv fn clap_program(at: str, name: str, system: System) -> str { if system == .Mac { "$at/Contents/MacOS/${title(name)}" } else { at.clone() } }
+
+/// The one that `build` makes.
+pub fn Desk.clap(d: Desk, name: str) -> str needs { std.sys.Fs } { clap_at("${d.work}/build", name, here(), d.uses_gpu(name)) }
+/// Makes one in `folder` out of a system's `library`, and returns where it is.
+pub fn Desk.put_clap(d: Desk, library: str, folder: str, name: str, system: System) -> str needs { World } fails { Stop } {
+    let graphics = d.uses_gpu(name)
+    let at = clap_at(folder, name, system, graphics)
+    let out = clap_program(at, name, system)
+    make_folder(above(out))?
+    copy(library, "$out.new")?
+    put("$out.new", out)?
+    d.bring_wgpu(name, system, out)?
+    if system == .Mac { if here() == .Mac { d.finish(at)? } else { describe(at)? } }
+    // From before it got its window drawn by the graphics card, or stopped that. Hosts would show both.
+    let other = clap_at(folder, name, system, !graphics)
+    if other != at && exists(other) && !is_folder(other) { remove(other)? }
+    at
+}
+pub fn copy(from: str, to: str) needs { std.sys.Fs } fails { Stop } {
+    try { let _ = std.sys.Fs.copy_file(from, to)? } catch { e => fail Stop { text: "can't copy $from to $to: $e" } }
+}
+
+/// The release of clap-validator, its archives, and what each has to be.
+priv const VALIDATOR: str = "https://github.com/free-audio/clap-validator/releases/download/0.4.1"
+priv fn System.clap_validator(s: System) -> (str, str) {
+    match s {
+        .Linux => ("clap-validator-0.4.1-127-g152b982-ubuntu-22.04.zip", "49edadcfb407ea0dd946ce418300e853fbd2660fa4b0d00e4f19ff8eef24ad90")
+        .Mac => ("clap-validator-0.4.1-127-g152b982-macos-universal.zip", "bbec8cd7d18274e549d5d8c12ece3cec54be966129388dd2e742b9957f2ba9f1")
+        .Windows => ("clap-validator-0.4.1-127-g152b982-windows.zip", "d935c3af0a45c3911ea2e900f4aa5d6709dac82bb485f0c4ce28648ab2cd0c10")
+    }
+}
+/// The program that tries CLAP plugins, fetched once.
+pub fn Desk.clap_validator(d: Desk) -> str needs { World } fails { Stop } {
+    let (file, sum) = here().clap_validator()
+    let folder = "${d.root}/.cache/clap-validator/${starting(sum, 12)}"
+    let out = "$folder/clap-validator${exe()}"
+    if exists(out) { return out }
+    make_folder(folder)?
+    let mine = lock(folder)?
+    defer std.sys.Fs.close_quiet(move mine)
+    if exists(out) { return out }
+    complain("Fetching clap-validator...")
+    let packed = "$folder/$file"
+    let bytes = d.fetch(VALIDATOR, file, sum, packed)?
+    let inner = ""
+    try {
+        let all = zip.Archive.from_bytes(bytes)?
+        for e in all.entries() { if e.path.ends_with(".tar.gz") || e.path.ends_with(".exe") { inner = e.path.clone(); write_bytes("$folder/inner", all.bytes(e.path, zip.Options.default())?)? } }
+    } catch { Stop { text, .. } => fail Stop { text }, _ => fail Stop { text: "can't read $file" } }
+    if inner.ends_with(".exe") { put("$folder/inner", out)? } else { d.must("tar", ["-xzf", "$folder/inner", "-C", folder.clone(), "clap-validator"])?; remove("$folder/inner")? }
+    remove(packed)?
+    if !exists(out) { fail Stop { text: "there is no clap-validator in $file" } }
+    out
+}
+
+test "a plugin for CLAP is a file, or has a folder" {
+    assert clap_at("/a", "tape_echo", .Linux, false) == "/a/TapeEcho.clap" && clap_at("/a", "x", .Windows, true) == "/a/X/X.clap" && clap_at("/a", "x", .Mac, true) == "/a/X.clap"
+    assert clap_program("/a/X.clap", "x", .Mac) == "/a/X.clap/Contents/MacOS/X" && clap_program("/a/X.clap", "x", .Linux) == "/a/X.clap"
+}

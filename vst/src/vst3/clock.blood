@@ -22,27 +22,33 @@ pub extern service Clock {
 @repr(C) @derive(Copy)
 pub struct MacContext { version: i64, info: u64, retain: u64, release: u64, describe: u64 }
 
-/// Has the system call [[beat]] for the view in `cell`. Returns what [[stop_clock]] needs, or 0.
-priv fn start_clock(cell: u64, parent: u64) -> u64 needs { std.Unsafe, Clock } {
+/// Has the system call `on_beat` for `cell`, which is [[win_beat]] or [[mac_beat]] or looks like it. Returns what
+/// [[stop_clock]] needs, or 0.
+pub fn start_clock(cell: u64, parent: u64, on_beat: u64) -> u64 needs { std.Unsafe, Clock } {
     if std.os.target() is .Windows {
         // A window's timers are told apart by a number, and the cell's address is nobody else's.
-        return Clock.win_start(parent, cell, 16, Clock.win_beat().raw())
+        return Clock.win_start(parent, cell, 16, on_beat)
     }
     if std.os.target() is .MacOs {
         // These modes keep it going while a menu is open or a window is dragged. The system compares
         // them by address, so it has to be its own.
         let modes = Clock.mac_symbol(-2, c"kCFRunLoopCommonModes")
         if modes == 0 { return 0 }
-        let timer = Clock.mac_new(0, 0.0, 1.0 / 60.0, 0, 0, Clock.mac_beat().raw(), MacContext { version: 0, info: cell, retain: 0, release: 0, describe: 0 })
+        let timer = Clock.mac_new(0, 0.0, 1.0 / 60.0, 0, 0, on_beat, MacContext { version: 0, info: cell, retain: 0, release: 0, describe: 0 })
         if timer != 0 { Clock.mac_add(Clock.mac_loop(), timer, peek<u64>(modes)) }
         return timer
     }
     0
 }
-priv fn stop_clock(cell: u64, parent: u64, clock: u64) needs { Clock } {
+pub fn stop_clock(cell: u64, parent: u64, clock: u64) needs { Clock } {
     if clock == 0 { return }
     if std.os.target() is .Windows { let _ = Clock.win_stop(parent, cell) }
     if std.os.target() is .MacOs { Clock.mac_stop(clock); Clock.mac_release(clock) }
+}
+
+/// What the system calls for a view of VST3's.
+priv fn view_beat() -> u64 needs { Clock } {
+    if std.os.target() is .Windows { Clock.win_beat().raw() } else if std.os.target() is .MacOs { Clock.mac_beat().raw() } else { 0 }
 }
 
 @target(os: "windows") @c_fn("vst_v_win_beat") pub fn win_beat(window: u64, message: u32, id: u64, time: u32) {

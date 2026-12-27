@@ -15,6 +15,15 @@ priv fn System.wgpu(s: System) -> (str, str, str) {
 /// Whether a plugin draws with the graphics card.
 pub fn Desk.uses_gpu(d: Desk, name: str) -> bool needs { std.sys.Fs } { has(r#"Dep \{ name: "gpu""#, read("${d.work}/${d.home(name)}/package.blood") ?? "") }
 
+/// Fetches a file of a release to `to`. It has to be the very one whose SHA-256 is `sum`.
+pub fn Desk.fetch(d: Desk, release: str, file: str, sum: str, to: str) -> Vec<u8> needs { World } fails { Stop } {
+    let r = d.quietly("curl", ["-fsSL", "--retry", "5", "-o", to.clone(), "$release/$file"], "")?
+    if !r.is_fine() { fail Stop { text: "can't fetch $release/$file:\n${r.stderr}" } }
+    let bytes = read_bytes(to)?
+    let got = std.enc.hex_32(std.crypto.sha256(bytes))
+    if got != sum { remove(to)?; fail Stop { text: "$release/$file isn't the file it was: its SHA-256 is $got, and not $sum" } }
+    bytes
+}
 /// The library for a system, fetched once.
 priv fn Desk.wgpu(d: Desk, system: System) -> str needs { World } fails { Stop } {
     let (file, sum, library) = system.wgpu()
@@ -27,11 +36,7 @@ priv fn Desk.wgpu(d: Desk, system: System) -> str needs { World } fails { Stop }
     if exists(out) { return out }
     complain("Fetching wgpu for ${system.name()}, which draws with the graphics card...")
     let packed = "$folder/$file"
-    let r = d.quietly("curl", ["-fsSL", "--retry", "5", "-o", packed.clone(), "$RELEASE/$file"], "")?
-    if !r.is_fine() { fail Stop { text: "can't fetch $RELEASE/$file:\n${r.stderr}" } }
-    let bytes = read_bytes(packed)?
-    let got = std.enc.hex_32(std.crypto.sha256(bytes))
-    if got != sum { remove(packed)?; fail Stop { text: "$RELEASE/$file isn't the file it was: its SHA-256 is $got, and not $sum" } }
+    let bytes = d.fetch(RELEASE, file, sum, packed)?
     let inner = try { zip.Archive.from_bytes(bytes)?.bytes("lib/$library", zip.Options.default())? } catch { _ => fail Stop { text: "can't read $file" } }
     write_bytes("$out.new", inner)?
     if system == .Mac { d.sign("$out.new")? }

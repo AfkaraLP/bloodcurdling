@@ -266,10 +266,11 @@ impl vst.Plugin<Params> for Catgut {
     }
 
     fn new(setup: vst.Setup, params: Params) -> Self {
-        let rate = setup.rate
+        // Its strings need some samples on each of their waves. Only tests ask for less, and get it out of tune.
+        let rate = setup.rate.max(4000.0)
         let plugin = Catgut {
-            params, build: params.guitar.build(), keys: params.tuning.keys(), strung: wanted(params), wired: (params.amp, params.pedal), hush: dsp.Smooth.new(setup.rate, 0.004, 1.0)
-            hands: Hands.new(setup.rate), strings: Strings.new(setup.rate), clock: dsp.Every.new()
+            params, build: params.guitar.build(), keys: params.tuning.keys(), strung: wanted(params), wired: (params.amp, params.pedal), hush: dsp.Smooth.new(rate, 0.004, 1.0)
+            hands: Hands.new(rate), strings: Strings.new(rate), clock: dsp.Every.new()
             rig: Rig.new(params, rate), cabs: [dsp.Convolver.new(rate, LONGEST, 0), dsp.Convolver.new(rate, LONGEST, 1)], asked: microphone(params), is_waiting: false
             chorus: Chorus.new(rate), echo: Echo.new(rate, 0.375), room: Room.new(rate, params.big)
             wet: [dsp.Smooth.new(rate, 0.02, params.chorus), dsp.Smooth.new(rate, 0.02, params.echo), dsp.Smooth.new(rate, 0.02, params.room), dsp.Smooth.new(rate, 0.02, params.feedback)]

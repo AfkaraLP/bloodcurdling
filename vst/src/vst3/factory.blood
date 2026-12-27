@@ -12,7 +12,8 @@ priv struct Factory { classes: Vec<vst.Described>, refs: u32 }
 @repr(C) @derive(Copy)
 pub struct Library { file: u64, base: u64, symbol: u64, address: u64 }
 
-priv extern service Slots3 {
+extern service Slots3 {
+    @c_symbol("vst_clap_factory") fn clap() -> std.ffi.CFn<fn(u64) -> u64>
     @target(os: "linux", os: "macos") fn whose(address: u64, mut out: Library) -> i32 = "dladdr"
     @target(os: "linux", os: "macos") fn open(file: u64, how: i32) -> u64 = "dlopen"
     @target(os: "windows") fn win_module(how: u32, address: u64, mut out: u64) -> i32 = "GetModuleHandleExW"
@@ -41,7 +42,7 @@ priv fn hash(text: str, start: u64) -> u64 {
 
 /// Asks the package for its plugins until it runs out, or repeats itself as a package with a single
 /// plugin does.
-priv fn all_classes() -> Vec<vst.Described> needs { Code } {
+pub fn all_classes() -> Vec<vst.Described> needs { Code } {
     let out: Vec<vst.Described> = []
     for i in 0..64u32 {
         let h = Code.ask(vst.Call.describe(i))
@@ -56,7 +57,7 @@ priv fn all_classes() -> Vec<vst.Described> needs { Code } {
 /// Blood tidies up after each of the host's threads when that thread ends. A host may let go of a
 /// plugin before then, and the system would call code that is gone. So the plugin's code stays in
 /// memory until the host itself ends.
-priv fn stay_loaded() needs { Slots3 } {
+pub fn stay_loaded() needs { Slots3 } {
     let here = Slots3.query().raw()
     if std.os.target() is .Windows {
         let module: u64 = 0
@@ -72,6 +73,8 @@ priv fn stay_loaded() needs { Slots3 } {
 @export("vst_factory") pub fn new_factory() -> u64 {
     provide { std.Unsafe } { provide { Mem, Code, Slots3 } {
         stay_loaded()
+        // Only `clap/entry.c` calls it, which the compiler doesn't read: naming it here keeps it in the plugin.
+        if Slots3.clap().raw() == 0 { return 0 }
         let cell = Mem.calloc(bytes_of(1), bytes_of(24 + 8 * 10))
         if cell == 0 { return 0 }
         poke<u64>(cell, std.hot.box_new_shared<Factory>(Factory { classes: all_classes(), refs: 1 }))

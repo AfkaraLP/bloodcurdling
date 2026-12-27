@@ -104,7 +104,7 @@ pub fn Desk.vst_folder(d: Desk) -> str {
 pub fn put(fresh: str, to: str) needs { std.sys.Fs, std.sys.Clock } fails { Stop } {
     if windows() && exists(to) {
         // There an open library can be renamed, but not replaced.
-        for f in files(above(to)) { if f.contains(".old") { let _ = try std.sys.Fs.remove("${above(to)}/$f") } }
+        for f in files(above(to)) { if f.starts_with("${leaf(to)}.old") { let _ = try std.sys.Fs.remove("${above(to)}/$f") } }
         rename(to, "$to.old${std.sys.Clock.wall().ns}")?
     }
     rename(fresh, to)?
@@ -126,9 +126,9 @@ pub fn Desk.sign(d: Desk, at: str) needs { std.sys.Process } fails { Stop } {
 }
 /// What macOS wants to read about a bundle.
 pub fn describe(at: str) needs { std.sys.Fs } fails { Stop } {
-    let name = std.text.strip_suffix(leaf(at), ".vst3") ?? leaf(at)
+    let (name, kind) = (swap(r"\.\w+$", leaf(at), ""), if at.ends_with(".clap") { "clap" } else { "vst" })
     let keys = ""
-    for (key, value) in [("CFBundleName", name.clone()), ("CFBundleExecutable", name.clone()), ("CFBundleIdentifier", "blood.vst.${lower(name)}"), ("CFBundlePackageType", "BNDL"),
+    for (key, value) in [("CFBundleName", name.clone()), ("CFBundleExecutable", name.clone()), ("CFBundleIdentifier", "blood.$kind.${lower(name)}"), ("CFBundlePackageType", "BNDL"),
                          ("CFBundleInfoDictionaryVersion", "6.0"), ("CFBundleVersion", "1.0.0"), ("CFBundleShortVersionString", "1.0.0"), ("CFBundleSignature", "????")] {
         keys.push("\t<key>$key</key>\n\t<string>$value</string>\n")
     }

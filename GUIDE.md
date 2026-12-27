@@ -1,6 +1,6 @@
 # The guide
 
-VST3 plugins in Blood. A plugin is a struct, its parameters are a struct, and the compiler plays it before it lets you ship it.
+VST3 and CLAP plugins in Blood. A plugin is a struct, its parameters are a struct, and the compiler plays it before it lets you ship it.
 
 ```sh
 mise install
@@ -318,7 +318,7 @@ The tasks take the names in `examples/` too. Small: `gain`, `tremolo` (song time
 
 ## Limits
 
-- VST3 only, on Linux, macOS and Windows, and `export` builds for all three: [docs/systems.md](docs/systems.md). Not yet tried in a real DAW.
+- VST3 and CLAP, on Linux, macOS and Windows, and `export` builds for all three: [docs/systems.md](docs/systems.md). Every build makes both, and there is nothing to do for it: [what differs](docs/systems.md#vst3-and-clap). REAPER on Linux plays both. Other real DAWs have hardly been tried.
 - 32-bit audio, mono or stereo, and mono into stereo: the plugin then starts from the same on both sides. At most 512 meters.
 - Plugins live in this workspace, and their manifest needs `Dep { name: "vst", allow_ffi: true }`, which `new` writes. Blood doesn't let a downloaded package call C.
 - Files are WAV only. A session holds the path, so a moved file has to be picked again.

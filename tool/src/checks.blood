@@ -67,13 +67,13 @@ priv fn Desk.compiled_and(d: Desk, name: str, args: Vec<str>, tested: bool) -> (
     let said = d.compiled(name, args, "")?
     (said.clone(), if tested && said.is_empty() { d.test_one(name)? } else { Report { ok: true, text: "" } })
 }
-/// Runs the compiler on one plugin, with `options` for clang. What it refuses is the result.
-pub fn Desk.compiled(d: Desk, name: str, args: Vec<str>, options: str) -> str needs { World } fails { Stop } {
+/// Runs the compiler on one plugin, with `clang` if it is another one than usual. What it refuses is the result.
+pub fn Desk.compiled(d: Desk, name: str, args: Vec<str>, clang: str) -> str needs { World } fails { Stop } {
     let at = d.place(name, .Fuzz)
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
     d.refresh(at, name, .Fuzz)?
-    let r = d.blood_with(args, at, options)?
+    let r = d.blood_with(args, at, clang)?
     if r.is_fine() { "" } else if r.stderr.is_empty() && r.stdout.is_empty() { "the compiler stopped with ${r.code}" } else { "${r.stderr}${r.stdout}" }
 }
 /// Things that compile and stay silent.
@@ -184,7 +184,8 @@ pub fn Desk.build_one(d: Desk, name: str) -> Report needs { World, std.tasks.Tas
     d.bring_wgpu(name, here(), out)?
     d.finish(bundle)?
     let size = if (try std.sys.Fs.stat(out)) is .Ok(s) { s.len / 1024 } else { 0 }
-    Report { ok: true, text: "build/${leaf(bundle)}  $size KB\n${r.text}".trim_end() }
+    let clap = d.put_clap(out, "${d.work}/build", name, here())?
+    Report { ok: true, text: "build/${leaf(bundle)} and ${leaf(clap)}  $size KB\n${r.text}".trim_end() }
 }
 pub fn Desk.install(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } {
     d.build(names)?
@@ -193,11 +194,12 @@ pub fn Desk.install(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } f
         let out = "$to/${inside(name, here())}"
         let fresh = "${swap(r"\.(so|vst3)$", out, "")}.new"
         make_folder(above(out))?
-        try { let _ = std.sys.Fs.copy_file("${d.bundle(name)}/${inside(name, here())}", fresh)? } catch { e => fail Stop { text: "can't copy $name to $to: $e" } }
+        copy("${d.bundle(name)}/${inside(name, here())}", fresh)?
         put(fresh, out)?
         d.bring_wgpu(name, here(), out)?
         d.finish(to)?
         say(to)
+        say(d.put_clap(out, d.clap_folder(), name, here())?)
     }
 }
 

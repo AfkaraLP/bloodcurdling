@@ -1,0 +1,340 @@
+/// The plugin a CLAP host holds: starting and stopping it, its inputs and outputs, and what a song saves of it.
+namespace vst.clap
+
+extern service PluginSlots {
+    @c_symbol("vst_k_init") fn init() -> std.ffi.CFn<fn(u64) -> bool>
+    @c_symbol("vst_k_destroy") fn destroy() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("vst_k_activate") fn activate() -> std.ffi.CFn<fn(u64, f64, u32, u32) -> bool>
+    @c_symbol("vst_k_deactivate") fn deactivate() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("vst_k_yes") fn yes() -> std.ffi.CFn<fn(u64) -> bool>
+    @c_symbol("vst_k_no") fn no() -> std.ffi.CFn<fn(u64) -> bool>
+    @c_symbol("vst_k_nothing") fn nothing() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("vst_k_reset") fn reset() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("vst_k_process") fn process() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("vst_k_extension") fn extension() -> std.ffi.CFn<fn(u64, u64) -> u64>
+    @c_symbol("vst_k_port_count") fn port_count() -> std.ffi.CFn<fn(u64, bool) -> u32>
+    @c_symbol("vst_k_port") fn port() -> std.ffi.CFn<fn(u64, u32, bool, u64) -> bool>
+    @c_symbol("vst_k_layout_count") fn layout_count() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vst_k_layout") fn layout() -> std.ffi.CFn<fn(u64, u32, u64) -> bool>
+    @c_symbol("vst_k_pick_layout") fn pick_layout() -> std.ffi.CFn<fn(u64, u32) -> bool>
+    @c_symbol("vst_k_note_port_count") fn note_port_count() -> std.ffi.CFn<fn(u64, bool) -> u32>
+    @c_symbol("vst_k_note_port") fn note_port() -> std.ffi.CFn<fn(u64, u32, bool, u64) -> bool>
+    @c_symbol("vst_k_latency") fn latency() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vst_k_tail") fn tail() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vst_k_render") fn render() -> std.ffi.CFn<fn(u64, i32) -> bool>
+    @c_symbol("vst_k_save") fn save() -> std.ffi.CFn<fn(u64, u64) -> bool>
+    @c_symbol("vst_k_load") fn load() -> std.ffi.CFn<fn(u64, u64) -> bool>
+    @c_symbol("vst_k_load_preset") fn load_preset() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> bool>
+    @c_symbol("vst_k_param_count") fn param_count() -> std.ffi.CFn<fn(u64) -> u32>
+    @c_symbol("vst_k_param_info") fn param_info() -> std.ffi.CFn<fn(u64, u32, u64) -> bool>
+    @c_symbol("vst_k_param_get") fn param_get() -> std.ffi.CFn<fn(u64, u32, u64) -> bool>
+    @c_symbol("vst_k_param_show") fn param_show() -> std.ffi.CFn<fn(u64, u32, f64, u64, u32) -> bool>
+    @c_symbol("vst_k_param_read") fn param_read() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> bool>
+    @c_symbol("vst_k_flush") fn flush() -> std.ffi.CFn<fn(u64, u64, u64)>
+    @c_symbol("vst_k_timer") fn timer() -> std.ffi.CFn<fn(u64, u32)>
+    @c_symbol("vst_k_g_supports") fn g_supports() -> std.ffi.CFn<fn(u64, u64, bool) -> bool>
+    @c_symbol("vst_k_g_prefers") fn g_prefers() -> std.ffi.CFn<fn(u64, u64, u64) -> bool>
+    @c_symbol("vst_k_g_create") fn g_create() -> std.ffi.CFn<fn(u64, u64, bool) -> bool>
+    @c_symbol("vst_k_g_destroy") fn g_destroy() -> std.ffi.CFn<fn(u64)>
+    @c_symbol("vst_k_g_scale") fn g_scale() -> std.ffi.CFn<fn(u64, f64) -> bool>
+    @c_symbol("vst_k_g_size") fn g_size() -> std.ffi.CFn<fn(u64, u64, u64) -> bool>
+    @c_symbol("vst_k_g_stretches") fn g_stretches() -> std.ffi.CFn<fn(u64) -> bool>
+    @c_symbol("vst_k_g_hints") fn g_hints() -> std.ffi.CFn<fn(u64, u64) -> bool>
+    @c_symbol("vst_k_g_adjust") fn g_adjust() -> std.ffi.CFn<fn(u64, u64, u64) -> bool>
+    @c_symbol("vst_k_g_resize") fn g_resize() -> std.ffi.CFn<fn(u64, u32, u32) -> bool>
+    @c_symbol("vst_k_g_attach") fn g_attach() -> std.ffi.CFn<fn(u64, u64) -> bool>
+    @c_symbol("vst_k_g_float") fn g_float() -> std.ffi.CFn<fn(u64, u64) -> bool>
+    @c_symbol("vst_k_g_title") fn g_title() -> std.ffi.CFn<fn(u64, u64)>
+}
+
+// Where each extension's functions start, counted in functions from [[TABLES_AT]].
+priv const PORTS: u64 = 0
+priv const LAYOUTS: u64 = 2
+priv const NOTE_PORTS: u64 = 5
+priv const LATENCY: u64 = 7
+priv const TAIL: u64 = 8
+priv const RENDER: u64 = 9
+priv const STATE: u64 = 11
+priv const PRESETS: u64 = 13
+priv const PARAMS: u64 = 14
+priv const TIMER: u64 = 20
+priv const GUI: u64 = 21
+
+/// Makes plugin number `index`, whose descriptor is `about`, and returns the struct for the host.
+pub fn new_plugin(index: u32, about: u64, host: u64) -> u64 needs { std.Unsafe, vst.vst3.Mem, vst.vst3.Code, PluginSlots } {
+    let h = vst.vst3.Code.ask(vst.Call.describe(index))
+    let .Some(d) = move std.hot.try_box_into_inner<vst.Described>(h) else { return 0 }
+    let cell = vst.vst3.new_state(index, d, PLUGIN_CELL)
+    if cell == 0 { return 0 }
+    let own = [
+        about, cell, PluginSlots.init().raw(), PluginSlots.destroy().raw(), PluginSlots.activate().raw(), PluginSlots.deactivate().raw()
+        PluginSlots.yes().raw(), PluginSlots.nothing().raw(), PluginSlots.reset().raw(), PluginSlots.process().raw(), PluginSlots.extension().raw(), PluginSlots.nothing().raw()
+    ]
+    for i in 0..own.len() { vst.vst3.poke<u64>(cell + PLUGIN_AT + 8 * i, own[i]) }
+    vst.vst3.poke<u64>(cell + HOST_AT, host)
+    // In the order of the places above.
+    let tables = [
+        PluginSlots.port_count().raw(), PluginSlots.port().raw()
+        PluginSlots.layout_count().raw(), PluginSlots.layout().raw(), PluginSlots.pick_layout().raw()
+        PluginSlots.note_port_count().raw(), PluginSlots.note_port().raw()
+        PluginSlots.latency().raw()
+        PluginSlots.tail().raw()
+        PluginSlots.no().raw(), PluginSlots.render().raw()
+        PluginSlots.save().raw(), PluginSlots.load().raw()
+        PluginSlots.load_preset().raw()
+        PluginSlots.param_count().raw(), PluginSlots.param_info().raw(), PluginSlots.param_get().raw(), PluginSlots.param_show().raw(), PluginSlots.param_read().raw(), PluginSlots.flush().raw()
+        PluginSlots.timer().raw()
+        PluginSlots.g_supports().raw(), PluginSlots.g_prefers().raw(), PluginSlots.g_create().raw(), PluginSlots.g_destroy().raw(), PluginSlots.g_scale().raw()
+        PluginSlots.g_size().raw(), PluginSlots.g_stretches().raw(), PluginSlots.g_hints().raw(), PluginSlots.g_adjust().raw(), PluginSlots.g_resize().raw()
+        PluginSlots.g_attach().raw(), PluginSlots.g_float().raw(), PluginSlots.g_title().raw()
+        // The window shows for as long as it's there, and hosts hide it with their own.
+        PluginSlots.yes().raw(), PluginSlots.yes().raw()
+    ]
+    for i in 0..tables.len() { vst.vst3.poke<u64>(cell + TABLES_AT + 8 * i, tables[i]) }
+    cell + PLUGIN_AT
+}
+
+@c_fn("vst_k_yes") pub fn k_yes(plugin: u64) -> bool { true }
+@c_fn("vst_k_no") pub fn k_no(plugin: u64) -> bool { false }
+@c_fn("vst_k_nothing") pub fn k_nothing(plugin: u64) {}
+
+@c_fn("vst_k_init") pub fn k_init(plugin: u64) -> bool {
+    provide { std.Unsafe } { provide { Reach } {
+        let cell = cell_of(plugin)
+        let find = vst.vst3.peek<u64>(host_of(cell) + 56)
+        if find == 0 { return true }
+        let wanted = [
+            (HOST_PARAMS_AT, c"clap.params".as_ptr()), (HOST_STATE_AT, c"clap.state".as_ptr()), (HOST_LATENCY_AT, c"clap.latency".as_ptr()), (HOST_TAIL_AT, c"clap.tail".as_ptr())
+            (HOST_GUI_AT, c"clap.gui".as_ptr()), (HOST_TIMER_AT, c"clap.timer-support".as_ptr()), (HOST_PRESETS_AT, c"clap.preset-load/2".as_ptr())
+        ]
+        for (at, id) in wanted { vst.vst3.poke<u64>(cell + at, Caller.extension(find, host_of(cell), id)) }
+        true
+    } }
+}
+@c_fn("vst_k_destroy") pub fn k_destroy(plugin: u64) {
+    provide { std.Unsafe } { provide { Reach } {
+        let cell = cell_of(plugin)
+        close_pane(cell)
+        let _ = vst.vst3.let_go(cell)
+    } }
+}
+@c_fn("vst_k_extension") pub fn k_extension(plugin: u64, id: u64) -> u64 {
+    provide { std.Unsafe } { provide { Reach } {
+        let cell = cell_of(plugin)
+        let (notes, presets) = vst.vst3.with_main(cell) { m => (m.notes || m.info.sends_notes, m.board.with { b => b.presets().len() } > 0) } ?? (false, false)
+        let at = match text_at(id) {
+            "clap.audio-ports" => PORTS
+            "clap.audio-ports-config" => LAYOUTS
+            "clap.note-ports" => if notes { NOTE_PORTS } else { return 0 }
+            "clap.latency" => LATENCY
+            "clap.tail" => TAIL
+            "clap.render" => RENDER
+            "clap.state" => STATE
+            "clap.preset-load/2" => if presets { PRESETS } else { return 0 }
+            "clap.preset-load.draft/2" => if presets { PRESETS } else { return 0 }
+            "clap.params" => PARAMS
+            "clap.timer-support" => TIMER
+            "clap.gui" => if has_window(cell) { GUI } else { return 0 }
+            _ => return 0
+        }
+        cell + TABLES_AT + 8 * at
+    } }
+}
+
+// Starting and stopping.
+
+@c_fn("vst_k_activate") pub fn k_activate(plugin: u64, rate: f64, least: u32, most: u32) -> bool {
+    provide { std.Unsafe } { provide { Reach } {
+        if !(rate > 0.0) || !rate.is_finite() || most == 0 { return false }
+        let cell = cell_of(plugin)
+        let offline = vst.vst3.peek<u64>(cell + OFFLINE_AT) == 1
+        let known = vst.vst3.with_main(cell) { m =>
+            m.setup = .Some(vst.Setup { rate: rate.to_f32(), max_frames: std.num.min(most, 0x7FFF_FFFF).to_u64(), channels: m.channels, offline })
+            m.latency
+        } ?? .None
+        vst.vst3.start_engine(cell)
+        let (late, tail) = lasts(cell)
+        let _ = std.hot.try_with_box_mut<vst.vst3.Audio, ()>(vst.vst3.peek<u64>(cell + vst.vst3.AUDIO_AT)) { a =>
+            a.told_late = late
+            a.told_tail = tail
+            for i in 0..a.mods.len() { a.mods[i] = 0.0 }
+            for i in 0..a.held.len() { a.held[i] = 0 }
+        }
+        vst.vst3.poke<u64>(cell + ACTIVE_AT, 1)
+        // Here, and only here, a host may hear that it's another than it knew.
+        if known is .Some(k) && k != late {
+            let changed = host_function(cell, HOST_LATENCY_AT, 0)
+            if changed != 0 { Caller.tell(changed, host_of(cell)) }
+        }
+        true
+    } }
+}
+/// The engine stays, with its sounds, for when it's activated again.
+@c_fn("vst_k_deactivate") pub fn k_deactivate(plugin: u64) { provide { std.Unsafe } { vst.vst3.poke<u64>(cell_of(plugin) + ACTIVE_AT, 0) } }
+
+/// How many frames late the sound is, and how many follow the last one of the input.
+pub fn lasts(cell: u64) -> (u32, u32) needs { std.Unsafe } { vst.vst3.with_main(cell) { m => m.board.with { b => (b.late(), b.tail()) } } ?? (0, 0) }
+
+@c_fn("vst_k_latency") pub fn k_latency(plugin: u64) -> u32 {
+    provide { std.Unsafe } {
+        vst.vst3.with_main(cell_of(plugin)) { m =>
+            let late = m.board.with { b => b.late() }
+            m.latency = .Some(late)
+            late
+        } ?? 0
+    }
+}
+/// The host goes to sleep after it, so what is still on its way counts too.
+@c_fn("vst_k_tail") pub fn k_tail(plugin: u64) -> u32 {
+    provide { std.Unsafe } {
+        let (late, tail) = lasts(cell_of(plugin))
+        std.num.min(late.to_u64() + tail.to_u64(), 0xFFFF_FFFF).to_u32()
+    }
+}
+@c_fn("vst_k_render") pub fn k_render(plugin: u64, mode: i32) -> bool {
+    provide { std.Unsafe } { provide { Reach } {
+        if mode != 0 && mode != 1 { return false }
+        let cell = cell_of(plugin)
+        let (was, now) = (vst.vst3.peek<u64>(cell + OFFLINE_AT), mode.to_u64())
+        vst.vst3.poke<u64>(cell + OFFLINE_AT, now)
+        // A plugin hears of it when it starts.
+        if was != now && vst.vst3.peek<u64>(cell + ACTIVE_AT) == 1 { request(cell, RESTART) }
+        true
+    } }
+}
+
+// Inputs and outputs.
+
+@c_fn("vst_k_port_count") pub fn k_port_count(plugin: u64, input: bool) -> u32 {
+    provide { std.Unsafe } {
+        vst.vst3.with_main(cell_of(plugin)) { m =>
+            let n: i32 = 0
+            while vst.vst3.bus(m, 0, if input { 0 } else { 1 }, n) is .Some(_) { n += 1 }
+            n.to_u32()
+        } ?? 0
+    }
+}
+priv fn kind_of(channels: i32) -> u64 { if channels == 1 { c"mono".as_ptr() } else { c"stereo".as_ptr() } }
+@c_fn("vst_k_port") pub fn k_port(plugin: u64, index: u32, input: bool, out: u64) -> bool {
+    provide { std.Unsafe } {
+        if index > 8 || out == 0 { return false }
+        let found = vst.vst3.with_main(cell_of(plugin)) { m => (vst.vst3.bus(m, 0, if input { 0 } else { 1 }, index.to_i32()), m.effect && m.heard == m.channels) }
+        let .Some((.Some(b), same)) = found else { return false }
+        // The sidechain has the same id for an effect and for an instrument.
+        vst.vst3.poke<u32>(out, if b.side { 1 } else { 0 })
+        vst.vst3.poke_text(out + 4, NAME, if b.side { "Sidechain" } else if input { "Input" } else { "Output" })
+        vst.vst3.poke<u32>(out + 260, if b.side { 0 } else { 1 })
+        vst.vst3.poke<u32>(out + 264, b.channels.to_u32())
+        vst.vst3.poke<u64>(out + 272, kind_of(b.channels))
+        // The input is copied before anything is written, so both may be in the same place.
+        vst.vst3.poke<u32>(out + 280, if same && !b.side { 0 } else { NOBODY })
+        true
+    }
+}
+
+/// How many channels go in and come out. An instrument has only the ones that are the same.
+priv const EVERY_LAYOUT: [(u64, u64, str); 3] = [(2, 2, "Stereo"), (1, 1, "Mono"), (1, 2, "Mono to stereo")]
+@c_fn("vst_k_layout_count") pub fn k_layout_count(plugin: u64) -> u32 { provide { std.Unsafe } { if vst.vst3.peek<u64>(cell_of(plugin) + vst.vst3.EFFECT_AT) == 1 { 3 } else { 2 } } }
+@c_fn("vst_k_layout") pub fn k_layout(plugin: u64, index: u32, out: u64) -> bool {
+    provide { std.Unsafe } {
+        if index >= k_layout_count(plugin) || out == 0 { return false }
+        let effect = vst.vst3.peek<u64>(cell_of(plugin) + vst.vst3.EFFECT_AT) == 1
+        let (heard, made, name) = EVERY_LAYOUT[index.to_u64()]
+        vst.vst3.poke<u32>(out, index)
+        vst.vst3.poke_text(out + 4, NAME, name)
+        vst.vst3.poke<u32>(out + 260, k_port_count(plugin, true))
+        vst.vst3.poke<u32>(out + 264, 1)
+        vst.vst3.poke<bool>(out + 268, effect)
+        vst.vst3.poke<u32>(out + 272, if effect { heard.to_u32() } else { 0 })
+        vst.vst3.poke<u64>(out + 280, if effect { kind_of(heard.to_i32()) } else { 0 })
+        vst.vst3.poke<bool>(out + 288, true)
+        vst.vst3.poke<u32>(out + 292, made.to_u32())
+        vst.vst3.poke<u64>(out + 296, kind_of(made.to_i32()))
+        true
+    }
+}
+@c_fn("vst_k_pick_layout") pub fn k_pick_layout(plugin: u64, id: u32) -> bool {
+    provide { std.Unsafe } {
+        let cell = cell_of(plugin)
+        if id >= k_layout_count(plugin) || vst.vst3.peek<u64>(cell + ACTIVE_AT) == 1 { return false }
+        let (heard, made, _) = EVERY_LAYOUT[id.to_u64()]
+        vst.vst3.with_main(cell) { m => m.channels = made; m.heard = heard; true } ?? false
+    }
+}
+
+@c_fn("vst_k_note_port_count") pub fn k_note_port_count(plugin: u64, input: bool) -> u32 {
+    provide { std.Unsafe } { if (vst.vst3.with_main(cell_of(plugin)) { m => if input { m.notes } else { m.info.sends_notes } }) ?? false { 1 } else { 0 } }
+}
+@c_fn("vst_k_note_port") pub fn k_note_port(plugin: u64, index: u32, input: bool, out: u64) -> bool {
+    provide { std.Unsafe } {
+        if index >= k_note_port_count(plugin, input) || out == 0 { return false }
+        vst.vst3.poke<u32>(out, 0)
+        // CLAP's own notes, and MIDI for the wheel, the pedal and the other controllers.
+        vst.vst3.poke<u32>(out + 4, 1 | 2)
+        vst.vst3.poke<u32>(out + 8, 1)
+        vst.vst3.poke_text(out + 12, NAME, "Notes")
+        true
+    }
+}
+
+// Sessions, which are the same as VST3's.
+
+@c_fn("vst_k_save") pub fn k_save(plugin: u64, stream: u64) -> bool {
+    provide { std.Unsafe } { provide { Reach } {
+        if stream == 0 { return false }
+        let .Some(data) = move vst.vst3.with_main(cell_of(plugin)) { m => m.board.with { b => vst.save_session(m.specs, b) } } else { return false }
+        let bytes = data.view_of()
+        let p = vst.vst3.Mem.calloc(vst.vst3.bytes_of(bytes.len()), vst.vst3.bytes_of(1))
+        if p == 0 { return false }
+        for i in 0..bytes.len() { vst.vst3.poke<u8>(p + i, bytes[i]) }
+        let write = vst.vst3.peek<u64>(stream + 8)
+        // A host may take less than it's offered.
+        let ok = loop (done: u64 = 0) {
+            if done >= bytes.len() { break true }
+            let n = Caller.stream(write, stream, p + done, bytes.len() - done)
+            if n <= 0 { break false }
+            continue(done + n.to_u64())
+        }
+        vst.vst3.Mem.free(p)
+        ok
+    } }
+}
+@c_fn("vst_k_load") pub fn k_load(plugin: u64, stream: u64) -> bool {
+    provide { std.Unsafe } { provide { Reach } {
+        if stream == 0 { return false }
+        let p = vst.vst3.Mem.calloc(vst.vst3.bytes_of(vst.vst3.CHUNK), vst.vst3.bytes_of(1))
+        if p == 0 { return false }
+        let data: Vec<u8> = []
+        let read = vst.vst3.peek<u64>(stream + 8)
+        let ok = loop {
+            let n = Caller.stream(read, stream, p, vst.vst3.CHUNK)
+            if n == 0 { break true }
+            if n < 0 || n.to_u64() > vst.vst3.CHUNK || data.len() > 16_000_000 { break false }
+            for i in 0..n.to_u64() { data.push(vst.vst3.peek<u8>(p + i)) }
+        }
+        vst.vst3.Mem.free(p)
+        let cell = cell_of(plugin)
+        if !ok || !((vst.vst3.with_main(cell) { m => m.board.with { b => vst.load_session(m.specs, b, data) } }) ?? false) { return false }
+        moved_all(cell)
+        true
+    } }
+}
+
+/// One of the plugin's own presets, by the key that `k_p_read` gave it.
+@c_fn("vst_k_load_preset") pub fn k_load_preset(plugin: u64, kind: u32, location: u64, key: u64) -> bool {
+    provide { std.Unsafe } { provide { Reach } {
+        let cell = cell_of(plugin)
+        let want = text_at(key)
+        let done = kind == 1 && (vst.vst3.with_main(cell) { m =>
+            let id = clap_id(m.info)
+            let names = m.board.with { b => b.presets() }
+            for i in 0..names.len() { if preset_key(id, names[i]) == want { m.board.with { b => b.load_preset(i) }; return true } }
+            false
+        } ?? false)
+        if !done { return false }
+        moved_all(cell)
+        let loaded = host_function(cell, HOST_PRESETS_AT, 8)
+        if loaded != 0 { Caller.loaded(loaded, host_of(cell), kind, location, key) }
+        true
+    } }
+}

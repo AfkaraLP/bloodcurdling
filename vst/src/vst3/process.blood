@@ -12,34 +12,39 @@ pub fn play(mut a: Audio, d: ProcessData, scratch: u64) -> bool needs { std.Unsa
         let n = std.num.min(frames - offset, a.setup.max_frames)
         let filled = std.hot.try_with_box_mut<Box<vst.Stage>, ()>(a.stage) { b =>
             let s = b.view_of_mut()
-            fill(mut s[0], a, d, offset, n)
+            fill(mut s[0], a, sources(a, d), if d.context != 0 { .Some(transport(d.context, offset, a.setup.rate)) } else { .None }, offset, n)
             cue(mut s[0], mut a, d, Piece { from: offset, frames: n, last: offset + n >= frames }, scratch)
         }
         if filled is .None { return false }
-        if Code.ask(vst.Call.run(a.plugin, a.engine, a.stage, n)) == 0 {
-            // It trapped, and whatever it held is lost with it. Nothing is safe to reuse.
-            a.board.with { b => b.set_fault(std.num.max(Code.trap_code().to_u64(), 1)) }
-            a.engine = 0
-            a.stage = 0
-            say_trap()
-            return false
-        }
+        if !run(mut a, n) { return false }
         let _ = std.hot.try_with_box_mut<Box<vst.Stage>, ()>(a.stage) { b =>
             let s = b.view_of_mut()
-            drain(mut s[0], a, d, offset, n, scratch)
+            settle(mut s[0], a, [channel_at(d.outputs, d.num_outputs, 0, 0), channel_at(d.outputs, d.num_outputs, 0, 1)], d.context != 0, offset, n)
+            send_notes(s[0], a, d, offset, scratch)
         }
         offset += n
         if offset >= frames { break }
     }
+    if d.outputs != 0 && d.num_outputs > 0 { poke<u64>(d.outputs + 8, 0) }
     true
+}
+/// Has the plugin play `n` frames of what is on its stage. False if it trapped.
+pub fn run(mut a: Audio, n: u64) -> bool needs { Code } {
+    if Code.ask(vst.Call.run(a.plugin, a.engine, a.stage, n)) != 0 { return true }
+    // Whatever it held is lost with it. Nothing is safe to reuse.
+    a.board.with { b => b.set_fault(std.num.max(Code.trap_code().to_u64(), 1)) }
+    a.engine = 0
+    a.stage = 0
+    say_trap()
+    false
 }
 
 /// The part of the host's block that is being played.
 @derive(Copy)
-priv struct Piece { from: u64, frames: u64, last: bool }
+pub struct Piece { from: u64, frames: u64, last: bool }
 /// Where in the piece the host's frame `at` is, if it is there. What lies outside of the block belongs to
 /// its nearest end, and an empty block is one piece with everything in it.
-priv fn Piece.place(p: Piece, at: i32) -> Option<u64> {
+pub fn Piece.place(p: Piece, at: i32) -> Option<u64> {
     let frame = std.num.max(at, 0).to_u64()
     if frame < p.from || (!p.last && frame >= p.from + p.frames) { return .None }
     .Some(std.num.min(frame - p.from, p.frames.saturating_sub(1)))
@@ -75,17 +80,21 @@ priv fn spread(buses: u64, count: i32, bus: u64, ch: u64) -> u64 needs { std.Uns
     channel_at(buses, count, bus, if mono { 0 } else { ch })
 }
 
-/// Copies the host's input in.
-priv fn fill(mut s: vst.Stage, a: Audio, d: ProcessData, offset: u64, n: u64) needs { std.Unsafe, Mem } {
-    for ch in 0..a.setup.channels {
-        let from = if a.effect { spread(d.inputs, d.num_inputs, 0, ch) } else { 0 }
-        copy_in(mut s.whole(ch, n), from, offset)
-    }
-    let bus: u64 = if a.effect { 1 } else { 0 }
+/// Where the host's sound is: both sides of the input, and of the sidechain. 0 for what isn't there.
+priv fn sources(a: Audio, d: ProcessData) -> [u64; 4] needs { std.Unsafe } {
+    let side: u64 = if a.effect { 1 } else { 0 }
+    let out: [u64; 4] = [0; 4]
     for ch in 0..2 {
-        copy_in(mut s.whole_side(ch, n), spread(d.inputs, d.num_inputs, bus, ch), offset)
+        if a.effect { out[ch] = spread(d.inputs, d.num_inputs, 0, ch) }
+        out[2 + ch] = spread(d.inputs, d.num_inputs, side, ch)
     }
-    if d.context != 0 { s.set_transport(transport(d.context, offset, a.setup.rate)) }
+    out
+}
+/// Copies in `n` frames of what is at `from`, and what the window changed.
+pub fn fill(mut s: vst.Stage, a: Audio, from: [u64; 4], song: Option<vst.Transport>, offset: u64, n: u64) needs { Mem } {
+    for ch in 0..a.setup.channels { copy_in(mut s.whole(ch, n), from[ch], offset) }
+    for ch in 0..2 { copy_in(mut s.whole_side(ch, n), from[2 + ch], offset) }
+    if song is .Some(t) { s.set_transport(t) }
     a.board.with { b => b.bring_kept(mut s) }
     a.board.with { b => b.depot.bring(mut s) }
     s.watch(a.board.with { b => b.is_watched() })
@@ -103,26 +112,35 @@ priv fn transport(at: u64, offset: u64, rate: f32) -> vst.Transport needs { std.
         t.beats_per_bar = peek<u32>(at + 80)
         t.beat_unit = peek<u32>(at + 84)
     }
-    if t.playing && offset > 0 {
-        t.frame += offset.to_i64()
-        t.beat += offset.to_f64() * t.tempo / (60.0 * rate.to_f64())
+    later(t, offset, rate)
+}
+/// The song `frames` later.
+pub fn later(now: vst.Transport, frames: u64, rate: f32) -> vst.Transport {
+    let t = now
+    if t.playing && frames > 0 {
+        t.frame += frames.to_i64()
+        t.beat += frames.to_f64() * t.tempo / (60.0 * rate.to_f64())
         let bar = t.bar_beats()
         if bar > 0.0 && t.beat >= t.bar + bar { t.bar += ((t.beat - t.bar) / bar).floor() * bar }
     }
     t
 }
 
-/// Queues everything that changes during this piece of the block.
-priv fn cue(mut s: vst.Stage, mut a: Audio, d: ProcessData, piece: Piece, scratch: u64) needs { std.Unsafe, Host } {
+/// Queues what changed outside of the host's block: a session that was loaded, and keys played in the window.
+pub fn cue_news(mut s: vst.Stage, a: Audio) {
     let touched = a.board.with { b => b.take_touch() }
     if touched {
-        for i in 0..a.ids.len() { s.push(0, .Param { index: i, normal: a.board.with { b => b.get(i) } }) }
+        for i in 0..a.ids.len() { s.push(0, .Param { index: i, normal: a.moved(i, a.board.with { b => b.get(i) }) }) }
         s.push(0, .Bypass { on: a.board.with { b => b.bypassed() } })
     }
     loop {
         let .Some(event) = a.board.with { b => b.take_key() } else { break }
         s.push(0, .Event { event })
     }
+}
+/// Queues everything that changes during this piece of the block.
+priv fn cue(mut s: vst.Stage, mut a: Audio, d: ProcessData, piece: Piece, scratch: u64) needs { std.Unsafe, Host } {
+    cue_news(mut s, a)
     if d.params_in != 0 {
         let count = Host.unary(method(d.params_in, 3), d.params_in)
         for q in 0..count {
@@ -143,10 +161,7 @@ priv fn cue(mut s: vst.Stage, mut a: Audio, d: ProcessData, piece: Piece, scratc
             let .Some(event) = note_from(e) else { continue }
             s.push(frame, .Event { event })
             if event is .NoteOn { note, channel, id, .. } {
-                if id >= 0 {
-                    a.named[a.next_name] = Named { id, note, channel }
-                    a.next_name = (a.next_name + 1) % a.named.len()
-                }
+                a.name(id, note, channel)
                 // Some notes start out of tune, by this many cents.
                 let cents = std.f32.from_bits(high(e.a))
                 if cents != 0.0 && cents.is_finite() { s.push(frame, .Event { event: .NoteBend { note, semitones: cents / 100.0, channel, id } }) }
@@ -211,12 +226,8 @@ priv fn bend_from(a: Audio, e: NoteEvent) -> Option<vst.Event> {
     let x = std.f64.from_bits(e.b)
     if low(e.a) != TUNING || id < 0 || !x.is_finite() { return .None }
     let semitones = (240.0 * (x.clamp(0.0, 1.0) - 0.5)).to_f32()
-    // From the newest back: hosts use ids again.
-    for i in 1..=a.named.len() {
-        let n = a.named[(a.next_name + a.named.len() - i) % a.named.len()]
-        if n.id == id { return .Some(.NoteBend { note: n.note, semitones, channel: n.channel, id }) }
-    }
-    .None
+    let .Some(n) = a.find(id) else { return .None }
+    .Some(.NoteBend { note: n.note, semitones, channel: n.channel, id })
 }
 
 priv fn join(lo: u32, hi: u32) -> u64 { lo.to_u64() | (hi.to_u64() << 32) }
@@ -236,19 +247,18 @@ priv fn note_to(frame: u64, e: vst.Event) -> Option<NoteEvent> {
     }
 }
 
-/// Copies the plugin's output out, with its meters and notes.
-priv fn drain(mut s: vst.Stage, a: Audio, d: ProcessData, offset: u64, n: u64, scratch: u64) needs { std.Unsafe, Mem, Host } {
+/// Copies the plugin's sound out to where the host wants each side, and its meters to the board. `song` says
+/// whether the host told where in the song it is.
+pub fn settle(mut s: vst.Stage, a: Audio, to: [u64; 2], song: bool, offset: u64, n: u64) needs { Mem } {
     for ch in 0..a.setup.channels {
-        let to = channel_at(d.outputs, d.num_outputs, 0, ch)
-        if to != 0 { let _ = Mem.save(to + 4 * offset, s.whole(ch, n), bytes_of(4 * n)) }
+        if to[ch] != 0 { let _ = Mem.save(to[ch] + 4 * offset, s.whole(ch, n), bytes_of(4 * n)) }
     }
-    if d.outputs != 0 && d.num_outputs > 0 { poke<u64>(d.outputs + 8, 0) }
     let now = s.transport()
     let (tail, late) = (s.tail().frames(a.setup.rate), s.late())
     let meters = s.meters()
     a.board.with { b =>
         for i in 0..meters.len() { b.set_meter(i, meters[i]) }
-        if d.context != 0 { b.set_transport(now) }
+        if song { b.set_transport(now) }
         b.set_tail(tail)
         b.set_late(late)
         let _ = b.note_meters()
@@ -256,6 +266,8 @@ priv fn drain(mut s: vst.Stage, a: Audio, d: ProcessData, offset: u64, n: u64, s
     }
     a.board.with { b => b.fetch_kept(mut s) }
     a.board.with { b => b.depot.want(s.take_wanted()) }
+}
+priv fn send_notes(s: vst.Stage, a: Audio, d: ProcessData, offset: u64, scratch: u64) needs { std.Unsafe, Host } {
     if a.sends_notes && d.events_out != 0 {
         for sent in s.sent() {
             let .Some(e) = note_to(offset + sent.frame, sent.event) else { continue }
@@ -269,11 +281,11 @@ priv fn drain(mut s: vst.Stage, a: Audio, d: ProcessData, offset: u64, n: u64, s
 /// silent. It runs on the audio thread, so it takes no box.
 pub fn pass_through(cell: u64, d: ProcessData) needs { std.Unsafe, Mem } {
     let effect = peek<u64>(cell + EFFECT_AT) == 1
-    let bytes = bytes_of(4 * d.frames.to_u64())
-    for ch in 0..2 {
-        let to = channel_at(d.outputs, d.num_outputs, 0, ch)
-        let from = if effect { spread(d.inputs, d.num_inputs, 0, ch) } else { 0 }
-        if to == 0 || to == from { continue }
-        let _ = if from == 0 { Mem.memset(to, 0, bytes) } else { Mem.memmove(to, from, bytes) }
-    }
+    for ch in 0..2 { let_through(if effect { spread(d.inputs, d.num_inputs, 0, ch) } else { 0 }, channel_at(d.outputs, d.num_outputs, 0, ch), d.frames.to_u64()) }
+}
+/// Copies one side of the input to the output, or silence if `from` is 0.
+pub fn let_through(from: u64, to: u64, frames: u64) needs { Mem } {
+    if to == 0 || to == from { return }
+    let bytes = bytes_of(4 * frames)
+    let _ = if from == 0 { Mem.memset(to, 0, bytes) } else { Mem.memmove(to, from, bytes) }
 }
