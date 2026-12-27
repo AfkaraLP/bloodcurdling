@@ -176,6 +176,10 @@ class Pane(host.Editor):
             self.host.pump(); self.tick(); self.host.pump()
             for e in self.p.flush() if "flush" in self.p.asked and not self.plays else []: self.log.append(("set", e.id, e.value) if e.type == 5 else ({7: "begin", 8: "end"}[e.type], e.id))
             self.p.asked = [a for a in self.p.asked if a != "flush"]
+    def drag(self, *at, sure=False):
+        """Where a window has its own clock, that may be late, and the end of a drag with it. `sure` if something has to come."""
+        super().drag(*at); end = time.monotonic() + 2
+        while not self.plays and (self.log[-1][0] != "end" if self.log else sure) and time.monotonic() < end: self.beat()
     def close(self):
         self.p.of("gui", 3); assert not self.p.timers, "the timer should be gone"
         for _ in range(5): self.host.pump(); time.sleep(0.02)
@@ -184,13 +188,15 @@ class Pane(host.Editor):
 def spots(e):
     """Where to try a drag, and how far, until something answers."""
     return [(x, y, reach) for step, reach in ((24, 30), (24, 150)) for y in range(20, e.h, step) for x in range(20, e.w, step)]
-def first_spot(v):
-    """A place that answers in the VST3 plugin's window, which is the same one. That one beats when it's told to, and a
-    CLAP plugin's only by its own clock on macOS and Windows, where trying them all takes a minute."""
-    e = host.Editor(v); found = []
+def known_spots(v):
+    """Where the VST3 plugin's window, which is the same one, answers to a drag, and then the first slider or knob, which moves
+    either way. That window beats when it's told to, and a CLAP plugin's only by its own clock on macOS and Windows, where
+    trying every place takes a minute."""
+    e = host.Editor(v); found, until = [], time.monotonic() + 5
     for x, y, reach in spots(e):
-        e.log.clear(); e.drag(x, y, x, y - reach)
-        if any(l[0] == "set" for l in e.log): found = [(x, y, reach)]; break
+        e.log.clear(); e.drag(x, y, x, y - reach); moves = sum(l[0] == "set" for l in e.log)
+        if moves and not found or moves > 2: found.append((x, y, reach))
+        if moves > 2 or found and time.monotonic() > until: break
     e.close(); return found
 
 def apart(a, b): return max(abs(x - y) for c, d in zip(a, b) for x, y in zip(c, d))
@@ -281,7 +287,7 @@ def main():
     modulation(p, tone); notes(p, tone); known = []
     if "--like" in sys.argv:
         v = host.Plugin(sys.argv[sys.argv.index("--like") + 1]); alike(p, v, tone); v.stop()
-        if "--window" in sys.argv: known = first_spot(v)
+        if "--window" in sys.argv: known = known_spots(v)
         v.close()
     assert not p.load(b"nonsense that isn't a session")
     if not p.instrument:
@@ -300,7 +306,7 @@ def main():
     if "--window" in sys.argv:
         p.stop(); e = Pane(p); moves = []
         for x, y, reach in known + spots(e):
-            e.log.clear(); e.drag(x, y, x, y - reach); moves = [l for l in e.log if l[0] == "set"]
+            e.log.clear(); e.drag(x, y, x, y - reach, sure=(x, y, reach) in known[:1]); moves = [l for l in e.log if l[0] == "set"]
             if e.log: assert e.log[0][0] == "begin" and e.log[-1][0] == "end", f"the host should hear where a move begins and ends, and heard {e.log[:4]}"
             if moves: break
         if moves: assert abs(p.get(moves[-1][1]) - moves[-1][2]) < 1e-4, "the host should hear where the parameter is"
@@ -308,8 +314,12 @@ def main():
         if moves:
             p.start(); e.plays, kinds = True, []
             # Any control will do. That one may be at its end by now, or a menu, which only answers where it has an item.
-            for a, b, way in [(x, y, -1), (x, y, 1)] + [(a, b, 1) for b in range(20, e.h, 24) for a in range(20, e.w, 24)]:
-                e.drag(a, b, a, b + 30 * way); p.run([tone, tone]); kinds = [s.type for s in p.sent if s.type in (5, 7, 8)]
+            for a, b, way in [(x, y, -1), (x, y, 1)] + [(a, b, way) for a, b, _ in known[1:] for way in (-1, 1)] + [(a, b, 1) for b in range(20, e.h, 24) for a in range(20, e.w, 24)]:
+                e.drag(a, b, a, b + 30 * way); end = time.monotonic() + 2
+                while True:
+                    p.run([tone, tone]); kinds += [s.type for s in p.sent if s.type in (5, 7, 8)]
+                    if not kinds or kinds[-1] == 8 or time.monotonic() > end: break
+                    e.beat()
                 if kinds: break
             e.plays = False; assert kinds[:1] == [7] and kinds[-1:] == [8], f"edits should come with the sound, and were {kinds}"
             p.stop()
