@@ -22,7 +22,7 @@ usr/lib/libSystem /usr/lib/libSystem.B.dylib
     readlink realloc realpath remainder remainderf rename rint rintf rmdir round roundf scalbn scalbnf sched_yield
     _setjmp setjmp sin __sincos_stret __sincosf_stret sinf sinh sinhf snprintf sqrt sqrtf __stack_chk_fail
     __stack_chk_guard stat strchr strcmp strlen strncmp strrchr strstr strtod strtol strtoul strtoull sysconf sysctl
-    sysctlbyname tan tanf tanh tanhf tgamma tgammaf _tlv_atexit _tlv_bootstrap trunc truncf __ulock_wait
+    sysctlbyname system tan tanf tanh tanhf tgamma tgammaf _tlv_atexit _tlv_bootstrap trunc truncf __ulock_wait
     __ulock_wake unlink _Unwind_Backtrace _Unwind_DeleteException _Unwind_GetIP _Unwind_GetLanguageSpecificData
     _Unwind_GetRegionStart _Unwind_RaiseException _Unwind_Resume _Unwind_SetGR _Unwind_SetIP usleep vsnprintf write
 

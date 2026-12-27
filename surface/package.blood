@@ -7,7 +7,7 @@ Package {
     deps: [Dep { name: "vst", allow_ffi: true }]
     ffi: Ffi {
         symbols: [
-            "surface_*", "memcpy", "calloc", "free", "getenv", "clock_gettime", "opendir", "readdir", "closedir", "@indirect"
+            "surface_*", "memcpy", "calloc", "free", "getenv", "clock_gettime", "opendir", "readdir", "closedir", "mkdir", "fopen", "fread", "fclose", "system", "pthread_create", "pthread_join", "@indirect"
             // X11. libxcb is loaded when a window opens, so building needs no X11 packages and a
             // plugin still loads without them.
             "dlopen", "dlsym"
@@ -15,7 +15,7 @@ Package {
             "RegisterClassExW", "UnregisterClassW", "CreateWindowExW", "DestroyWindow", "DefWindowProcW", "SetWindowLongPtrW", "GetWindowLongPtrW"
             "SetWindowPos", "GetDC", "ReleaseDC", "SetDIBitsToDevice", "ValidateRect", "SetCapture", "ReleaseCapture", "SetFocus", "TrackMouseEvent"
             "ScreenToClient", "LoadCursorW", "GetModuleHandleExW", "FindFirstFileW", "FindNextFileW", "FindClose", "GetLogicalDrives", "GetEnvironmentVariableW"
-            "QueryPerformanceCounter", "QueryPerformanceFrequency"
+            "QueryPerformanceCounter", "QueryPerformanceFrequency", "CreateDirectoryW", "_wfopen", "ShellExecuteW", "CreateThread", "WaitForSingleObject", "CloseHandle"
             // macOS.
             "objc_*", "class_*", "object_*", "sel_registerName", "CFDataCreate", "CFRelease", "CGDataProviderCreateWithCFData", "CGImageCreate"
             "CGColorSpaceCreateDeviceRGB", "NSView", "NSScreen", "NSTrackingArea", "CALayer", "CATransaction", "alloc", "initWithFrame:"
@@ -24,7 +24,7 @@ Package {
             "addTrackingArea:", "locationInWindow", "convertPoint:fromView:", "modifierFlags", "scrollingDeltaY", "hasPreciseScrollingDeltas"
             "characters", "UTF8String", "keyCode", "occlusionState"
         ]
-        windows: Link { libs: ["user32", "gdi32"] }
+        windows: Link { libs: ["user32", "gdi32", "shell32"] }
         macos: Link { frameworks: ["AppKit", "QuartzCore", "CoreGraphics", "CoreFoundation"] }
     }
 }

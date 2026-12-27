@@ -14,6 +14,20 @@ pub extern service System {
     @target(os: "linux", os: "macos") fn readdir(folder: u64) -> u64 = "readdir"
     @target(os: "linux", os: "macos") fn closedir(folder: u64) -> i32 = "closedir"
 
+    @target(os: "linux", os: "macos") fn mkdir(@ptr path: [u8], mode: u32) -> i32 = "mkdir"
+    @target(os: "linux", os: "macos") fn run(@ptr command: [u8]) -> i32 = "system"
+    @target(os: "linux", os: "macos") fn open(@ptr path: [u8], how: std.ffi.CStr) -> u64 = "fopen"
+    @target(os: "windows") fn win_open(@ptr path: [u16], @ptr how: [u16]) -> u64 = "_wfopen"
+    fn read_some(@ptr mut to: [u8], size: std.ffi.CSize, count: std.ffi.CSize, file: u64) -> std.ffi.CSize = "fread"
+    fn close(file: u64) -> i32 = "fclose"
+
+    @c_symbol("surface_search") fn search_entry() -> std.ffi.CFn<fn(u64) -> u64>
+    @target(os: "linux", os: "macos") fn create_thread(mut out: u64, how: u64, entry: u64, arg: u64) -> i32 = "pthread_create"
+    @target(os: "linux", os: "macos") fn join_thread(thread: u64, out: u64) -> i32 = "pthread_join"
+    @target(os: "windows") fn win_create_thread(how: u64, stack: u64, entry: u64, arg: u64, flags: u32, id: u64) -> u64 = "CreateThread"
+    @target(os: "windows") fn win_wait(thread: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    @target(os: "windows") fn win_close_handle(handle: u64) -> i32 = "CloseHandle"
+
     @target(os: "linux", os: "macos") fn time(which: i32, mut out: Moment) -> i32 = "clock_gettime"
     @target(os: "windows") fn win_time(mut ticks: i64) -> i32 = "QueryPerformanceCounter"
     @target(os: "windows") fn win_time_rate(mut ticks: i64) -> i32 = "QueryPerformanceFrequency"
@@ -65,6 +79,8 @@ pub extern service System {
     @target(os: "windows") fn win_find_next(search: u64, @ptr mut found: [u16]) -> i32 = "FindNextFileW"
     @target(os: "windows") fn win_find_close(search: u64) -> i32 = "FindClose"
     @target(os: "windows") fn win_drives() -> u32 = "GetLogicalDrives"
+    @target(os: "windows") fn win_make_folder(@ptr path: [u16], rights: u64) -> i32 = "CreateDirectoryW"
+    @target(os: "windows") fn win_show(window: u64, @ptr verb: [u16], @ptr what: [u16], more: u64, folder: u64, how: i32) -> u64 = "ShellExecuteW"
     @target(os: "windows") fn win_getenv(@ptr name: [u16], @ptr mut out: [u16], room: u32) -> u32 = "GetEnvironmentVariableW"
 
     // macOS: the class of our view, made while running, as Blood has no way to declare one.

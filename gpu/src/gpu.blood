@@ -38,7 +38,7 @@ priv fn on<P: panel.Panel + std.Storable>(view: u64, step: Step) needs { Wgpu, s
         .Resize { width, height } => { slot[0].inner.surface.resize(width, height); slot[0].tick() }
         .Close => {
             if std.mem.replace(mut slot[0].renderer, .None) is .Some(r) { r.close() }
-            slot[0].inner.surface.close()
+            slot[0].inner.close()
         }
     }
     std.hot.box_put<Box<Window<P>>>(view, move boxed)

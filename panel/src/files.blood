@@ -139,7 +139,28 @@ pub fn Ui.draw_browser(mut ui: Ui) {
     ui.browser = .Some(move b)
 }
 
+/// What a window is to do for a panel: to read the files with this ending in a folder, or to show it to the user.
+pub struct Errand { pub folder: str, pub ending: Option<str> }
+/// A longer file is left out.
+priv const LONGEST_FILE: u64 = 65_536
+
+/// Reads the files in `folder` whose names have this `ending`, such as presets that people made. That happens
+/// on a thread of its own, and [[Ui.take_files]] has them in a later drawing. `folder` is in `surface.data_folder()`, where programs keep what is the user's.
+///
+/// ```blood
+/// if ui.clicked("again", r) { ui.find_files("my-synth/presets", ".patch") }
+/// if ui.take_files() is .Some(files) { face.names = [f.name.clone() for f in files] }
+/// ```
+pub fn Ui.find_files(mut ui: Ui, folder: str, ending: str) { ui.errands.push(Errand { folder: folder.clone(), ending: .Some(ending.clone()) }) }
+/// The files, sorted by name, once after they were read.
+pub fn Ui.take_files(mut ui: Ui) -> Option<Vec<surface.File>> { std.mem.take(mut ui.files) }
+/// Opens such a folder in the system's file manager, and makes it if there is none.
+pub fn Ui.show_folder(mut ui: Ui, folder: str) { ui.errands.push(Errand { folder: folder.clone(), ending: .None }) }
+
 // What a window tells it, and asks.
+
+pub fn Ui.take_errands(mut ui: Ui) -> Vec<Errand> { std.mem.take(mut ui.errands) }
+pub fn Ui.sync_files(mut ui: Ui, files: Vec<surface.File>) { ui.files = .Some([surface.File { name: f.name.clone(), bytes: f.bytes.clone() } for f in files]) }
 
 pub fn Ui.sync_sounds(mut ui: Ui, count: u64) { while ui.slots.len() < count { ui.slots.push(Slot { path: "", state: .None, picture: [] }) } }
 pub fn Ui.sync_sound(mut ui: Ui, slot: u64, path: str, state: vst.FileState, picture: Vec<f32>) requires slot < ui.slots.len() {

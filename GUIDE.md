@@ -93,6 +93,8 @@ fn presets() -> Vec<vst.Preset> {
 
 The compiler refuses a misspelled name or a value out of range. `keeps: [..]` sets what [isn't a parameter](#what-isnt-a-parameter). A preset without it brings that back to how it was at first.
 
+Presets that people keep as files are up to the panel. `ui.find_files("my-synth/presets", ".patch")` reads a folder below the one for the user's data on a thread of its own, `ui.take_files()` has the files in a later drawing, `ui.presets_and(rect, names)` lists them after the plugin's own and says which was picked, and `ui.show_folder("my-synth/presets")` opens the folder.
+
 ### Notes, sidechain, meters, tempo
 
 - `role: .Instrument` in `Info`, or `takes_notes: true` for an effect. `vst.Voices` handles polyphony, the pedal, stealing, and mono with legato (`limit(1)`): implement `vst.Voice`, as `new my_synth instrument` shows. An instrument's block starts out silent, so add to it with `io.add`, or return early.
