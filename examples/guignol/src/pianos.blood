@@ -1,10 +1,10 @@
-/// Seven pianos, as the numbers that set them apart. The eighth is up to whoever plays it (own.blood).
+/// Eight pianos, as the numbers that set them apart. One more is up to whoever plays it (own.blood).
 namespace guignol
 
 @derive(Copy, Eq, vst.Choice)
-pub enum Piano { Leviathan, Countess, Widow, Shroud, Revenant, Rattlebones, Moth, Creature }
+pub enum Piano { Leviathan, Countess, Widow, Shroud, Revenant, Rattlebones, Moth, Creature, Changeling }
 
-/// What a piano is built like. The first one was measured against recordings of a real grand, the last one against a felted upright, and the others are changes to the first.
+/// What a piano is built like. The first one was measured against recordings of a real grand, Moth against a felted upright, Changeling against a small grand (changeling.blood), and the others are changes to the first.
 @derive(Copy)
 pub struct Build {
     /// The longest string in metres, and how stiff its wire is for its length.
@@ -30,13 +30,15 @@ pub struct Build {
     /// How far the keys are spread from left to right.
     pub wide: f32
     pub level: f32
+    /// Whether it's the copy, with what was measured key by key.
+    pub copied: bool
 }
 
 pub fn Piano.build(p: Piano) -> Build {
     let grand = Build {
         long: 1.95, stiff: 1.0, top: 0.0, body: 0.0, boom: 1.0
         hard: 0.0, bite: 0.0, weight: 1.0, speed: 1.0, strike: 1.0, drain: 1.0, ring: 1.0
-        low: 52.0, wood: 1.0, tilt: 0.0, honk: 1000.0, honk_db: 0.0, sour: 1.0, worn: 0.25, damp: 1.0, knock: 1.0, iron: 1.0, shifts: true, wide: 0.42, level: 0.0
+        low: 52.0, wood: 1.0, tilt: 0.0, honk: 1000.0, honk_db: 0.0, sour: 1.0, worn: 0.25, damp: 1.0, knock: 1.0, iron: 1.0, shifts: true, wide: 0.42, level: 0.0, copied: false
     }
     match p {
         .Leviathan | .Creature => grand
@@ -47,7 +49,11 @@ pub fn Piano.build(p: Piano) -> Build {
         .Rattlebones => Build { long: 1.12, stiff: 2.6, hard: 4.6, bite: -0.25, weight: 0.8, strike: 0.9, drain: 1.6, ring: 0.33, low: 98.0, wood: 1.2, tilt: 1.4, honk: 1250.0, honk_db: 4.0, sour: 7.5, worn: 1.0, damp: 0.55, knock: 1.9, iron: 0.8, shifts: false, wide: 0.24, level: 3.0, ..grand }
         .Moth => Build {
             long: 1.28, stiff: 1.37, hard: -2.52, top: 3.08, bite: -0.30, weight: 1.37, speed: 0.8, strike: 0.97, drain: 0.36, ring: 0.66, low: 49.0, body: 4.9, boom: 0.17, wood: 0.88, tilt: -4.27, honk: 317.0, honk_db: -7.3
-            sour: 1.40, worn: 0.5, damp: 0.7, knock: 0.72, iron: 0.1, shifts: false, wide: 0.51, level: -2.5
+            sour: 1.40, worn: 0.5, damp: 0.7, knock: 0.72, iron: 0.1, shifts: false, wide: 0.51, level: -2.5, copied: false
+        }
+        .Changeling => Build {
+            long: 1.05, stiff: 1.0, hard: 0.61, top: 1.2, bite: 0.25, weight: 0.89, speed: 1.036, strike: 1.008, drain: 1.0, ring: 1.0, low: 62.5, body: 8.0, boom: 1.0, wood: 1.0, tilt: -1.09, honk: 250.0, honk_db: 9.6
+            sour: 0.0, worn: 0.25, damp: 3.1, knock: 0.3, iron: 0.4, shifts: true, wide: 0.30, level: -5.0, copied: true
         }
     }
 }
@@ -62,6 +68,7 @@ pub fn Piano.about(p: Piano) -> (str, str) {
         .Revenant => ("REVENANT", "leather hammers and a frame of wood, Vienna, 1805")
         .Rattlebones => ("RATTLEBONES", "a saloon upright with a tack in every hammer")
         .Moth => ("MOTH", "an upright gone soft with felt, close enough to breathe on")
+        .Changeling => ("CHANGELING", "a baby grand, and the copy left in its place")
         .Creature => ("CREATURE", "sewn together from parts of the others, by you")
     }
 }

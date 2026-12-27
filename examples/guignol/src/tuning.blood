@@ -36,21 +36,21 @@ priv const PI: f64 = 3.141_592_653_589_793
 priv const TAU: f64 = 6.283_185_307_179_586
 
 @derive(Copy)
-priv struct Complex { re: f64, im: f64 }
-priv fn c(re: f64, im: f64) -> Complex { Complex { re, im } }
-@inline priv fn Complex.plus(a: Complex, b: Complex) -> Complex { c(a.re + b.re, a.im + b.im) }
+pub struct Complex { pub re: f64, pub im: f64 }
+pub fn c(re: f64, im: f64) -> Complex { Complex { re, im } }
+@inline pub fn Complex.plus(a: Complex, b: Complex) -> Complex { c(a.re + b.re, a.im + b.im) }
 @inline priv fn Complex.less(a: Complex, b: Complex) -> Complex { c(a.re - b.re, a.im - b.im) }
-@inline priv fn Complex.times(a: Complex, b: Complex) -> Complex { c(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re) }
-@inline priv fn Complex.over(a: Complex, b: Complex) -> Complex {
+@inline pub fn Complex.times(a: Complex, b: Complex) -> Complex { c(a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re) }
+@inline pub fn Complex.over(a: Complex, b: Complex) -> Complex {
     let d = b.re * b.re + b.im * b.im + 1.0e-300
     c((a.re * b.re + a.im * b.im) / d, (a.im * b.re - a.re * b.im) / d)
 }
-@inline priv fn Complex.by(a: Complex, k: f64) -> Complex { c(a.re * k, a.im * k) }
+@inline pub fn Complex.by(a: Complex, k: f64) -> Complex { c(a.re * k, a.im * k) }
 
 /// How stiff the wire is: overtone `n` is higher by the root of `1 + n² stiffness`.
 pub fn stiffness(b: Build, note: f32, amount: f32) -> f32 {
     let wire = 3.0e-4 * (0.0876 * (note - 60.0)).exp() + 2.2e-4 * (-0.1 * (note - 21.0)).exp()
-    wire * b.stiff * dsp.exp2((amount - 0.5) * 5.0)
+    wire * b.stiff * (if b.copied { copied_stiffness(note) } else { 1.0 }) * dsp.exp2((amount - 0.5) * 5.0)
 }
 /// How long the string is, in metres.
 pub fn length(b: Build, note: f32) -> f32 {
@@ -73,19 +73,21 @@ priv struct Wire { hz: f64, stiff: f64, long: f64, mass: f64, tight: f64, strike
 pub fn frequency(p: Params, b: Build, note: u64) -> f32 {
     let tune: f32 = p.tune
     let spread: f32 = p.stretch
-    tune * dsp.exp2((note.to_f32() - 69.0) / 12.0 + (stretch(b, note, p.stiffness) * spread + p.temper.cents(note)) / 1200.0)
+    // The copy is tuned as the real one is, and only what is changed about it is worked out.
+    let cents = if b.copied { copied_cents(note) - stretch(b, note, 0.5) } else { 0.0 }
+    tune * dsp.exp2((note.to_f32() - 69.0) / 12.0 + (stretch(b, note, p.stiffness) * spread + cents + p.temper.cents(note)) / 1200.0)
 }
 /// How much of 60 dB the wire on its own loses each second. In the short strings at the top, that's more.
 priv fn own_loss(b: Build, p: Params, note: f32, hz: f64) -> f64 {
     let (k, high) = (hz.to_f32() / 1000.0, (note - 60.0).max(0.0) / 24.0)
-    ((0.020 + 0.004 * k.sqrt() + 0.0135 * k) * (1.0 + 1.1 * high * high) / (b.ring * dsp.exp2((p.sustain - 0.5) * 3.0))).to_f64()
+    ((0.020 + 0.004 * k.sqrt() + 0.0135 * k + 0.010 * k * k) * (1.0 + 1.1 * high * high) / (b.ring * dsp.exp2((p.sustain - 0.5) * 3.0))).to_f64()
 }
 /// The same for what the bridge takes. The board gives way more easily at some pitches than at others.
 priv fn bridge_loss(b: Build, p: Params, note: f32, hz: f64) -> f64 {
     let place = dsp.log2(hz.to_f32()) * 9.0
     let k = place.to_u64()
     let uneven = dsp.mix(chance(k, 71), chance(k + 1, 71), place - k.to_f32())
-    (across(note, [0.020, 0.018, 0.045, 0.15, 0.30, 0.50, 0.70, 1.50, 3.20]) * b.drain * (1.0 + 0.00012 * hz.to_f32()) * dsp.exp2(uneven * 0.8 - (p.sustain - 0.5) * 2.0)).to_f64()
+    (across(note, [0.020, 0.018, 0.045, 0.15, 0.30, 0.50, 0.70, 1.50, 3.20]) * b.drain * (1.0 + 0.00012 * hz.to_f32()) * dsp.exp2(uneven * 0.5 - (p.sustain - 0.5) * 2.0)).to_f64()
 }
 
 /// One way to move, ready to be written into a lane.
@@ -155,20 +157,25 @@ priv fn string_up(mut t: Vec<f32>, p: Params, b: Build, key: u64, rate: f64) {
     let strike = ((0.12 - 0.055 * ((n0 - 72.0) / 36.0).max(0.0)) * b.strike * dsp.exp2((p.strike - 0.5) * 2.4)).to_f64()
     let worn = b.worn + p.age * 1.6
     // Voicing: no two hammers are alike.
-    let loud = dsp.gain(across(n0, [-5.0, -2.5, 1.0, 2.5, 5.0, 4.6, 3.0, 4.0, -7.0]) + worn * 1.4 * chance(key, 5))
+    let loud = dsp.gain(across(n0, [-5.0, -2.5, 1.0, 2.5, 5.0, 4.6, 3.0, 4.0, -7.0]) + (if b.copied { copied_voice(n0) } else { worn * 1.4 * chance(key, 5) }))
     let (left, right) = dsp.pan((n0 - 64.5) / 43.5 * b.wide)
 
     // In cents. A sour piano is one whose strings slipped, some more than others.
     // A tuner listens to how fast they beat, so where that's quicker they end up closer.
     let near = 1.0 / (1.0 + 0.5 * (hz.to_f32() / 262.0 - 1.0).max(0.0))
-    let sour = 0.12 + (b.sour.min(1.0) * near + (b.sour - 1.0).max(0.0) + 26.0 * p.unison * p.unison) * (1.0 + 0.6 * worn * chance(key, 11)) + p.age * 3.0 * chance(key, 12).abs()
-    let drift = (worn * 2.2 * chance(key, 13) + p.age * 14.0 * chance(key, 14) * chance(key, 15)).to_f64()
+    let sour = (if b.copied { 0.0 } else { 0.12 }) + (b.sour.min(1.0) * near + (b.sour - 1.0).max(0.0) + 26.0 * p.unison * p.unison) * (1.0 + 0.6 * worn * chance(key, 11)) + p.age * 3.0 * chance(key, 12).abs()
+    let drift = ((if b.copied { 0.0 } else { worn * 2.2 * chance(key, 13) }) + p.age * 14.0 * chance(key, 14) * chance(key, 15)).to_f64()
     let hz = hz * (drift / 1200.0 * 0.693_147).exp() / (1.0 + stiff).sqrt()
     let off = [0.0f64; 3]
     for i in 0..3 { off[i] = (sour * ([-0.9f32, 0.15, 0.8][i] + 0.35 * chance(key, 20 + i))).to_f64() }
     // A single string swings to the side as well, which the bridge hardly feels.
     let pull: [f64; 3] = if count == 1 { [1.0, 0.24, 0.0] } else { [1.0, 1.0, 1.0] }
     let struck: [f64; 3] = if count == 1 { [1.0, 0.30, 0.0] } else { [1.0 + 0.28 * chance(key, 31).to_f64(), 1.0 + 0.28 * chance(key, 32).to_f64(), 1.0 + 0.28 * chance(key, 33).to_f64()] }
+    if b.copied {
+        let (apart, hit) = copied_strings(note)
+        for i in 0..3 { off[i] += apart[i] }
+        if count == 3 { struck = hit }
+    }
     let soft: [f64; 3] = if count == 1 { [1.0, 0.45, 0.0] } else if !b.shifts { struck } else if count == 2 { [1.0, 0.30, 0.0] } else { [0.08, 1.0, 0.95] }
     let ways = std.num.max(count, 2)
 
@@ -182,9 +189,10 @@ priv fn string_up(mut t: Vec<f32>, p: Params, b: Build, key: u64, rate: f64) {
         let shape = (k * PI * strike).sin()
         let into = shape / (mass * TAU * f * rate)
         // What it pulls at the bridge with. The hammer is at the other end, so every other overtone gets there upside down.
-        let out = tight * k * PI / long * (if n % 2 == 0 { 1.0 } else { -1.0 }) * loud.to_f64()
+        let (louder, by_wire, by_bridge) = if b.copied { copied_overtone(note, n) } else { (0.0f32, 1.0f32, 1.0f32) }
+        let out = tight * k * PI / long * (if n % 2 == 0 { 1.0 } else { -1.0 }) * (loud * dsp.gain(louder)).to_f64()
         let (l, r) = (out * (left * dsp.gain(2.0 * chance(key * 200 + n, 41))).to_f64(), out * (right * dsp.gain(2.0 * chance(key * 200 + n, 42))).to_f64())
-        let (own, bridge) = (6.91 * own_loss(b, p, n0, f), 6.91 * bridge_loss(b, p, n0, f))
+        let (own, bridge) = (6.91 * by_wire.to_f64() * own_loss(b, p, n0, f), 6.91 * by_bridge.to_f64() * bridge_loss(b, p, n0, f))
         // The dampers touch the string in one place, and an overtone that stands still there gets away.
         let node = (k * PI * 0.135).sin()
         let damps = damper * (0.22 + 1.3 * node * node) * (1.0 + 0.012 * k) / rate
@@ -223,6 +231,8 @@ priv fn string_up(mut t: Vec<f32>, p: Params, b: Build, key: u64, rate: f64) {
 
     // Along the wire sound is some ten times as fast. It's driven by how much the string is stretched, the square of how it swings.
     let wound = across(n0, [0.42, 0.55, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]).to_f64()
+    // Only the wound strings at the bottom are heavy enough to be heard that way.
+    let metal = across(n0, [1.0, 0.8, 0.35, 0.12, 0.03, 0.0, 0.0, 0.0, 0.0]).to_f64()
     for j in 0..8 {
         let k = (j + 1).to_f64()
         let f = 2550.0 / long * wound * k * (1.0 + 0.011 * chance(key, 60 + j).to_f64())
@@ -230,8 +240,9 @@ priv fn string_up(mut t: Vec<f32>, p: Params, b: Build, key: u64, rate: f64) {
         put(mut t, row, at, LEFT, left.to_f64())
         put(mut t, row, at, RIGHT, right.to_f64())
         if f > rate * 0.4 { continue }
-        turns(mut t, row, at, turn, (-6.91 / (0.30 / k.sqrt()) / rate).exp())
-        put(mut t, row, at, READ, turn * turn / k * (if j % 2 == 0 { 1.0 } else { -1.0 }))
+        // It's gone at once. If it rang for longer, any overtone that comes near it would turn into a whistle of its own.
+        turns(mut t, row, at, turn, (-6.91 / (0.09 / k.sqrt()) / rate).exp())
+        put(mut t, row, at, READ, turn * turn / k * metal * (if j % 2 == 0 { 1.0 } else { -1.0 }))
     }
     // What it catches from the others, with its strings all moving as one.
     for j in 0..(if n0 < 60.0 { 16u64 } else { 8 }) {

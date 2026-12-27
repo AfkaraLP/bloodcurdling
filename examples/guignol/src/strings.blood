@@ -28,8 +28,8 @@ priv struct Hammer {
     firm: f32, bite: f32, light: f32
     /// How far a push of one moves the string and the hammer apart within a frame.
     gives: f32
-    /// How much of the blow goes straight into the wood.
-    knock: f32
+    /// How much of the blow goes straight into the wood, and how much more of what is quick about it. `slow` is the rest, which follows the blow by `lag` a frame.
+    knock: f32, crack: f32, slow: f32, lag: f32
     age: u64
 }
 
@@ -63,14 +63,17 @@ pub fn Key.new() -> Key {
     let silent = Modes { y: zero, v: zero, pull: zero, keep: zero, left: zero, right: zero }
     Key {
         modes: Vec.filled(OWN, silent), contact: Vec.filled(OWN, Contact { read: zero, hit: zero, push: zero, damp: zero, pull: zero, keep: zero }), live: 0
-        hammer: Hammer { on: false, at: 0.0, speed: 0.0, firm: 0.0, bite: 2.0, light: 0.0, gives: 0.0, knock: 0.0, age: 0 }
+        hammer: Hammer { on: false, at: 0.0, speed: 0.0, firm: 0.0, bite: 2.0, light: 0.0, gives: 0.0, knock: 0.0, crack: 0.0, slow: 0.0, lag: 1.0, age: 0 }
         iron: silent, stretch: zero, is_low: false, is_loud: false, from: 0, felt: 1.0, is_down: false, is_held: false, swing: 0.0, pan: (0.7, 0.7)
     }
 }
 
+/// What is quicker than this, in Hz, is the crack of a blow and not its thud.
+priv const CRACK: f32 = 1500.0
+
 /// How a key is struck.
 @derive(Copy)
-pub struct Blow { pub speed: f32, pub firm: f32, pub bite: f32, pub weight: f32, pub soft: f32, pub knock: f32, pub iron: f32 }
+pub struct Blow { pub speed: f32, pub firm: f32, pub bite: f32, pub weight: f32, pub soft: f32, pub knock: f32, pub crack: f32, pub iron: f32 }
 
 /// A hammer sets out for the strings of key number `key`.
 pub fn Key.strike(mut k: Key, key: u64, table: [f32], from: u64, blow: Blow, rate: f32) {
@@ -103,7 +106,7 @@ pub fn Key.strike(mut k: Key, key: u64, table: [f32], from: u64, blow: Blow, rat
         k.from = from
     }
     k.stretch = group(table, row, IRON, READ) * blow.iron
-    k.is_low = blow.iron > 0.0 && key < 52
+    k.is_low = blow.iron > 0.0 && key < 40
     // A key lifts its damper before the hammer gets anywhere.
     k.felt = 0.0
     k.is_loud = k.is_low
@@ -112,7 +115,7 @@ pub fn Key.strike(mut k: Key, key: u64, table: [f32], from: u64, blow: Blow, rat
     let gives = dsp.mix(table[row + 1], table[row + 2], blow.soft)
     // The string may be anywhere right now, and the hammer meets it there.
     let there = k.place()
-    k.hammer = Hammer { on: true, at: there, speed: blow.speed / rate, firm: blow.firm, bite: blow.bite, light, gives: gives + light, knock: blow.knock, age: 0 }
+    k.hammer = Hammer { on: true, at: there, speed: blow.speed / rate, firm: blow.firm, bite: blow.bite, light, gives: gives + light, knock: blow.knock, crack: blow.crack, slow: 0.0, lag: 1.0 - dsp.keep_for(rate, 1.0 / (std.f32.TAU * CRACK)), age: 0 }
     k.live = groups
 }
 /// Where the string is under the hammer.
@@ -263,7 +266,8 @@ priv fn Key.touched(mut k: Key, mut out: Bus, i: u64) {
         l = k.modes[g].y.fma(k.modes[g].left, l)
         r = k.modes[g].y.fma(k.modes[g].right, r)
     }
-    let thud = force * h.knock
+    h.slow += (force - h.slow) * h.lag
+    let thud = force * h.knock + (force - h.slow) * h.crack
     out.left[i] = l + thud * k.pan.0
     out.right[i] = r + thud * k.pan.1
     k.hammer = h

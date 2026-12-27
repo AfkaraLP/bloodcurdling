@@ -54,6 +54,7 @@ pub fn Piano.edge(p: Piano, x: f32) -> f32 {
     let at: [(f32, f32); 11] = match p {
         .Countess => [(36.0, 96.0), (190.0, 84.0), (300.0, 88.0), (390.0, 112.0), (480.0, 146.0), (570.0, 176.0), (670.0, 198.0), (780.0, 214.0), (900.0, 228.0), (1020.0, 240.0), (1124.0, 248.0)]
         .Revenant => [(36.0, 88.0), (210.0, 88.0), (222.0, 90.0), (300.0, 116.0), (400.0, 146.0), (500.0, 172.0), (610.0, 196.0), (730.0, 217.0), (860.0, 235.0), (1000.0, 249.0), (1124.0, 257.0)]
+        .Changeling => [(36.0, 112.0), (190.0, 98.0), (300.0, 102.0), (390.0, 126.0), (480.0, 158.0), (570.0, 186.0), (670.0, 206.0), (780.0, 221.0), (900.0, 234.0), (1020.0, 245.0), (1124.0, 252.0)]
         _ => [(36.0, 30.0), (240.0, 30.0), (330.0, 42.0), (420.0, 72.0), (500.0, 108.0), (590.0, 142.0), (690.0, 170.0), (800.0, 194.0), (910.0, 214.0), (1020.0, 230.0), (1124.0, 240.0)]
     }
     for i in 1..11 {
@@ -154,6 +155,7 @@ pub fn Piano.finish(p: Piano) -> Finish {
         .Revenant => Finish { dark: 0x6A_3012, light: 0xC8_7A36, figure: 0.55, gloss: 0.5, frame: 0xA8_6A34, board: 0xD8_A868, long: 0x1E_1A18, short: 0xF0_E4CC, ink: 0xFF_E2A8, felt: 0x20_4A34 }
         .Rattlebones => Finish { dark: 0x4A_2A10, light: 0x9C_6A2C, figure: 0.4, gloss: 0.25, frame: 0x3A_3634, board: 0xA8_7840, long: 0xE0_CC9C, short: 0x2A_201A, ink: 0xF6_D890, felt: 0xB0_2A14 }
         .Moth => Finish { dark: 0x38_302A, light: 0x86_7666, figure: 0.6, gloss: 0.18, frame: 0x7A_6C58, board: 0xB4_9874, long: 0xF2_EADA, short: 0x3A_302A, ink: 0xF4_E2C0, felt: 0xB8_A284 }
+        .Changeling => Finish { dark: 0x0C_0A0C, light: 0x24_2022, figure: 0.0, gloss: 0.9, frame: 0xD8_A850, board: 0xD2_9A58, long: 0xFA_F6EE, short: 0x16_1416, ink: 0xF0_D8A0, felt: 0xF0_ECE4 }
         .Creature => Finish { dark: 0x16_2418, light: 0x4C_6A46, figure: 0.8, gloss: 0.35, frame: 0x86_8A74, board: 0x9A_8858, long: 0xDC_DEC4, short: 0x2A_1822, ink: 0xC4_E890, felt: 0x7A_1A2C }
     }
 }
@@ -458,7 +460,7 @@ pub fn knob_at(i: u64) -> panel.Point {
     let (col, row) = if i < 6 { (i % 3, i / 3) } else if i < 14 { (3 + (i - 6) % 4, (i - 6) / 4) } else { (7 + (i - 14) % 5, (i - 14) / 5) }
     at(r.x + 60.0 + 92.0 * col.to_f32(), r.y + 86.0 + 90.0 * row.to_f32())
 }
-pub fn part_from(i: u64) -> panel.Rect { let r = bench(); panel.rect(r.x + 178.0 + 88.0 * i.to_f32(), r.y + 6.0, 88.0, 20.0) }
+pub fn part_from(i: u64) -> panel.Rect { let r = bench(); panel.rect(r.x + 178.0 + 77.0 * i.to_f32(), r.y + 6.0, 77.0, 20.0) }
 /// Leads from the workshop to the other controls and back.
 pub fn door() -> panel.Rect { let r = bench(); panel.rect(r.x + r.width - 160.0, r.y + 6.0, 148.0, 20.0) }
 

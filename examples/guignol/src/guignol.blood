@@ -1,4 +1,4 @@
-/// Grand Guignol: seven pianos made of nothing but physics and one to build yourself, with hammers, strings, dampers, pedals, a soundboard and a room.
+/// Grand Guignol: eight pianos made of nothing but physics and one to build yourself, with hammers, strings, dampers, pedals, a soundboard and a room.
 ///
 /// keys and pedals -> hammers and strings (strings.blood, tuned in tuning.blood, built in pianos.blood and own.blood) -> strings that nobody
 /// struck, ringing along -> the noises of the action (room.blood) -> soundboard, lid and microphones (board.blood) -> a room.
@@ -146,7 +146,9 @@ priv fn Guignol.press(mut plugin: Guignol, note: u8, velocity: f32, table: [f32]
     let weight = 0.006_57 * (-0.275 * t).exp() * b.weight
     let iron = p.iron * p.iron * 4.0 * b.iron * IRON_LEVEL
     plugin.keys[key].is_down = true
-    plugin.keys[key].strike(key, table, plugin.strung, Blow { speed, firm: firm * 1.442_695, bite, weight, soft, knock: KNOCK * across(n, [1.0, 1.0, 1.0, 1.0, 1.0, 1.2, 1.4, 1.1, 0.8]) * b.knock.min(2.0) * (0.3 + 2.0 * p.action), iron }, rate)
+    let (thud, crack) = if b.copied { copied_knock(n) } else { (b.knock.min(2.0), 0.0f32) }
+    let wood = KNOCK * across(n, [1.0, 1.0, 1.0, 1.0, 1.0, 1.2, 1.4, 1.1, 0.8]) * (0.3 + 2.0 * p.action)
+    plugin.keys[key].strike(key, table, plugin.strung, Blow { speed, firm: firm * 1.442_695, bite, weight, soft, knock: wood * thud, crack: wood * crack, iron }, rate)
     plugin.noises.make(.KeyDown, (n - 64.5) / 43.5, CLATTER * b.knock * p.action * p.action * 4.0 * (0.12 + 0.88 * velocity * velocity))
     plugin.quiet = 0
 }
@@ -342,6 +344,7 @@ impl vst.Plugin<Params> for Guignol {
             vst.Preset { name: "Whispered", set: ["Piano=Shroud", "Action=48 %", "Pedal Noise=50 %", "Mic Distance=0 %", "Room=10 %", "Room Size=35 %", "Level=-1 dB"] }
             vst.Preset { name: "Small Hours", set: ["Piano=Shroud", "Room=36 %", "Room Size=80 %", "Sympathy=70 %", "Sustain=65 %", "Dynamics=35 %"] }
             vst.Preset { name: "Moth", set: ["Piano=Moth", "Mic Distance=5 %", "Width=140 %", "Action=26 %", "Pedal Noise=45 %"] }
+            vst.Preset { name: "Changeling", set: ["Piano=Changeling", "Lid=Half Open", "Mic Distance=40 %", "Room=28 %", "Room Size=40 %", "Action=20 %", "Sympathy=44 %"] }
             vst.Preset { name: "Vienna, 1805", set: ["Piano=Revenant", "Temper=Werckmeister", "Tune=430 Hz", "Stretch=60 %", "Room=20 %", "Room Size=50 %"] }
             vst.Preset { name: "Last Call", set: ["Piano=Rattlebones", "Room=14 %", "Room Size=25 %", "Lid=Closed", "Action=45 %", "Level=-2.5 dB"] }
             vst.Preset { name: "Danse Macabre", set: ["Piano=Rattlebones", "Detune=30 %", "Hammers=70 %", "Room=30 %", "Room Size=65 %", "Sympathy=60 %", "Level=-1 dB"] }

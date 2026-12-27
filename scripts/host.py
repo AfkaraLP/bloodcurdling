@@ -342,7 +342,9 @@ class Editor:
     def drag(self, x0, y0, x1, y1, steps=5):
         self.host.mouse("down", x0, y0); self.beat()
         for i in range(1, steps + 1): self.host.mouse("move", x0 + (x1 - x0) * i // steps, y0 + (y1 - y0) * i // steps); self.beat()
-        self.host.mouse("up", x1, y1); self.beat(2)
+        self.host.mouse("up", x1, y1); self.beat(2); end = time.monotonic() + 2
+        # A window that is busy drawing may hear of the end a little later.
+        while self.log and self.log[-1][0] != "end" and time.monotonic() < end: self.beat()
     def click(self, x, y): self.host.mouse("down", x, y); self.beat(); self.host.mouse("up", x, y); self.beat(2)
     def write(self, text):
         for letter in text + "\r": self.host.key(letter); self.beat()

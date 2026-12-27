@@ -76,7 +76,7 @@ pub fn Own.build(o: Own) -> Build {
         long: o.long, stiff: o.stiff, sour: o.sour, worn: o.worn, drain: o.drain, ring: o.ring
         damp: o.damp, iron: o.iron, low: o.low, wood: o.wood, tilt: o.tilt, honk: o.honk
         honk_db: o.honk_db, body: o.body, boom: o.boom, knock: o.knock, wide: o.wide, level: o.level
-        shifts: o.shifts
+        shifts: o.shifts, copied: false
     }
 }
 /// Whether the strings have to be worked out again, or the soundboard. The hammers are taken as they are with every stroke.

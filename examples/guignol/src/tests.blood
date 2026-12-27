@@ -34,7 +34,7 @@ priv fn tone(xs: [f32], hz: f32) -> f32 {
 }
 /// How much of it is high, in decibels.
 priv fn treble(xs: [f32]) -> f32 { db([xs[i] - 2.0 * xs[i - 1] + xs[i - 2] for i in 2..xs.len()]) - db(xs) }
-priv const ALL: [Piano; 8] = [.Leviathan, .Countess, .Widow, .Shroud, .Revenant, .Rattlebones, .Moth, .Creature]
+priv const ALL: [Piano; 9] = [.Leviathan, .Countess, .Widow, .Shroud, .Revenant, .Rattlebones, .Moth, .Creature, .Changeling]
 
 test "every piano plays every key, and none is far louder than another" {
     for p in ALL {
@@ -96,7 +96,7 @@ test "a low note is still there after four seconds" {
     assert early - db(play(mut r, 0.5)) < 30.0
 }
 
-test "the second overtone of C6 is nearly as strong as the first, as on the piano that was recorded" {
+test "the second overtone of C6 can be heard beside the first" {
     let r = piano(.Leviathan, RATE)
     r.press(84, 0.66)
     let _ = play(mut r, 0.1)
@@ -104,7 +104,8 @@ test "the second overtone of C6 is nearly as strong as the first, as on the pian
     // The wire is stiff, so it's a little above twice the pitch.
     let second: f32 = -200.0
     for i in 0..12 { second = second.max(tone(out, 2.0 * dsp.note_hz(84.0) + 3.0 * i.to_f32())) }
-    assert second > tone(out, dsp.note_hz(84.0)) - 13.0
+    // On the piano that was recorded it's stronger still. But a board that gives off that much at 2.1 kHz whistles there under every other key.
+    assert second > tone(out, dsp.note_hz(84.0)) - 18.0
 }
 
 test "the damper ends a note, the pedal keeps it, and half of the pedal does half of that" {
@@ -211,6 +212,44 @@ test "another piano can be rolled in while the last one rings" {
     assert top > 0.02 && top < 0.9
 }
 
+test "every key keeps its lowest overtone, also when both sides are heard as one" {
+    // It used to cancel on A4, which left a thin whistle.
+    for p in [Piano.Leviathan, .Countess, .Changeling] {
+        for note in [57u8, 66, 69, 72, 81] {
+            let r = piano(p, RATE)
+            r.press(note, 0.7)
+            let out = r.play(14400) { _, _ => 0.0 }
+            let hz = dsp.note_hz(note.to_f32())
+            assert tone([(out[0][i] + out[1][i]) * 0.5 for i in 0..out[0].len()], hz) > tone(out[0], hz).max(tone(out[1], hz)) - 14.0
+        }
+    }
+}
+
+test "the ringing along the wire is no note of its own" {
+    // C sharp 3 and B flat 3 had one at 2242 and 3553 Hz.
+    for (note, hz) in [(49u8, 2242.0f32), (58, 3553.0)] {
+        let heard = [0.0f32; 2]
+        for i in 0..2 {
+            let r = piano(.Leviathan, RATE)
+            r.set(Params.Id.Iron, if i == 0 { 0.0 } else { 0.5 })
+            r.press(note, 0.7)
+            let out = play(mut r, 0.25)
+            heard[i] = tone(out, hz) - tone(out, dsp.note_hz(note.to_f32()))
+        }
+        // They were 15 dB below the note itself.
+        assert heard[1] < heard[0].max(-32.0) + 3.0
+    }
+}
+
+test "the copy has its third E flat as sharp as the real one" {
+    for (note, cents) in [(51u8, 14.8f32), (63, 2.7)] {
+        let r = piano(.Changeling, RATE)
+        r.press(note, 0.5)
+        let _ = play(mut r, 0.2)
+        assert (vst.cents_off(play(mut r, 0.8), dsp.note_hz(note.to_f32()), RATE) - cents).abs() < 4.0
+    }
+}
+
 // --- The window
 
 priv fn window() -> panel.Rehearsal<Face, Guignol, Params> { panel.Rehearsal.new<Face, Guignol, Params>() }
@@ -225,15 +264,16 @@ test "each key is under the mouse where it is drawn" {
 
 test "the tabs roll in another piano" {
     let w = window()
-    w.click(220.0 + 720.0 / 8.0 * 4.5, 58.0)
+    w.click(220.0 + 720.0 / 9.0 * 4.5, 58.0)
     assert w.value(Params.Id.Piano) == 4.0
 }
 
 test "the workshop can start from any piano, and has a knob for all that it is made of" {
     let w = window()
-    w.click(220.0 + 720.0 / 8.0 * 7.5, 58.0)
-    for i in 0..7 {
-        let r = part_from(i)
+    w.click(220.0 + 720.0 / 9.0 * 7.5, 58.0)
+    for nth in 0..8 {
+        let i: u64 = if nth < 7 { nth } else { 8 }
+        let r = part_from(nth)
         w.click(r.x + 44.0, r.y + 10.0)
         for (id, _, value) in knobs(ALL[i].build()) { assert (w.value(vst.within(Params.Id.Own, id)) - value).abs() < 0.001 * value.abs().max(1.0) }
         assert (w.value(vst.within(Params.Id.Own, Own.Id.Shifts)) > 0.5) == ALL[i].build().shifts

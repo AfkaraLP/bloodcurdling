@@ -178,10 +178,10 @@ priv fn Face.step(mut face: Face, mut ui: panel.Ui, p: Params) {
 
 // --- The controls that stay
 
-priv const PIANOS: [Piano; 8] = [.Leviathan, .Countess, .Widow, .Shroud, .Revenant, .Rattlebones, .Moth, .Creature]
+priv const PIANOS: [Piano; 9] = [.Leviathan, .Countess, .Widow, .Shroud, .Revenant, .Rattlebones, .Moth, .Creature, .Changeling]
 priv fn choose_piano(mut ui: panel.Ui, p: Params) {
-    let tabs = panel.rect(220.0, 46.0, 720.0, 24.0).columns(8)
-    for i in 0..8 {
+    let tabs = panel.rect(220.0, 46.0, 720.0, 24.0).columns(9)
+    for i in 0..9 {
         let is_on = PIANOS[i] == p.piano
         if ui.clicked_nth("piano", i, tabs[i]) { ui.set(Params.Id.Piano, i.to_f32()) }
         let (name, _) = PIANOS[i].about()
@@ -254,9 +254,11 @@ priv fn workshop(mut ui: panel.Ui, p: Params) {
     paint_bench(mut ui.canvas)
     title(mut ui, r, "WORKSHOP")
     ui.text(panel.rect(r.x + 100.0, r.y + 6.0, 76.0, 20.0), 8.5, .Left, panel.hex(BONE), "START FROM")
-    for i in 0..7 {
+    // Any but the one that's being built.
+    for nth in 0..8 {
+        let i: u64 = if nth < 7 { nth } else { 8 }
         let (name, _) = PIANOS[i].about()
-        if word(mut ui, "part", i, part_from(i), .Center, name) {
+        if word(mut ui, "part", i, part_from(nth), .Center, name) {
             let b = PIANOS[i].build()
             for (id, _, value) in knobs(b) { ui.set(vst.within(Params.Id.Own, id), value) }
             ui.set(vst.within(Params.Id.Own, Own.Id.Shifts), if b.shifts { 1.0 } else { 0.0 })
