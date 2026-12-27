@@ -71,8 +71,25 @@ priv struct Store { buffer: Buffer, room: u64, usage: u64 }
 /// A picture on the card.
 @derive(Copy)
 priv struct Shot { texture: Texture, view: TextureView, group: Group, width: u32, height: u32 }
-/// A [[Look]]'s program on the card, or one that it wouldn't take.
-priv struct Loaded { source: str, works: bool, line: Pipeline, group: Group, frame: Store, params: Store, place: Store }
+/// A [[Look]]'s program on the card, or one that it wouldn't take. However often it's drawn, it's there once.
+priv struct Loaded { source: str, works: bool, line: Pipeline
+    /// Whether it moves by itself, and whether it follows the mouse.
+    moves: bool, points: bool
+    /// Works out the small picture of one that has a `finish`. Then `line` draws that.
+    rough: Pipeline }
+/// A picture that a layer is on.
+@derive(Copy)
+priv struct Layer { texture: Texture, view: TextureView, group: Group }
+/// Where the numbers of one that is drawn begin on the [[Renderer]]'s sheet, in bytes, and how many it reads.
+@derive(Copy)
+priv struct Spot { program: u64, group: Group, at: u64, count: u64, small: Small }
+/// The small picture of one whose program has a `finish`, and what its `shade` reads.
+@derive(Copy)
+priv struct Small { texture: Texture, view: TextureView, group: Group, width: u32, height: u32 }
+priv const NO_SMALL: Small = Small { texture: Texture { raw: 0 }, view: TextureView { raw: 0 }, group: Group { raw: 0 }, width: 0, height: 0 }
+/// Anything on the sheet that a program reads begins at a multiple of this.
+priv const STEP: u64 = 256
+priv fn whole_steps(bytes: u64) -> u64 { (bytes + STEP - 1) / STEP * STEP }
 /// What draws. It's made with a surface and lets go of everything in [[Renderer.close]].
 pub struct Renderer {
     priv f: Lib
@@ -98,6 +115,13 @@ pub struct Renderer {
     priv group: Group
     priv shots: Vec<Shot>
     priv loaded: Vec<Loaded>
+    /// What the programs read, all of it, so that it's sent at once: every single thing that is sent takes the driver as long.
+    priv sheet: Store
+    priv words: Vec<f32>
+    priv spots: Vec<Spot>
+    priv still: Still
+    priv layers: Vec<Layer>
+    priv layers_line: Pipeline
     priv processor: bool
 }
 /// Whether what draws isn't a graphics card, but the processor playing one.
@@ -167,12 +191,15 @@ priv fn Renderer.through(f: Lib, ways: u64, on: Option<surface.Native>, says: bo
     Wgpu.free_info(f.free_info, move who)
     let queue = Wgpu.queue_of(f.queue_of, device)
     let module = compile(f, desk, device, SHAPES)
+    let over = compile(f, desk, device, LAYERED)
+    let layers_line = pipeline(f, desk, device, over, "all_of_it", "layered", format)
+    if over.raw != 0 { Wgpu.release(f.drop_shader_module, over.raw) }
     let sampler = Wgpu.create_sampler(f.create_sampler, device, SamplerOptions {})
     let none = Store { buffer: Buffer { raw: 0 }, room: 0, usage: 0 }
     let r = Renderer {
         f, desk, instance, adapter, device, queue, shown, format, mode, alpha, width: 0, height: 0, module, sampler
         shapes_line: pipeline(f, desk, device, module, "corner", "shape", format), pictures_line: pipeline(f, desk, device, module, "corner", "pictured", format)
-        field: none, screen: none, shapes: none, numbers: none, group: Group { raw: 0 }, shots: [], loaded: [], processor: who.kind == 3
+        field: none, screen: none, shapes: none, numbers: none, group: Group { raw: 0 }, shots: [], loaded: [], sheet: none, words: [], spots: [], still: Still.new(), layers: [], layers_line, processor: who.kind == 3
     }
     let letters = panel.font_field()
     while letters.len() % 4 != 0 { letters.push(0) }
@@ -216,10 +243,13 @@ priv fn Renderer.store(r: Renderer, usage: u64, room: u64) -> Store needs { Wgpu
 /// Ties buffers and the like to a pipeline's places.
 priv fn Renderer.bind(r: Renderer, line: Pipeline, entries: [Entry]) -> Group needs { Wgpu, std.Unsafe } {
     let list: u64 = 0
+    let used = peek<u64>(r.desk.at + USED)
     for e in entries { let at = r.desk.put(e); if list == 0 { list = at } }
     let layout = Wgpu.layout_of(r.f.layout_of, line, 0)
     let g = Wgpu.create_group(r.f.create_group, r.device, GroupOptions { layout, count: entries.len(), list })
     Wgpu.release(r.f.drop_bind_group_layout, layout.raw)
+    // There can be many in a frame.
+    poke<u64>(r.desk.at + USED, used)
     g
 }
 priv fn Store.on(s: Store, place: u32) -> Entry { Entry { place, buffer: s.buffer, size: s.room } }
@@ -243,14 +273,18 @@ priv fn Renderer.grown(r: Renderer, s: Store, bytes: u64) -> Store needs { Wgpu 
     r.store(s.usage, std.num.max(bytes, s.room * 2))
 }
 
-/// Shows what is on the tape. Returns false if the card can't any more: then [[Renderer.close]] it.
-pub fn Renderer.show(mut r: Renderer, c: panel.Canvas) -> bool needs { Wgpu, std.Unsafe } {
+/// Shows what is on the tape. If it's what the window shows already, it only does so when it `must`. Returns false if the card
+/// can't any more: then [[Renderer.close]] it.
+pub fn Renderer.show(mut r: Renderer, c: panel.Canvas, must: bool) -> bool needs { Wgpu, std.Unsafe } {
     let (width, height) = (c.width.to_u32(), c.height.to_u32())
     if width == 0 || height == 0 { return true }
     r.desk.wipe()
     let changed = width != r.width || height != r.height
     if changed { r.fit(width, height) }
     let t = c.tape()
+    let programs = [r.program(p.source) for p in t.programs]
+    let change = r.still.follow(t, [Kind { id: p, moves: r.loaded[p].moves, points: r.loaded[p].points } for p in programs], width, height)
+    if change == .None && !must { return !r.desk.failed() }
     r.upload(t)
     let next = NextTexture {}
     Wgpu.next_texture(r.f.next_texture, r.shown, mut next)
@@ -260,26 +294,88 @@ pub fn Renderer.show(mut r: Renderer, c: panel.Canvas) -> bool needs { Wgpu, std
         r.fit(width, height)
         next = NextTexture {}
         Wgpu.next_texture(r.f.next_texture, r.shown, mut next)
-        if next.status > 2 || next.texture.raw == 0 { return next.status < 5 && !r.desk.failed() }
+        if next.status > 2 || next.texture.raw == 0 { r.still.forget(); return next.status < 5 && !r.desk.failed() }
     }
-    let e = r.paint_on(next.texture, t, width, height)
+    let e = Wgpu.create_encoder(r.f.create_encoder, r.device, 0)
+    r.paint_small(e, t, change == .Layers)
+    if change == .Layers { r.paint_layers(e, t, width, height) }
+    r.paint_on(e, next.texture, t, width, height)
     r.send_off(e)
     let _ = Wgpu.present(r.f.present, r.shown)
     Wgpu.release(r.f.drop_texture, next.texture.raw)
     !r.desk.failed()
 }
 /// Draws the tape on a texture, in commands that are still to be sent.
-priv fn Renderer.paint_on(mut r: Renderer, texture: Texture, t: panel.Tape, width: u32, height: u32) -> Encoder needs { Wgpu, std.Unsafe } {
+priv fn Renderer.paint_on(r: Renderer, e: Encoder, texture: Texture, t: panel.Tape, width: u32, height: u32) needs { Wgpu, std.Unsafe } {
     let view = Wgpu.view_texture(r.f.view_texture, texture, 0)
-    let e = Wgpu.create_encoder(r.f.create_encoder, r.device, 0)
     let back = t.back
     let on = r.desk.put(Attachment { view, red: back.x.to_f64(), green: back.y.to_f64(), blue: back.z.to_f64(), alpha: 1.0 })
     let pass = Wgpu.begin_pass(r.f.begin_pass, e, PassOptions { list: on })
-    r.draw(pass, t, width, height)
+    let (narrow, i, next) = (false, 0u64, 0u64)
+    while i < t.turns.len() {
+        if next < r.still.runs.len() && r.still.runs[next].first == i {
+            let run = r.still.runs[next]
+            if run.right > run.left && run.bottom > run.top {
+                Wgpu.set_pipeline(r.f.set_pipeline, pass, r.layers_line)
+                Wgpu.set_group(r.f.set_group, pass, 0, r.layers[run.on].group, std.ffi.CSize.from_u64(0), [0u32; 1])
+                Wgpu.set_scissor(r.f.set_scissor, pass, run.left, run.top, run.right - run.left, run.bottom - run.top)
+                Wgpu.draw(r.f.draw, pass, 3, 1, 0, 0)
+                narrow = true
+            }
+            next += 1
+            i += run.count
+            continue
+        }
+        r.draw(pass, t, i, width, height, mut narrow)
+        i += 1
+    }
     Wgpu.end_pass(r.f.end_pass, pass)
     Wgpu.release(r.f.drop_render_pass_encoder, pass.raw)
     Wgpu.release(r.f.drop_texture_view, view.raw)
-    e
+}
+/// Works out the small pictures, and only if `all` also of what is on the layers.
+priv fn Renderer.paint_small(r: Renderer, e: Encoder, t: panel.Tape, all: bool) needs { Wgpu, std.Unsafe } {
+    for i in 0..t.turns.len() {
+        if t.turns[i] is .Program { program } {
+            let s = r.spots[program]
+            if s.small.group.raw == 0 || (!all && r.still.runs.any({ run => i >= run.first && i < run.first + run.count })) { continue }
+            let list = r.desk.put(Attachment { view: s.small.view, red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 })
+            let pass = Wgpu.begin_pass(r.f.begin_pass, e, PassOptions { list })
+            Wgpu.set_pipeline(r.f.set_pipeline, pass, r.loaded[s.program].rough)
+            Wgpu.set_group(r.f.set_group, pass, 0, s.small.group, std.ffi.CSize.from_u64(0), [0u32; 1])
+            Wgpu.draw(r.f.draw, pass, 3, 1, 0, 0)
+            Wgpu.end_pass(r.f.end_pass, pass)
+            Wgpu.release(r.f.drop_render_pass_encoder, pass.raw)
+        }
+    }
+}
+/// Draws what stands still on its layers, all of them.
+priv fn Renderer.paint_layers(mut r: Renderer, e: Encoder, t: panel.Tape, width: u32, height: u32) needs { Wgpu, std.Unsafe } {
+    let count: u64 = 0
+    for run in r.still.runs { count = std.num.max(count, run.on + 1) }
+    while r.layers.len() < count {
+        // To draw on (16) and to read (4).
+        let texture = Wgpu.create_texture(r.f.create_texture, r.device, TextureOptions { usage: 16 | 4, size: Extent { width, height }, format: r.format })
+        let view = Wgpu.view_texture(r.f.view_texture, texture, 0)
+        r.layers.push(Layer { texture, view, group: r.bind(r.layers_line, [Entry { place: 0, view }]) })
+    }
+    for on in 0..count {
+        let list = r.desk.put(Attachment { view: r.layers[on].view, red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0 })
+        let pass = Wgpu.begin_pass(r.f.begin_pass, e, PassOptions { list })
+        let narrow = false
+        for run in r.still.runs { if run.on == on { for i in run.first..run.first + run.count { r.draw(pass, t, i, width, height, mut narrow) } } }
+        Wgpu.end_pass(r.f.end_pass, pass)
+        Wgpu.release(r.f.drop_render_pass_encoder, pass.raw)
+    }
+}
+priv fn Renderer.drop_layers(mut r: Renderer) needs { Wgpu } {
+    for l in r.layers {
+        Wgpu.release(r.f.drop_bind_group, l.group.raw)
+        Wgpu.release(r.f.drop_texture_view, l.view.raw)
+        Wgpu.release(r.f.drop_texture, l.texture.raw)
+    }
+    r.layers.clear()
+    r.still.forget()
 }
 priv fn Renderer.send_off(r: Renderer, e: Encoder) needs { Wgpu } {
     let commands = Wgpu.finish(r.f.finish, e, 0)
@@ -306,7 +402,9 @@ pub fn picture(c: panel.Canvas) -> panel.Drawn needs { Wgpu, std.Unsafe } {
     let line = (width.to_u64() * 4 + 255) / 256 * 256
     let all = line * height.to_u64()
     let buffer = r.store(1 | 8, all).buffer
-    let e = r.paint_on(texture, t, width, height)
+    let e = Wgpu.create_encoder(r.f.create_encoder, r.device, 0)
+    r.paint_small(e, t, true)
+    r.paint_on(e, texture, t, width, height)
     Wgpu.copy_picture(r.f.copy_picture, e, TextureSpot { texture }, Lines { how: Rows { bytes: line.to_u32(), rows: height }, buffer }, size)
     r.send_off(e)
     let _ = Wgpu.map(r.f.map, buffer, 1, std.ffi.CSize.from_u64(0), std.ffi.CSize.from_u64(all), move Then { call: Wgpu.mapped().raw(), with: r.desk.at })
@@ -324,6 +422,7 @@ pub fn picture(c: panel.Canvas) -> panel.Drawn needs { Wgpu, std.Unsafe } {
     .Pixels { pixels }
 }
 priv fn Renderer.fit(mut r: Renderer, width: u32, height: u32) needs { Wgpu } {
+    r.drop_layers()
     r.width = width
     r.height = height
     Wgpu.configure(r.f.configure, r.shown, Configuration { device: r.device, format: r.format, width, height, alpha: r.alpha, mode: r.mode })
@@ -351,57 +450,108 @@ priv fn Renderer.upload(mut r: Renderer, t: panel.Tape) needs { Wgpu, std.Unsafe
         }
         Wgpu.write_texture(r.f.write_texture, r.queue, TextureSpot { texture: r.shots[i].texture }, p.pixels, std.ffi.CSize.from_u64(4 * p.pixels.len()), Rows { bytes: 4 * size.width, rows: size.height }, size)
     }
+    r.fill_sheet(t)
 }
-priv fn Renderer.draw(mut r: Renderer, pass: Pass, t: panel.Tape, width: u32, height: u32) needs { Wgpu, std.Unsafe } {
+/// Has the programs ready, and sends what they read.
+priv fn Renderer.fill_sheet(mut r: Renderer, t: panel.Tape) needs { Wgpu, std.Unsafe } {
+    let at: u64 = 0
+    // From this one on, they aren't where they were.
+    let same = true
+    for i in 0..t.programs.len() {
+        let p = t.programs[i]
+        let program = r.program(p.source)
+        if same && i < r.spots.len() && r.spots[i].program == program && r.spots[i].count == p.count { at = r.spots[i].at + 2 * STEP + whole_steps(4 * p.count); continue }
+        if same { r.drop_spots(i); same = false }
+        r.spots.push(Spot { program, group: Group { raw: 0 }, at, count: p.count, small: NO_SMALL })
+        at += 2 * STEP + whole_steps(4 * p.count)
+    }
+    r.drop_spots(t.programs.len())
+    if at == 0 { return }
+    if at > r.sheet.room {
+        for i in 0..r.spots.len() { r.ungroup(i) }
+        r.sheet = if r.sheet.room == 0 { r.store(UNIFORM, std.num.max(at, 16_384)) } else { r.grown(r.sheet, at) }
+    }
+    if r.words.len() < r.sheet.room / 4 { r.words = Vec.filled(r.sheet.room / 4, 0.0) }
+    for i in 0..r.spots.len() {
+        let p = t.programs[i]
+        let s = r.spots[i]
+        let first = s.at / 4
+        let frame = [p.over.width, p.over.height, p.time, p.scale, p.mouse.x, p.mouse.y]
+        for k in 0..6 { r.words[first + k] = frame[k] }
+        r.words[first + STEP / 4] = p.over.x
+        r.words[first + STEP / 4 + 1] = p.over.y
+        for k in 0..p.count { r.words[first + STEP / 2 + k] = t.numbers[p.first + k] }
+        if !r.loaded[s.program].works { continue }
+        let rough = r.loaded[s.program].rough
+        let (width, height) = if rough.raw == 0 { (0u32, 0u32) } else { (small_side(p.over.width), small_side(p.over.height)) }
+        if s.group.raw != 0 && s.small.width == width && s.small.height == height { continue }
+        r.ungroup(i)
+        let part = Entry { place: 0, buffer: r.sheet.buffer, offset: s.at, size: 32 }
+        let reads = [part, Entry { place: 1, offset: s.at + 2 * STEP, size: std.num.max((4 * s.count + 15) / 16 * 16, 16), ..part }, Entry { place: 2, offset: s.at + STEP, size: 16, ..part }]
+        if rough.raw == 0 { r.spots[i].group = r.bind(r.loaded[s.program].line, reads); continue }
+        // To draw on (16) and to sample (4), as RGBA16Float: 256 steps would show once they are stretched.
+        let texture = Wgpu.create_texture(r.f.create_texture, r.device, TextureOptions { usage: 16 | 4, size: Extent { width, height }, format: SMALL_FORMAT })
+        let view = Wgpu.view_texture(r.f.view_texture, texture, 0)
+        r.spots[i].small = Small { texture, view, group: r.bind(rough, reads), width, height }
+        r.spots[i].group = r.bind(r.loaded[s.program].line, [reads[0], reads[1], reads[2], Entry { place: 3, view }, Entry { place: 4, sampler: r.sampler }])
+    }
+    Wgpu.write_numbers(r.f.write_buffer, r.queue, r.sheet.buffer, 0, r.words.view_of()[..at / 4], std.ffi.CSize.from_u64(at))
+}
+priv const SMALL_FORMAT: u32 = 0x28
+priv fn small_side(pixels: f32) -> u32 { std.num.max((pixels / ROUGH.to_f32()).ceil().to_u32(), 1) }
+priv fn Renderer.ungroup(mut r: Renderer, i: u64) needs { Wgpu } {
+    let s = r.spots[i]
+    for (drop, raw) in [(r.f.drop_bind_group, s.group.raw), (r.f.drop_bind_group, s.small.group.raw), (r.f.drop_texture_view, s.small.view.raw), (r.f.drop_texture, s.small.texture.raw)] { if raw != 0 { Wgpu.release(drop, raw) } }
+    r.spots[i].group = Group { raw: 0 }
+    r.spots[i].small = NO_SMALL
+}
+/// Forgets all from number `from` on.
+priv fn Renderer.drop_spots(mut r: Renderer, from: u64) needs { Wgpu } {
+    if r.spots.len() <= from { return }
+    for i in from..r.spots.len() { r.ungroup(i) }
+    r.spots.truncate(from)
+}
+/// Draws turn number `i`. `narrow` is whether the card only draws in a part of the window for now.
+priv fn Renderer.draw(r: Renderer, pass: Pass, t: panel.Tape, i: u64, width: u32, height: u32, mut narrow: bool) needs { Wgpu, std.Unsafe } {
     let none: [u32; 1] = [0]
     let zero = std.ffi.CSize.from_u64(0)
-    // Which program was drawn how often: each time needs buffers of its own, as they are all sent before anything is drawn.
-    for turn in t.turns {
-        match turn {
-            .Shapes { first, count } => {
-                Wgpu.set_pipeline(r.f.set_pipeline, pass, r.shapes_line)
-                Wgpu.set_group(r.f.set_group, pass, 0, r.group, zero, none)
-                Wgpu.draw(r.f.draw, pass, 6, count.to_u32(), 0, first.to_u32())
-            }
-            .Picture { shape, picture } => {
-                Wgpu.set_pipeline(r.f.set_pipeline, pass, r.pictures_line)
-                Wgpu.set_group(r.f.set_group, pass, 0, r.shots[picture].group, zero, none)
-                Wgpu.draw(r.f.draw, pass, 6, 1, 0, shape.to_u32())
-            }
-            .Program { program } => {
-                let p = t.programs[program]
-                r.prepare(program, p.source, p.count)
-                let l = r.loaded[program]
-                if !l.works { continue }
-                r.send(l.frame, [p.over.width, p.over.height, p.time, p.scale, p.mouse.x, p.mouse.y, 0.0, 0.0])
-                r.send(l.params, t.numbers.slice(p.first, p.first + p.count))
-                r.send(l.place, [p.over.x, p.over.y, 0.0, 0.0])
-                let w = p.within
-                Wgpu.set_pipeline(r.f.set_pipeline, pass, l.line)
-                Wgpu.set_group(r.f.set_group, pass, 0, l.group, zero, none)
-                Wgpu.set_scissor(r.f.set_scissor, pass, w.x.to_u32(), w.y.to_u32(), (w.z - w.x).to_u32(), (w.w - w.y).to_u32())
-                Wgpu.draw(r.f.draw, pass, 3, 1, 0, 0)
-                Wgpu.set_scissor(r.f.set_scissor, pass, 0, 0, width, height)
-            }
+    let turn = t.turns[i]
+    if narrow && !(turn is .Program { .. }) { Wgpu.set_scissor(r.f.set_scissor, pass, 0, 0, width, height); narrow = false }
+    match turn {
+        .Shapes { first, count } => {
+            Wgpu.set_pipeline(r.f.set_pipeline, pass, r.shapes_line)
+            Wgpu.set_group(r.f.set_group, pass, 0, r.group, zero, none)
+            Wgpu.draw(r.f.draw, pass, 6, count.to_u32(), 0, first.to_u32())
+        }
+        .Picture { shape, picture } => {
+            Wgpu.set_pipeline(r.f.set_pipeline, pass, r.pictures_line)
+            Wgpu.set_group(r.f.set_group, pass, 0, r.shots[picture].group, zero, none)
+            Wgpu.draw(r.f.draw, pass, 6, 1, 0, shape.to_u32())
+        }
+        .Program { program } => {
+            let s = r.spots[program]
+            if s.group.raw == 0 { return }
+            let w = t.programs[program].within
+            Wgpu.set_pipeline(r.f.set_pipeline, pass, r.loaded[s.program].line)
+            Wgpu.set_group(r.f.set_group, pass, 0, s.group, zero, none)
+            Wgpu.set_scissor(r.f.set_scissor, pass, w.x.to_u32(), w.y.to_u32(), (w.z - w.x).to_u32(), (w.w - w.y).to_u32())
+            Wgpu.draw(r.f.draw, pass, 3, 1, 0, 0)
+            narrow = true
         }
     }
 }
-/// Has the program that is drawn as number `i` ready.
-priv fn Renderer.prepare(mut r: Renderer, i: u64, source: str, count: u64) needs { Wgpu, std.Unsafe } {
-    if i < r.loaded.len() && r.loaded[i].source == source { return }
-    while r.loaded.len() > i { r.drop_loaded(r.loaded.len() - 1) }
-    let none = Store { buffer: Buffer { raw: 0 }, room: 0, usage: 0 }
-    let l = Loaded { source: source.clone(), works: false, line: Pipeline { raw: 0 }, group: Group { raw: 0 }, frame: none, params: none, place: none }
+/// Where in `loaded` this program is, and gets it ready if it's a new one.
+priv fn Renderer.program(mut r: Renderer, source: str) -> u64 needs { Wgpu, std.Unsafe } {
+    for i in 0..r.loaded.len() { if r.loaded[i].source == source { return i } }
+    let l = Loaded { source: source.clone(), works: false, line: Pipeline { raw: 0 }, moves: source.contains("frame.time"), points: source.contains("frame.pointer"), rough: Pipeline { raw: 0 } }
+    let finished = source.contains("fn finish(")
     try {
-        let whole: str = "${shader.load_module("look", source)?.wgsl()}$PLACED"
+        let whole: str = "${shader.load_module("look", source)?.wgsl()}$PLACED${if finished { FINISHED } else { "" }}"
         let before = r.desk.failed()
         let module = compile(r.f, r.desk, r.device, whole)
         if !r.desk.failed() {
-            l.line = pipeline(r.f, r.desk, r.device, module, "gpu_corner", "gpu_pixel", r.format)
-            l.frame = r.store(UNIFORM, 32)
-            l.params = r.store(UNIFORM, 4 * std.num.max(count, 4))
-            l.place = r.store(UNIFORM, 16)
-            l.group = r.bind(l.line, [l.frame.on(0), l.params.on(1), l.place.on(2)])
+            l.line = pipeline(r.f, r.desk, r.device, module, "gpu_corner", if finished { "gpu_finish" } else { "gpu_pixel" }, r.format)
+            if finished { l.rough = pipeline(r.f, r.desk, r.device, module, "gpu_corner", "gpu_rough", SMALL_FORMAT) }
             l.works = !r.desk.failed()
         }
         if module.raw != 0 { Wgpu.release(r.f.drop_shader_module, module.raw) }
@@ -409,24 +559,21 @@ priv fn Renderer.prepare(mut r: Renderer, i: u64, source: str, count: u64) needs
         if before { poke<u64>(r.desk.at + FAILED, 1) }
     } catch { e => say("gpu: ${e.text()}\n") }
     r.loaded.push(move l)
-}
-priv fn Renderer.drop_loaded(mut r: Renderer, i: u64) needs { Wgpu } {
-    let l = r.loaded[i]
-    if l.group.raw != 0 { Wgpu.release(r.f.drop_bind_group, l.group.raw) }
-    if l.line.raw != 0 { Wgpu.release(r.f.drop_render_pipeline, l.line.raw) }
-    for s in [l.frame, l.params, l.place] { if s.buffer.raw != 0 { Wgpu.release(r.f.drop_buffer, s.buffer.raw) } }
-    r.loaded.truncate(i)
+    r.loaded.len() - 1
 }
 
 /// Lets go of everything, before the surface goes.
 pub fn Renderer.close(mut r: Renderer) needs { Wgpu } {
-    while r.loaded.len() > 0 { r.drop_loaded(r.loaded.len() - 1) }
+    r.drop_spots(0)
+    r.drop_layers()
+    for l in r.loaded { for raw in [l.line.raw, l.rough.raw] { if raw != 0 { Wgpu.release(r.f.drop_render_pipeline, raw) } } }
+    r.loaded.clear()
     while r.shots.len() > 0 { r.drop_shot(r.shots.len() - 1) }
     let f = r.f
     if r.width > 0 { Wgpu.unconfigure(f.unconfigure, r.shown) }
     for (drop, raw) in [
-        (f.drop_bind_group, r.group.raw), (f.drop_buffer, r.shapes.buffer.raw), (f.drop_buffer, r.numbers.buffer.raw), (f.drop_buffer, r.screen.buffer.raw), (f.drop_buffer, r.field.buffer.raw)
-        (f.drop_sampler, r.sampler.raw), (f.drop_render_pipeline, r.shapes_line.raw), (f.drop_render_pipeline, r.pictures_line.raw), (f.drop_shader_module, r.module.raw)
+        (f.drop_bind_group, r.group.raw), (f.drop_buffer, r.shapes.buffer.raw), (f.drop_buffer, r.numbers.buffer.raw), (f.drop_buffer, r.screen.buffer.raw), (f.drop_buffer, r.field.buffer.raw), (f.drop_buffer, r.sheet.buffer.raw)
+        (f.drop_sampler, r.sampler.raw), (f.drop_render_pipeline, r.shapes_line.raw), (f.drop_render_pipeline, r.pictures_line.raw), (f.drop_render_pipeline, r.layers_line.raw), (f.drop_shader_module, r.module.raw)
         (f.drop_queue, r.queue.raw), (f.drop_device, r.device.raw), (f.drop_adapter, r.adapter.raw), (f.drop_surface, r.shown.raw), (f.drop_instance, r.instance.raw)
     ] { if raw != 0 { Wgpu.release(drop, raw) } }
     Wgpu.free(r.desk.at)

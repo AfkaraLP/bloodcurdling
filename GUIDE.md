@@ -245,7 +245,7 @@ pub struct Halo { level: f32, tint: panel.Color }
 gpu.paint(mut ui, rect, Halo { level: ui.level(Meter.Out), tint: ui.theme.accent })  // in draw
 ```
 
-A misspelled name doesn't compile, and `check` finds the rest. More in `mise run api Look`. Without a card, `gpu.paints(ui)` is false.
+A misspelled name doesn't compile, and `check` finds the rest. More in `mise run api Look`. What stands still is drawn once and costs next to nothing, so let things rest when there is nothing to show. A large, soft background is much cheaper with a `fn finish(c: vec4f, px: vec2f) -> vec4f` for its grain. Without a card, `gpu.paints(ui)` is false.
 
 `ui.params<Params>()` has all the settings as the plugin sees them, and `ui.rate()` the sample rate, so a filter's curve can be drawn with the code that filters.
 

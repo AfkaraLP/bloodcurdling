@@ -1,0 +1,184 @@
+/// What stands still is drawn once.
+///
+/// Most of a panel is the same from one frame to the next, and what moves are a few looks. So whatever hasn't changed for a
+/// while is drawn on layers, which are pictures as large as the window, and after that a layer takes a single step however much
+/// is on it. A frame in which nothing at all changed isn't drawn.
+namespace gpu
+
+/// After this many frames without a change, something stands still.
+priv const CALM: u32 = 20
+/// There are never more pictures than this, as each takes four bytes for each of the window's pixels.
+priv const MOST_LAYERS: u64 = 4
+
+/// What is kept of the frame before.
+struct Still {
+    /// For each of its turns, a number made of all that can be seen of it, and for how many frames that has been the same.
+    keys: Vec<u64>
+    calm: Vec<u32>
+    /// Those that lie on layers, in order.
+    runs: Vec<Run>
+}
+/// `count` turns from `first` on, which are on picture number `on`, and the pixels they may touch.
+@derive(Copy, Eq)
+struct Run { first: u64, count: u64, on: u64, left: u32, top: u32, right: u32, bottom: u32 }
+@derive(Copy, Eq)
+enum Change {
+    /// It looks just the same.
+    None
+    /// The layers are as they were.
+    Around
+    /// They have to be drawn again, as [[Still.runs]] says now.
+    Layers
+}
+
+fn Still.new() -> Still { Still { keys: [], calm: [], runs: [] } }
+fn Still.forget(mut s: Still) { s.keys.clear(); s.calm.clear(); s.runs.clear() }
+
+/// Of a program on the tape: which one it is, whether it moves by itself, and whether it follows the mouse.
+@derive(Copy)
+struct Kind { id: u64, moves: bool, points: bool }
+
+/// Compares a frame with the one before. `kinds` has one for each program on the tape.
+fn Still.follow(mut s: Still, t: panel.Tape, kinds: [Kind], width: u32, height: u32) -> Change {
+    let keys = keys_of(t, kinds)
+    let moved = false
+    if keys.len() != s.keys.len() {
+        s.calm = Vec.filled(keys.len(), 0)
+        moved = true
+    } else {
+        for i in 0..keys.len() {
+            let lively = match t.turns[i] { .Program { program } => kinds[program].moves, .Picture { .. } => true, .Shapes { .. } => false }
+            if keys[i] != s.keys[i] || lively { s.calm[i] = 0; moved = true } else { s.calm[i] = std.num.min(s.calm[i] + 1, CALM) }
+        }
+    }
+    s.keys = move keys
+    if !moved { return .None }
+    let runs = s.plan(t, width, height)
+    // Something that changed was taken off its layer in between, so the same runs have the same on them.
+    if runs == s.runs { return .Around }
+    s.runs = move runs
+    .Layers
+}
+
+/// Finds what can lie on layers. Runs that don't touch each other share one.
+priv fn Still.plan(s: Still, t: panel.Tape, width: u32, height: u32) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let i: u64 = 0
+    while i < t.turns.len() {
+        let end = i
+        while end < t.turns.len() && s.calm[end] >= CALM { end += 1 }
+        // One alone is a single step already.
+        if end < i + 2 { i = end + 1; continue }
+        let r = bounds(t, i, end, width, height)
+        let on = for k in 0..MOST_LAYERS { if !runs.any({ o => o.on == k && o.left < r.right && r.left < o.right && o.top < r.bottom && r.top < o.bottom }) { break k } } else { MOST_LAYERS }
+        if on < MOST_LAYERS { runs.push(Run { on, ..r }) }
+        i = end
+    }
+    runs
+}
+priv fn bounds(t: panel.Tape, first: u64, end: u64, width: u32, height: u32) -> Run {
+    let (x0, y0, x1, y1): (f32, f32, f32, f32) = (1.0e9, 1.0e9, 0.0, 0.0)
+    for turn in t.turns.view_of()[first..end] {
+        let (from, count): (u64, u64) = match turn { .Shapes { first, count } => (first, count), .Picture { shape, .. } => (shape, 1), .Program { .. } => (0, 0) }
+        for i in from..from + count {
+            let w = t.shapes[i].within
+            x0 = x0.min(w.x); y0 = y0.min(w.y); x1 = x1.max(w.z); y1 = y1.max(w.w)
+        }
+        if turn is .Program { program } {
+            let w = t.programs[program].within
+            x0 = x0.min(w.x); y0 = y0.min(w.y); x1 = x1.max(w.z); y1 = y1.max(w.w)
+        }
+    }
+    let (right, bottom) = (std.num.min(x1.max(0.0).ceil().to_u32(), width), std.num.min(y1.max(0.0).ceil().to_u32(), height))
+    Run { first, count: end - first, on: 0, left: std.num.min(x0.max(0.0).floor().to_u32(), right), top: std.num.min(y0.max(0.0).floor().to_u32(), bottom), right, bottom }
+}
+
+@overflow(wrap) @inline
+priv fn stir(h: u64, x: u32) -> u64 { let k = (h ^ x.to_u64()) * 0x9E37_79B9_7F4A_7C15; k ^ (k >> 32) }
+@inline priv fn stir_four(h: u64, f: panel.Four) -> u64 { stir(stir(stir(stir(h, f.x.to_bits()), f.y.to_bits()), f.z.to_bits()), f.w.to_bits()) }
+
+/// A number for each turn, which is another one as soon as anything about it looks different. Where on the tape its numbers are
+/// doesn't count.
+@overflow(wrap)
+priv fn keys_of(t: panel.Tape, kinds: [Kind]) -> Vec<u64> {
+    let keys: Vec<u64> = Vec.with_capacity(t.turns.len())
+    // The numbers before this one belong to earlier turns.
+    let seen: u64 = 0
+    for i in 0..t.turns.len() {
+        let h: u64 = 1
+        match t.turns[i] {
+            .Program { program } => {
+                h = stir(2, kinds[program].id.to_u32())
+                h = stir_four(h, t.programs[program].within)
+                let (over, mouse, first, count) = (t.programs[program].over, t.programs[program].mouse, t.programs[program].first, t.programs[program].count)
+                h = stir_four(h, panel.Four { x: over.x, y: over.y, z: over.width, w: over.height })
+                h = stir(h, t.programs[program].scale.to_bits())
+                if kinds[program].points { h = stir(stir(h, mouse.x.to_bits()), mouse.y.to_bits()) }
+                for x in t.numbers.view_of()[first..first + count] { h = stir(h, x.to_bits()) }
+                seen = first + count
+            }
+            .Shapes { first, count } => {
+                let numbered = false
+                for s in t.shapes.view_of()[first..first + count] {
+                    h = stir_four(stir_four(stir_four(stir_four(h, s.within), s.ink), s.a), s.b)
+                    let has = s.kind >= panel.Kind.code(.Path) && s.kind <= panel.Kind.code(.Area)
+                    numbered = numbered || has
+                    h = stir(stir(stir(h, s.kind), s.count), if has { s.first - seen.to_u32() } else { s.first })
+                }
+                if numbered {
+                    let end = for j in i + 1..t.turns.len() { if t.turns[j] is .Program { program } { break t.programs[program].first } } else { t.numbers.len() }
+                    for x in t.numbers.view_of()[seen..end] { h = stir(h, x.to_bits()) }
+                }
+            }
+            .Picture { shape, picture } => { h = stir_four(stir(3, picture.to_u32()), t.shapes[shape].within) }
+        }
+        keys.push(h)
+    }
+    keys
+}
+
+priv fn box_at(x: f32, red: f32) -> panel.Shape { panel.Shape { within: panel.Four { x, y: 0.0, z: x + 10.0, w: 10.0 }, ink: panel.Four { x: red, w: 1.0 }, a: panel.Four {}, b: panel.Four {}, kind: 0 } }
+priv fn painted(level: f32, source: str, t: panel.Tape) -> panel.Painted {
+    panel.Painted { source: source.clone(), within: panel.Four { x: 20.0, y: 0.0, z: 30.0, w: 10.0 }, over: panel.rect(20.0, 0.0, 10.0, 10.0), time: level, scale: 1.0, mouse: panel.Point { x: level, y: 0.0 }, first: t.numbers.len(), count: 1 }
+}
+/// Two that stand still, one that shows `level`, and two that stand still again.
+priv fn five(level: f32, red: f32) -> panel.Tape {
+    let t = panel.Tape.blank()
+    for (i, l) in [(0u64, 0.5f32), (1, 0.5), (2, level), (3, 0.5), (4, 0.5)] {
+        if i % 2 == 1 {
+            t.shapes.push(box_at(i.to_f32() * 10.0, red))
+            t.turns.push(.Shapes { first: t.shapes.len() - 1, count: 1 })
+        } else {
+            t.programs.push(painted(l, "x", t))
+            t.numbers.push(l)
+            t.turns.push(.Program { program: t.programs.len() - 1 })
+        }
+    }
+    t
+}
+
+priv fn plain(moves: bool, points: bool) -> [Kind; 3] { [Kind { id: 0, moves, points }, Kind { id: 0, moves: false, points }, Kind { id: 0, moves: false, points }] }
+
+test "what stands still goes on layers, and comes off when it changes" {
+    let s = Still.new()
+    let no = plain(false, false)
+    assert s.follow(five(0.0, 1.0), no, 100, 50) == .Layers || s.runs.is_empty()
+    for i in 1..CALM { assert s.follow(five(i.to_f32(), 1.0), no, 100, 50) == .Around }
+    assert s.follow(five(0.5, 1.0), no, 100, 50) == .Layers
+    assert s.runs.len() == 2 && s.runs[0].first == 0 && s.runs[0].count == 2 && s.runs[1].first == 3 && s.runs[1].count == 2
+    for i in 1..9 { assert s.follow(five(i.to_f32(), 1.0), no, 100, 50) == .Around }
+    // Nothing moved.
+    assert s.follow(five(8.0, 1.0), no, 100, 50) == .None
+    // The boxes are red no more.
+    assert s.follow(five(9.0, 0.5), no, 100, 50) == .Layers && s.runs.is_empty()
+}
+test "what moves by itself is never still, and what follows the mouse only without one" {
+    let s = Still.new()
+    for _ in 0..CALM + 5 { assert s.follow(five(0.5, 1.0), plain(true, false), 100, 50) != .None }
+    assert !s.runs.any { r => r.first == 0 }
+    // Of `five`'s looks only the mouse and the time are different here, which none of them reads.
+    let (a, b) = (five(0.5, 1.0), five(0.5, 1.0))
+    b.programs[1].mouse.x = 0.9
+    b.programs[1].time = 7.0
+    assert keys_of(a, plain(false, false)) == keys_of(b, plain(false, false)) && keys_of(a, plain(false, true)) != keys_of(b, plain(false, true))
+}

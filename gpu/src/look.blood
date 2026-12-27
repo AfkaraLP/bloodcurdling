@@ -22,6 +22,10 @@ pub struct LookAttrs {
 /// Its fields are what the program reads as `params`. `f32` stays one, a [[panel.Point]] is a `vec2f` and a
 /// [[panel.Color]] a `vec4f` from 0 to 1. Of an array, such as `rings: [f32; 24]`, `rings(i)` is one, for an `i32`.
 ///
+/// One that covers a lot and has no sharp edges, such as a background, is much cheaper with a second function:
+/// `fn finish(c: vec4f, px: vec2f) -> vec4f`. Then `shade` runs for one pixel in every four by four, and `finish` for every
+/// one, with what `shade` returned around it, smoothed. Grain and whatever else is fine goes there.
+///
 /// The compiler reads the program too, and refuses one that names a field that isn't there. `mise run look` and `check`
 /// have the graphics card read it, which finds whatever else is wrong. All the loops of a pixel together end after 256
 /// turns. A program has no arrays, matrices or structs of its own, but besides WGSL's functions, `PI` and `TAU` there are:

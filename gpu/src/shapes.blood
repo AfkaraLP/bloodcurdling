@@ -139,6 +139,14 @@ fn cover(p: vec2f, a: vec4f, b: vec4f, what: vec3u) -> f32 {
     return vec4f(textureSampleLevel(picture, smooth_between, (in.at.xy - in.a.xy) / in.a.zw, 0.0).rgb, 1.0);
 }
 "
+/// Puts a layer over what is there, pixel on pixel.
+const LAYERED: str = r"
+@group(0) @binding(0) var layer: texture_2d<f32>;
+@vertex fn all_of_it(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32((i << 1u) & 2u) * 2.0 - 1.0, f32(i & 2u) * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn layered(@builtin(position) at: vec4f) -> @location(0) vec4f { return textureLoad(layer, vec2i(at.xy), 0); }
+"
 /// What is added to a [[Look]]'s program: it covers its rectangle, wherever on the panel that is.
 const PLACED: str = r"
 @group(0) @binding(2) var<uniform> gpuPlace: vec4f;
@@ -149,6 +157,27 @@ const PLACED: str = r"
     let gpuParams = params;
     let px = pos.xy - gpuPlace.xy;
     let c = clamp(shade(px / frame.resolution, px), vec4f(0.0), vec4f(1.0));
+    return vec4f(c.rgb * c.a, c.a);
+}
+"
+/// What is added on top of that if the program has a `finish`: then `shade` is worked out for one pixel in every square of
+/// [[ROUGH]] by [[ROUGH]], on a small picture, and `finish` for each pixel of the panel, with what is between those.
+const ROUGH: u32 = 4
+const FINISHED: str = r"
+@group(0) @binding(3) var gpuSmall: texture_2d<f32>;
+@group(0) @binding(4) var gpuBetween: sampler;
+@fragment fn gpu_rough(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let gpuParams = params;
+    let gpuAt = gpuPlace;
+    let px = pos.xy * 4.0;
+    return shade(px / frame.resolution, px);
+}
+@fragment fn gpu_finish(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let gpuParams = params;
+    let gpuFrame = frame.resolution;
+    let px = pos.xy - gpuPlace.xy;
+    let rough = textureSampleLevel(gpuSmall, gpuBetween, px / (vec2f(textureDimensions(gpuSmall)) * 4.0), 0.0);
+    let c = clamp(finish(rough, px), vec4f(0.0), vec4f(1.0));
     return vec4f(c.rgb * c.a, c.a);
 }
 "
