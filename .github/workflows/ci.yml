@@ -1,7 +1,6 @@
 # What `mise run validate` and `mise run test` do, on every system: the framework, the examples, and a
 # synth and an effect as `mise run new` makes them. Then every system plays what `mise run export` made on each of them.
-# It's in three parts that run side by side: the first has the framework and all that is only done once, and the others
-# share the rest of the examples.
+# It's in three parts that run side by side: the first has the framework and the exports, and the others share the rest.
 name: ci
 # Only for what differs between systems. The rest is tried where it's written, and `gh workflow run ci` asks for a run.
 on:
@@ -87,12 +86,10 @@ jobs:
       - name: Which plugins
         run: |
           first="beep echo ectoplasm"  # what is rendered and exported below
-          if [ $PART = 1 ]; then
-            mise run new my_synth instrument && mise run new my_effect effect gpu
-            names="$first my_synth my_effect"
-          else
+          if [ $PART = 1 ]; then names=$first; else
             names=$(for p in examples/*/package.blood; do basename "$(dirname "$p")"; done | grep -vxF "$(echo $first | tr ' ' '\n')" | awk "NR % 2 == $PART % 2" | xargs)
           fi
+          if [ $PART = 3 ]; then mise run new my_synth instrument && mise run new my_effect effect gpu && names="$names my_synth my_effect"; fi
           echo "$names" && [ -n "$names" ] && echo "PLUGINS=$names" >> "$GITHUB_ENV"
         env: { PART: "${{ matrix.part }}" }
       - run: mise run validate $PLUGINS
@@ -105,7 +102,7 @@ jobs:
           mise x python@3.14.11 -- python scripts/host.py build/MyEffect.vst3 --both 2>&1 | tee said.txt
           grep "gpu: .* draws, through" said.txt
         env: { PYTHONUTF8: "1" }
-        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 1"
+        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 3"
       # Writes into a compiled program, which each system has its own rules for.
       - run: |
           mise run render beep real.wav notes=C3:1 "Release=700 ms"

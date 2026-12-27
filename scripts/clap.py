@@ -323,7 +323,10 @@ def main():
         if moves: assert abs(p.get(moves[-1][1]) - moves[-1][2]) < 1e-4, "the host should hear where the parameter is"
         # The same while it plays, where the host hears of it along with the sound.
         if moves:
-            p.start(); e.plays, kinds = True, []
+            # What is left of the drags before has to be through by then.
+            quiet = time.monotonic() + 0.3
+            while not p.timers and time.monotonic() < quiet: e.beat()
+            e.beat(2); p.start(); e.plays, kinds = True, []
             # Any control will do. That one may be at its end by now, or a menu, which only answers where it has an item.
             for a, b, way in [(x, y, -1), (x, y, 1)] + [(a, b, way) for a, b, _ in known[1:] for way in (-1, 1)] + [(a, b, 1) for b in range(20, e.h, 24) for a in range(20, e.w, 24)]:
                 e.drag(a, b, a, b + 30 * way); end = time.monotonic() + 2

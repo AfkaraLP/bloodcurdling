@@ -369,7 +369,7 @@ def outlive(p):
     used, gone = threading.Event(), threading.Event()
     about = C.create_string_buffer(440)
     def work(): call(p.factory, 7, I, (I, 0), (P, C.addressof(about))); used.set(); gone.wait()
-    t = threading.Thread(target=work); t.start(); used.wait()
+    t = threading.Thread(target=work, daemon=True); t.start(); used.wait()
     print("  unloads, and then a thread that used it ends", end="", flush=True)      # a crash comes right after this
     (_ctypes.FreeLibrary if os.name == "nt" else _ctypes.dlclose)(p.lib._handle)
     gone.set(); t.join(); print(": fine")
