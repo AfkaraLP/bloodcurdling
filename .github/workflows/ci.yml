@@ -1,5 +1,7 @@
 # What `mise run validate` and `mise run test` do, on every system: the framework, the examples, and a
 # synth and an effect as `mise run new` makes them. Then every system plays what `mise run export` made on each of them.
+# It's in three parts that run side by side: the first has the framework and all that is only done once, and the others
+# share the rest of the examples.
 name: ci
 # Only for what differs between systems. The rest is tried where it's written, and `gh workflow run ci` asks for a run.
 on:
@@ -27,7 +29,7 @@ jobs:
   plugins:
     strategy:
       fail-fast: false
-      matrix: { os: [ubuntu-24.04, macos-15, windows-2025] }
+      matrix: { os: [ubuntu-24.04, macos-15, windows-2025], part: [1, 2, 3] }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     defaults: { run: { shell: bash } }
@@ -46,6 +48,16 @@ jobs:
           Invoke-WebRequest -MaximumRetryCount 5 -RetryIntervalSec 3 https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1 -OutFile install.ps1
           ./install.ps1 -Version 0.0.25
           "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      # What clang made of the same code before, by its content. Everything is still compiled and checked by Blood.
+      - run: echo "BLOOD_CACHE_DIR=${RUNNER_TEMP//\\//}/blood" >> "$GITHUB_ENV"
+      - id: objects
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}/objs
+            ${{ env.BLOOD_CACHE_DIR }}/v1/pkgs
+          key: "blood-${{ matrix.os }}-${{ matrix.part }}-${{ hashFiles('mise.toml', 'workspace.blood') }}-${{ hashFiles('**/*.blood', '**/*.c', 'tasks.toml') }}"
+          restore-keys: "blood-${{ matrix.os }}-${{ matrix.part }}-${{ hashFiles('mise.toml', 'workspace.blood') }}-"
       - uses: jdx/mise-action@v3
         if: runner.os != 'Windows'
       - name: mise, on Windows
@@ -72,10 +84,20 @@ jobs:
       - uses: actions/cache/save@v4
         if: steps.validator.outputs.cache-hit != 'true'
         with: { path: .cache/validator/bin, key: "validator-${{ matrix.os }}-${{ hashFiles('scripts/vst3sdk.version') }}" }
-      - run: mise run new my_synth instrument && mise run new my_effect effect gpu
-      - run: mise run validate
+      - name: Which plugins
+        run: |
+          first="beep echo ectoplasm"  # what is rendered and exported below
+          if [ $PART = 1 ]; then
+            mise run new my_synth instrument && mise run new my_effect effect gpu
+            names="$first my_synth my_effect"
+          else
+            names=$(for p in examples/*/package.blood; do basename "$(dirname "$p")"; done | grep -vxF "$(echo $first | tr ' ' '\n')" | awk "NR % 2 == $PART % 2" | xargs)
+          fi
+          echo "$names" && [ -n "$names" ] && echo "PLUGINS=$names" >> "$GITHUB_ENV"
+        env: { PART: "${{ matrix.part }}" }
+      - run: mise run validate $PLUGINS
         if: "!cancelled() && steps.ready.outcome == 'success'"
-      - run: mise run test
+      - run: mise run test ${{ matrix.part == 1 && 'framework' || '' }} $PLUGINS
         if: "!cancelled() && steps.ready.outcome == 'success'"
       # It would look the same without.
       - name: The graphics card draws, or what plays one here
@@ -83,7 +105,7 @@ jobs:
           mise x python@3.14.11 -- python scripts/host.py build/MyEffect.vst3 --both 2>&1 | tee said.txt
           grep "gpu: .* draws, through" said.txt
         env: { PYTHONUTF8: "1" }
-        if: "!cancelled() && steps.ready.outcome == 'success'"
+        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 1"
       # Writes into a compiled program, which each system has its own rules for.
       - run: |
           mise run render beep real.wav notes=C3:1 "Release=700 ms"
@@ -91,15 +113,25 @@ jobs:
           grep "0.[01] dB apart" said.txt
           mise run render echo click "Feedback=0 %" "LONGEST=0.1|2" | tee said.txt
           [ "$(grep -c "^0.1 .* 0.1 s |" said.txt)" = 1 ]
-        if: "!cancelled() && steps.ready.outcome == 'success'"
+        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 1"
       - uses: actions/upload-artifact@v4
         if: "!cancelled()"
-        with: { name: "windows-of-the-plugins-${{ matrix.os }}", path: "build/*.png", retention-days: 7 }
+        with: { name: "windows-of-the-plugins-${{ matrix.os }}-${{ matrix.part }}", path: "build/*.png", retention-days: 7 }
       - run: mise run export beep ectoplasm
-        if: "!cancelled() && steps.ready.outcome == 'success'"
+        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 1"
       - uses: actions/upload-artifact@v4
-        if: "!cancelled()"
+        if: "!cancelled() && matrix.part == 1"
         with: { name: "exported-on-${{ matrix.os }}", path: build/export, retention-days: 7 }
+      # Also after a failure, as what did compile is as good. Without what is only for this checkout, and what is old.
+      - run: rm -rf "$BLOOD_CACHE_DIR/v1/ws" && blood cache prune --max-gb 1
+        if: "!cancelled() && steps.objects.outputs.cache-hit != 'true'"
+      - uses: actions/cache/save@v4
+        if: "!cancelled() && steps.objects.outputs.cache-hit != 'true'"
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}/objs
+            ${{ env.BLOOD_CACHE_DIR }}/v1/pkgs
+          key: "${{ steps.objects.outputs.cache-primary-key }}"
 
   exported:
     needs: plugins
