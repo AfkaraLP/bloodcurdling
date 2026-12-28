@@ -153,13 +153,46 @@ pub struct Board {
     past_left: dsp.Delay, past_right: dsp.Delay, soft_left: dsp.Gentle, soft_right: dsp.Gentle
     /// How much the lid and the floor throw back, and after how many frames.
     echoes: [(u64, u64); 3], loud: [dsp.Smooth; 3]
+    /// What gets to the microphones by way of the lid, the floor and the case, and how much of it there is.
+    detours: [[Detour; 4]; 2], round: dsp.Smooth
 }
-pub fn Board.new(rate: f32) -> Board {
+/// Sends a sound a longer way round, a little of it several times, without making any pitch louder than another.
+priv struct Detour { past: dsp.Delay, frames: u64 }
+@inline
+priv fn Detour.next(mut d: Detour, x: f32) -> f32 {
+    let old = d.past.ago(d.frames)
+    let y = x - 0.62 * old
+    d.past.push(y)
+    old + 0.62 * y
+}
+/// How long each way round is, in seconds. None is a multiple of another.
+priv const WAYS: [f32; 4] = [0.001_13, 0.001_97, 0.003_31, 0.005_57]
+pub fn Board.new(rate: f32, lid: Lid, away: f32) -> Board {
     let z = dsp.wide.all(0.0)
     let still = Vec.filled(RIBS, Rib { y: z, v: z, pull: z, keep: z, from_left: z, from_right: z, left: z, right: z })
     let (d, g, s) = (dsp.Delay.new(rate, 0.02), dsp.Gentle.new(3600.0, rate), dsp.Smooth.new(rate, 0.05, 0.0))
     let at = (0.0025 * rate).to_u64()
-    Board { ribs: [still.clone(), still], now: 0, rings: 0, rate, past_left: d.clone(), past_right: d, soft_left: g, soft_right: g, echoes: [(at, at + 13), (at * 2, at * 2 - 11), (at * 3, at * 3 + 31)], loud: [s; 3] }
+    let b = Board { ribs: [still.clone(), still], now: 0, rings: 0, rate, past_left: d.clone(), past_right: d, soft_left: g, soft_right: g, echoes: [(at, at + 13), (at * 2, at * 2 - 11), (at * 3, at * 3 + 31)], loud: [s; 3], detours: [detours(rate), detours(rate)], round: s }
+    b.settle(lid, away)
+    b
+}
+priv fn detours(rate: f32) -> [Detour; 4] {
+    let d = dsp.Delay.new(rate, 0.008)
+    let long = [(w * rate).to_u64() for w in WAYS]
+    [Detour { past: d.clone(), frames: long[0] }, Detour { past: d.clone(), frames: long[1] }, Detour { past: d.clone(), frames: long[2] }, Detour { past: d, frames: long[3] }]
+}
+/// How much the lid, the floor and the distance add.
+priv fn thrown_back(lid: Lid, away: f32) -> [f32; 3] {
+    let bounce: f32 = match lid { .Closed => 0.10, .Half => 0.24, .Open => 0.32 }
+    [bounce, -bounce * 0.55, 0.30 * away]
+}
+/// Puts a smoothed number where it belongs at once, for when nobody can hear it jump.
+pub fn settle(mut s: dsp.Smooth, target: f32, rate: f32, seconds: f32) { if s.value() != target { s = dsp.Smooth.new(rate, seconds, target) } }
+/// While nothing sounds, the lid and the microphones go straight to where they were put.
+pub fn Board.settle(mut b: Board, lid: Lid, away: f32) {
+    let (to, rate) = (thrown_back(lid, away), b.rate)
+    for k in 0..3 { settle(mut b.loud[k], to[k], rate, 0.05) }
+    settle(mut b.round, away, rate, 0.05)
 }
 /// From here on it's the board in `table`.
 pub fn Board.change(mut b: Board, table: [f32]) {
@@ -214,8 +247,14 @@ pub fn Board.next(mut b: Board, mut left: [f32; 32], mut right: [f32; 32], mut o
 pub fn Board.under(mut b: Board, lid: Lid, away: f32, left: f32, right: f32) -> (f32, f32) {
     b.past_left.push(b.soft_left.low(left))
     b.past_right.push(b.soft_right.low(right))
-    let bounce: f32 = match lid { .Closed => 0.10, .Half => 0.24, .Open => 0.32 }
-    let (l, r, to) = (left, right, [bounce, -bounce * 0.55, 0.30 * away])
+    // From close by, the strings are heard straight away. From further off most of it has been somewhere else before, and a stroke takes some 15 ms to get to its loudest.
+    let round = b.round.next(away)
+    let (l, r) = (left, right)
+    for n in 0..4 { l = b.detours[0][n].next(l); r = b.detours[1][n].next(r) }
+    let (straight, some) = (dsp.sine(0.25 + 0.24 * round), dsp.sine(0.24 * round))
+    l = l * some + left * straight
+    r = r * some + right * straight
+    let to = thrown_back(lid, away)
     for k in 0..3 {
         let loud = b.loud[k].next(to[k])
         l += b.past_left.ago(b.echoes[k].0) * loud

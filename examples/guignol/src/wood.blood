@@ -1,0 +1,159 @@
+/// The wood that every stroke shakes. The key hits its bed, the hammer's rail jolts, and all of the case and the floor answer.
+///
+/// In a recording of all 88 keys of a real piano (changeling.blood), that's a bed of noise between the overtones, which takes a third of a second to fade.
+/// It's 30 dB below a low note, but only 10 below the highest ones, and without it a piano sounds like an organ of sines with a click in front.
+/// The lowest resonances stand alone, so each of them is an oscillator. Further up nobody can tell them apart, and there it's noise in eight
+/// bands, new with every stroke. All keys shake the same wood, so it costs the same for one note as for twenty.
+namespace guignol
+
+/// The resonances that stand alone, in Hz, and for how many seconds they ring. Measured below the notes of the highest keys, whose own strings are far above them.
+priv const PLANKS: [(f32, f32); 24] = [
+    (70.3, 0.83), (114.3, 0.89), (157.5, 0.95), (177.2, 0.98), (191.2, 0.99), (220.5, 0.91), (232.2, 0.86), (243.2, 0.82)
+    (260.0, 0.75), (271.0, 0.72), (295.2, 0.64), (308.3, 0.61), (339.8, 0.57), (356.7, 0.55), (390.4, 0.52), (416.7, 0.49)
+    (440.9, 0.47), (462.2, 0.45), (474.6, 0.45), (499.5, 0.43), (531.0, 0.41), (550.8, 0.40), (571.3, 0.39), (582.3, 0.39)
+]
+/// How loud they are, in dB.
+priv const PLANK_DB: [f32; 24] = [-63.3, -55.5, -47.2, -50.4, -45.8, -48.6, -46.6, -55.4, -62.6, -46.6, -50.9, -47.6, -52.2, -41.8, -46.5, -44.7, -50.3, -57.6, -41.2, -36.8, -42.2, -48.8, -44.7, -46.1]
+/// The middle of each band of noise above them, and how many seconds it takes to fade.
+priv const DUST_HZ: [f32; 8] = [640.0, 940.0, 1380.0, 2030.0, 2980.0, 4380.0, 6440.0, 9460.0]
+priv const DUST_SECONDS: [f32; 8] = [0.62, 0.58, 0.60, 0.64, 0.62, 0.62, 0.70, 0.70]
+/// How loud each is in dB, for the keys from A0 to C8 in seven steps.
+priv const DUST_DB: [[f32; 8]; 7] = [
+    [-66.0, -27.7, -42.4, -54.2, -75.7, -108.9, -109.9, -110.9]
+    [-60.1, -30.2, -46.9, -57.9, -70.0, -104.5, -105.5, -106.5]
+    [-55.8, -36.8, -57.6, -61.8, -65.9, -98.5, -99.5, -100.5]
+    [-51.7, -36.8, -66.3, -67.3, -68.3, -91.3, -93.6, -94.9]
+    [-47.7, -25.1, -64.4, -65.4, -66.4, -83.2, -102.0, -106.2]
+    [-48.2, -14.4, -50.7, -51.7, -52.7, -71.1, -106.8, -109.9]
+    [-42.9, -9.5, -31.7, -32.7, -33.7, -62.0, -102.7, -109.5]
+]
+
+/// Eight resonances, and what each microphone hears of them.
+@derive(Copy)
+priv struct Plank { y: simd<f32, 8>, v: simd<f32, 8>, pull: simd<f32, 8>, keep: simd<f32, 8>, left: simd<f32, 8>, right: simd<f32, 8> }
+/// Two filters in a row for each of eight bands.
+@derive(Copy)
+priv struct Sieve { a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8> }
+pub struct Wood {
+    planks: [Plank; 3]
+    /// How loud each band is going to be, how loud it is, and what a frame leaves of that.
+    dust: simd<f32, 8>, now: simd<f32, 8>, fades: simd<f32, 8>, rises: f32
+    /// What the filters are made of.
+    g: simd<f32, 8>, h: simd<f32, 8>, sieves: [Sieve; 2]
+    here: dsp.wide.Noise, there: dsp.wide.Noise
+    rate: f32, count: u64
+    pub is_awake: bool
+}
+priv const NARROW: f32 = 0.75
+
+pub fn Wood.new(rate: f32) -> Wood {
+    let z = dsp.wide.all(0.0)
+    let still = Plank { y: z, v: z, pull: z, keep: z, left: z, right: z }
+    let w = Wood { planks: [still; 3], dust: z, now: z, fades: z, rises: 1.0 - dsp.keep_for(rate, 0.02), g: z, h: z, sieves: [Sieve { a: z, b: z, c: z, d: z }; 2], here: dsp.wide.Noise.new(1888), there: dsp.wide.Noise.new(1987), rate, count: 0, is_awake: false }
+    for n in 0..24 {
+        let (hz, seconds) = PLANKS[n]
+        let (keep, s) = (dsp.gain(-60.0 / (seconds * rate)), (std.f32.PI * hz / rate).sin())
+        dsp.wide.put(mut w.planks[n / 8].pull, n % 8, (1.0 - keep) * (1.0 - keep) + 4.0 * keep * s * s)
+        dsp.wide.put(mut w.planks[n / 8].keep, n % 8, keep * keep)
+        // Low down the whole board moves, and both microphones hear the same.
+        let side = (0.12 + 0.035 * n.to_f32()) * chance(n, 151)
+        dsp.wide.put(mut w.planks[n / 8].left, n % 8, 1.0 + side)
+        dsp.wide.put(mut w.planks[n / 8].right, n % 8, (1.0 - side) * (if n > 9 && chance(n, 152) > 0.45 { -1.0 } else { 1.0 }))
+    }
+    for i in 0..8 {
+        let g = (std.f32.PI * (DUST_HZ[i] / rate).min(0.45)).tan()
+        dsp.wide.put(mut w.g, i, g)
+        dsp.wide.put(mut w.h, i, 1.0 / (1.0 + g * (g + NARROW)))
+        dsp.wide.put(mut w.fades, i, dsp.gain(-60.0 / (DUST_SECONDS[i] * rate)))
+    }
+    w
+}
+/// How a stroke shakes it.
+@derive(Copy)
+pub struct Jolt {
+    /// How fast the hammer was, as a part of a firm touch.
+    pub hard: f32
+    pub loud: f32
+    /// How much louder or softer it gets with each octave above 500 Hz, in dB.
+    pub tilt: f32
+    /// How much this one is unlike the last.
+    pub varies: f32
+}
+pub fn Wood.shake(mut w: Wood, key: u64, j: Jolt) {
+    if j.loud <= 0.0 { return }
+    w.count += 1
+    w.is_awake = true
+    // The light hammers at the top have short strings to push against, and more of the blow goes into the wood.
+    let high = 7.0 * ((key.to_f32() - 64.0) / 12.0).clamp(0.0, 1.0)
+    for n in 0..24 {
+        let hz = PLANKS[n].0
+        // Each key stands somewhere else on it, which is what a neighbour sounds different by.
+        let much = dsp.gain(PLANK_DB[n] + high + 3.0 * chance(key * 24 + n, 161) + 4.0 * j.varies * chance(w.count * 24 + n, 162)) * j.loud * j.hard
+        let push = much * std.f32.TAU * hz / w.rate * (if chance(key * 24 + n, 163) < 0.0 { -1.0 } else { 1.0 })
+        dsp.wide.put(mut w.planks[n / 8].v, n % 8, w.planks[n / 8].v.lane(n % 8) + push)
+    }
+    let x = (key.to_f32() / (KEYS - 1).to_f32() * 6.0).min(5.999)
+    let i = x.to_u64()
+    for b in 0..8 {
+        // A harder touch is brighter here too.
+        let up = b.to_f32() / 7.0
+        let db = dsp.mix(DUST_DB[i][b], DUST_DB[i + 1][b], x - i.to_f32()) + j.tilt * dsp.log2(DUST_HZ[b] / 500.0) + 3.0 * j.varies * chance(w.count * 8 + b, 164)
+        let more = dsp.gain(db) * j.loud * dsp.exp2(dsp.log2(j.hard.max(0.001)) * (1.0 + 0.7 * up))
+        let was = w.dust.lane(b)
+        dsp.wide.put(mut w.dust, b, (was * was + more * more).sqrt())
+    }
+}
+/// Puts it to sleep when nobody hears it any more. Once every [[TICK]] frames.
+pub fn Wood.tick(mut w: Wood) {
+    if !w.is_awake { return }
+    let most = (w.dust + w.now).reduce_max()
+    for p in w.planks { most = most.max((p.y * p.y + p.v * p.v / p.pull).reduce_max().sqrt()) }
+    if most > 1.0e-4 { return }
+    let z = dsp.wide.all(0.0)
+    w.is_awake = false
+    w.dust = z
+    w.now = z
+    for i in 0..3 { w.planks[i].y = z; w.planks[i].v = z }
+    w.sieves = [Sieve { a: z, b: z, c: z, d: z }; 2]
+    w.here.restart()
+    w.there.restart()
+}
+@inline
+priv fn sift(mut s: Sieve, g: simd<f32, 8>, h: simd<f32, 8>, x: simd<f32, 8>) -> simd<f32, 8> {
+    let (two, k) = (dsp.wide.all(2.0), dsp.wide.all(NARROW))
+    let v = (s.a + g * (x - s.b)) * h
+    s.b += two * g * v
+    s.a = two * v - s.a
+    let v = v * k
+    let u = (s.c + g * (v - s.d)) * h
+    s.d += two * g * u
+    s.c = two * u - s.c
+    u * k
+}
+/// Adds `frames` of it to both sides.
+pub fn Wood.next(mut w: Wood, mut left: [f32; 32], mut right: [f32; 32], frames: u64) {
+    let (a, b, c) = (w.planks[0], w.planks[1], w.planks[2])
+    let (l, r) = (w.sieves[0], w.sieves[1])
+    let (dust, now, rises) = (w.dust, w.now, dsp.wide.all(w.rises))
+    for i in 0..frames {
+        a.v = a.v * a.keep - a.y * a.pull
+        b.v = b.v * b.keep - b.y * b.pull
+        c.v = c.v * c.keep - c.y * c.pull
+        a.y += a.v
+        b.y += b.v
+        c.y += c.v
+        dust *= w.fades
+        now += (dust - now) * rises
+        let (x, y) = (w.here.next(), w.there.next())
+        let (p, q) = (sift(mut l, w.g, w.h, x * now), sift(mut r, w.g, w.h, (x * dsp.wide.all(0.45) + y * dsp.wide.all(0.89)) * now))
+        left[i] += dsp.wide.sum(c.y.fma(c.left, b.y.fma(b.left, a.y.fma(a.left, p))))
+        right[i] += dsp.wide.sum(c.y.fma(c.right, b.y.fma(b.right, a.y.fma(a.right, q))))
+    }
+    w.planks[0] = a
+    w.planks[1] = b
+    w.planks[2] = c
+    w.sieves[0] = l
+    w.sieves[1] = r
+    w.dust = dust
+    w.now = now
+}

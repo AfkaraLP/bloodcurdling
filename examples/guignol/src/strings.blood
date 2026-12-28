@@ -73,7 +73,7 @@ priv const CRACK: f32 = 1500.0
 
 /// How a key is struck.
 @derive(Copy)
-pub struct Blow { pub speed: f32, pub firm: f32, pub bite: f32, pub weight: f32, pub soft: f32, pub knock: f32, pub crack: f32, pub iron: f32 }
+pub struct Blow { pub speed: f32, pub firm: f32, pub bite: f32, pub weight: f32, pub soft: f32, pub knock: f32, pub crack: f32, pub iron: f32, pub varies: f32, pub count: u64 }
 
 /// A hammer sets out for the strings of key number `key`.
 pub fn Key.strike(mut k: Key, key: u64, table: [f32], from: u64, blow: Blow, rate: f32) {
@@ -96,6 +96,13 @@ pub fn Key.strike(mut k: Key, key: u64, table: [f32], from: u64, blow: Blow, rat
         }
         k.contact[g].hit = group(table, row, g, HIT) * (1.0 - blow.soft) + group(table, row, g, SOFT_HIT) * blow.soft
         k.contact[g].push = group(table, row, g, PUSH) * (1.0 - blow.soft) + group(table, row, g, SOFT_PUSH) * blow.soft
+        // The felt never lands twice in the same way, so a stroke has a little more of one overtone and less of the next. All strings of one overtone get the same.
+        if blow.varies > 0.0 {
+            let much = dsp.wide.all(1.0)
+            for i in 0..8 { dsp.wide.put(mut much, i, 1.0 + 0.45 * blow.varies * chance(blow.count * 211 + (g * 8 + i) / 3, 171)) }
+            k.contact[g].hit *= much
+            k.contact[g].push *= much
+        }
     }
     if k.from != from {
         k.iron.pull = group(table, row, IRON, PULL)

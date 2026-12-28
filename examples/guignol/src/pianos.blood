@@ -30,6 +30,8 @@ pub struct Build {
     /// How far the keys are spread from left to right.
     pub wide: f32
     pub level: f32
+    /// How much more of the wood is heard under each stroke, in dB.
+    pub thump: f32
     /// Whether it's the copy, with what was measured key by key.
     pub copied: bool
 }
@@ -38,22 +40,22 @@ pub fn Piano.build(p: Piano) -> Build {
     let grand = Build {
         long: 1.95, stiff: 1.0, top: 0.0, body: 0.0, boom: 1.0
         hard: 0.0, bite: 0.0, weight: 1.0, speed: 1.0, strike: 1.0, drain: 1.0, ring: 1.0
-        low: 52.0, wood: 1.0, tilt: 0.0, honk: 1000.0, honk_db: 0.0, sour: 1.0, worn: 0.25, damp: 1.0, knock: 1.0, iron: 1.0, shifts: true, wide: 0.42, level: 0.0, copied: false
+        low: 52.0, wood: 1.0, tilt: 0.0, honk: 1000.0, honk_db: 0.0, sour: 1.0, worn: 0.25, damp: 1.0, knock: 1.0, iron: 1.0, shifts: true, wide: 0.42, level: 0.0, thump: -8.0, copied: false
     }
     match p {
         .Leviathan | .Creature => grand
-        .Countess => Build { long: 1.45, stiff: 1.35, hard: -1.1, bite: -0.12, weight: 0.95, strike: 1.05, drain: 0.85, ring: 0.55, low: 64.0, wood: 1.25, tilt: -1.6, honk: 420.0, honk_db: 2.5, sour: 0.6, worn: 0.4, damp: 0.85, knock: 1.1, iron: 0.6, wide: 0.36, level: -0.5, ..grand }
-        .Widow => Build { long: 1.16, stiff: 2.3, hard: -0.3, weight: 0.85, strike: 0.95, drain: 1.35, ring: 0.42, low: 88.0, wood: 1.4, tilt: -0.8, honk: 620.0, honk_db: 4.0, sour: 1.7, worn: 0.8, damp: 0.6, knock: 1.7, iron: 0.8, shifts: false, wide: 0.24, level: -1.0, ..grand }
-        .Shroud => Build { long: 1.25, stiff: 1.9, hard: -1.4, bite: -0.5, weight: 1.25, speed: 0.8, drain: 0.9, ring: 0.45, low: 78.0, wood: 1.3, tilt: -2.6, honk: 330.0, honk_db: 2.5, sour: 0.7, worn: 0.5, damp: 0.7, knock: 1.8, iron: 0.1, shifts: false, wide: 0.30, level: -2.5, ..grand }
-        .Revenant => Build { long: 1.55, stiff: 0.55, hard: 1.0, bite: -0.35, weight: 0.36, speed: 1.15, strike: 0.82, drain: 1.5, ring: 0.27, low: 96.0, wood: 0.8, tilt: 0.6, honk: 1500.0, honk_db: 3.0, sour: 1.0, worn: 0.45, damp: 1.5, knock: 1.2, iron: 0.15, wide: 0.34, level: 4.0, ..grand }
-        .Rattlebones => Build { long: 1.12, stiff: 2.6, hard: 4.6, bite: -0.25, weight: 0.8, strike: 0.9, drain: 1.6, ring: 0.33, low: 98.0, wood: 1.2, tilt: 1.4, honk: 1250.0, honk_db: 4.0, sour: 7.5, worn: 1.0, damp: 0.55, knock: 1.9, iron: 0.8, shifts: false, wide: 0.24, level: 3.0, ..grand }
+        .Countess => Build { long: 1.45, stiff: 1.35, hard: -1.1, bite: -0.12, weight: 0.95, strike: 1.05, drain: 0.85, ring: 0.55, low: 64.0, wood: 1.25, tilt: -1.6, honk: 420.0, honk_db: 2.5, sour: 0.6, worn: 0.4, damp: 0.85, knock: 1.1, iron: 0.6, wide: 0.36, level: -0.5, thump: -6.0, ..grand }
+        .Widow => Build { long: 1.16, stiff: 2.3, hard: -0.3, weight: 0.85, strike: 0.95, drain: 1.35, ring: 0.42, low: 88.0, wood: 1.4, tilt: -0.8, honk: 620.0, honk_db: 4.0, sour: 1.7, worn: 0.8, damp: 0.6, knock: 1.7, iron: 0.8, shifts: false, wide: 0.24, level: -1.0, thump: -3.0, ..grand }
+        .Shroud => Build { long: 1.25, stiff: 1.9, hard: -1.4, bite: -0.5, weight: 1.25, speed: 0.8, drain: 0.9, ring: 0.45, low: 78.0, wood: 1.3, tilt: -2.6, honk: 330.0, honk_db: 2.5, sour: 0.7, worn: 0.5, damp: 0.7, knock: 1.8, iron: 0.1, shifts: false, wide: 0.30, level: -2.5, thump: -5.0, ..grand }
+        .Revenant => Build { long: 1.55, stiff: 0.55, hard: 1.0, bite: -0.35, weight: 0.36, speed: 1.15, strike: 0.82, drain: 1.5, ring: 0.27, low: 96.0, wood: 0.8, tilt: 0.6, honk: 1500.0, honk_db: 3.0, sour: 1.0, worn: 0.45, damp: 1.5, knock: 1.2, iron: 0.15, wide: 0.34, level: 4.0, thump: -6.0, ..grand }
+        .Rattlebones => Build { long: 1.12, stiff: 2.6, hard: 4.6, bite: -0.25, weight: 0.8, strike: 0.9, drain: 1.6, ring: 0.33, low: 98.0, wood: 1.2, tilt: 1.4, honk: 1250.0, honk_db: 4.0, sour: 7.5, worn: 1.0, damp: 0.55, knock: 1.9, iron: 0.8, shifts: false, wide: 0.24, level: 3.0, thump: -3.0, ..grand }
         .Moth => Build {
             long: 1.28, stiff: 1.37, hard: -2.52, top: 3.08, bite: -0.30, weight: 1.37, speed: 0.8, strike: 0.97, drain: 0.36, ring: 0.66, low: 49.0, body: 4.9, boom: 0.17, wood: 0.88, tilt: -4.27, honk: 317.0, honk_db: -7.3
-            sour: 1.40, worn: 0.5, damp: 0.7, knock: 0.72, iron: 0.1, shifts: false, wide: 0.51, level: -2.5, copied: false
+            sour: 1.40, worn: 0.5, damp: 0.7, knock: 0.72, iron: 0.1, shifts: false, wide: 0.51, level: -2.5, thump: -5.0, copied: false
         }
         .Changeling => Build {
-            long: 1.05, stiff: 1.0, hard: 0.61, top: 1.2, bite: 0.25, weight: 0.89, speed: 1.036, strike: 1.008, drain: 1.0, ring: 1.0, low: 62.5, body: 8.0, boom: 1.0, wood: 1.0, tilt: -1.09, honk: 250.0, honk_db: 9.6
-            sour: 0.0, worn: 0.25, damp: 3.1, knock: 0.3, iron: 0.4, shifts: true, wide: 0.30, level: -5.0, copied: true
+            long: 1.05, stiff: 1.0, hard: 2.4, top: 1.6, bite: 0.25, weight: 0.89, speed: 1.036, strike: 1.008, drain: 1.0, ring: 1.0, low: 62.5, body: -7.0, boom: 0.6, wood: 1.0, tilt: -1.09, honk: 250.0, honk_db: 0.0
+            sour: 0.0, worn: 0.25, damp: 1.0, knock: 0.12, iron: 0.4, shifts: true, wide: 0.30, level: -5.0, thump: 0.0, copied: true
         }
     }
 }

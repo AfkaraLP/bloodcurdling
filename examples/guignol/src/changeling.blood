@@ -1,77 +1,65 @@
-/// The piano that is a copy of a real one: a Hyundai grand of 4'7", not tuned in six years, of which there is a recording of every E flat from the first to the last.
+/// The piano that is a copy of a real one: a Hyundai grand of 4'7", not tuned in six years, of which there are two recordings: one of every key, and
+/// one of the E flats, held for longer.
 ///
-/// Its [[Build]] was found by a search, like the others'. What no number of a build can say is here, for those seven keys: how they are tuned,
-/// how stiff their strings turned out, and how loud each of their overtones is and how fast it fades. The keys between them take what can be told from their neighbours.
+/// Its [[Build]] is that of a small grand, like the others. What no number of a build can say was measured key by key, and is in measured.blood: how each is
+/// tuned, how stiff its strings turned out and how far they have drifted apart, how loud each of its overtones is, and how fast it fades.
 namespace guignol
 
-/// The E flats, from the first, are an octave apart.
-priv const FIRST: u64 = 27
-priv fn between(note: f32, at: [f32; 7]) -> f32 {
-    let x = ((note - FIRST.to_f32()) / 12.0).clamp(0.0, 6.0)
-    let i = std.num.min(x.to_u64(), 5)
-    dsp.mix(at[i], at[i + 1], x - i.to_f32())
+/// One key of it.
+@derive(Copy)
+pub struct Copied {
+    /// How many cents it's away from equal temperament, and how much stiffer than usual its strings are.
+    pub cents: f32, pub stiff: f32
+    /// How fast its damper works, and how much louder than usual its hammer is voiced, in dB.
+    pub damp: f32, pub voice: f32
+    /// How far each of its strings is from the middle between them, in cents, and how hard the hammer hits it.
+    pub apart: [f64; 3], pub hits: [f64; 3]
+    /// Where its overtones begin in the lists, and how many there are.
+    first: u64, count: u64
 }
-/// Which of the seven it is, if it's one of them.
-priv fn nth(note: u64) -> Option<u64> { if note >= FIRST && note <= 99 && (note - FIRST) % 12 == 0 { .Some((note - FIRST) / 12) } else { .None } }
+priv fn part(x: i32) -> f32 { x.to_f32() * 0.01 }
+pub fn copied(note: u64) -> Copied {
+    let key = std.num.min(std.num.max(note, LOWEST) - LOWEST, KEYS - 1)
+    let first: u64 = 0
+    for k in 0..key { first += EACH_KEY[k][10].to_u64() }
+    let r = EACH_KEY[key]
+    Copied {
+        cents: part(r[0]) * 10.0, stiff: part(r[1]), damp: part(r[2]), voice: part(r[3]) * 10.0
+        apart: [part(r[4]).to_f64(), part(r[5]).to_f64(), part(r[6]).to_f64()], hits: [part(r[7]).to_f64(), part(r[8]).to_f64(), part(r[9]).to_f64()]
+        first, count: r[10].to_u64()
+    }
+}
+/// How many cents each key is away from equal temperament. B1 to F2 are all sharp by the same: they share a piece of the bridge.
+pub fn copied_cents(note: u64) -> f32 { part(EACH_KEY[note - LOWEST][0]) * 10.0 }
+pub fn copied_stiffness(note: f32) -> f32 { part(EACH_KEY[std.num.min(note.to_u64(), LOWEST + KEYS - 1) - LOWEST][1]) }
 
-/// How many cents it's away from equal temperament. The third E flat is sharp on its own.
-pub fn copied_cents(note: u64) -> f32 { between(note.to_f32(), [-7.3, 0.5, 2.0, 2.7, 6.6, 4.2, 7.0]) + (if note == 51 { 12.8 } else { 0.0 }) }
-/// How much stiffer than usual its strings are.
-pub fn copied_stiffness(note: f32) -> f32 { between(note, [1.33, 1.20, 1.06, 0.995, 0.925, 0.885, 1.085]) }
-/// How hard its hammers knock on the board, and how much more of a crack that has. That's most of what is heard of the highest keys.
-pub fn copied_knock(note: f32) -> (f32, f32) {
-    (dsp.gain(between(note, [-15.0, -15.0, -15.0, -15.0, -15.0, -15.0, -15.0]))
-    , dsp.gain(between(note, [16.0, 16.0, 16.0, 26.0, 26.0, 25.0, 25.0])))
+/// What is special about one overtone: how much louder it is, in dB, and how much more so where the phone lay that recorded it, how many times as much of it the wire loses and the bridge takes, how far that pulls it
+/// off its pitch, and how many cents it's away from it anyway.
+@derive(Copy)
+pub struct Special { pub louder: f32, pub place: f32, pub wire: f32, pub bridge: f32, pub lean: f32, pub bent: f32 }
+pub fn Copied.overtone(k: Copied, n: u64) -> Special {
+    if n <= k.count { let i = k.first + n - 1; return Special { louder: part(LOUDER[i]) * 10.0, place: part(PLACE[i]) * 10.0, wire: part(WIRE[i]), bridge: part(BRIDGE[i]), lean: part(LEAN[i]), bent: part(BENT[i]) } }
+    // Those above were too soft to measure, so they go on like the last ones that weren't.
+    let some = std.num.min(k.count, 5)
+    let (louder, wire, bridge): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for i in k.first + k.count - some..k.first + k.count { louder += part(LOUDER[i]) * 10.0; wire += part(WIRE[i]); bridge += part(BRIDGE[i]) }
+    let each = 1.0 / some.to_f32()
+    Special { louder: louder * each, place: 0.0, wire: wire * each, bridge: bridge * each, lean: 0.0, bent: 0.0 }
 }
-/// How much louder than usual its hammers are voiced, in dB. The recording has less of the fifth E flat, but also of every other overtone near 625 Hz: that was the place of the microphone.
-pub fn copied_voice(note: f32) -> f32 { between(note, [-4.0, -0.3, -5.0, -0.6, 2.8, 5.7, 5.7]) }
-
-/// How far each of its strings is from the middle between them, in cents, and how hard the hammer hits it. That's what makes the sixth E flat beat.
-pub fn copied_strings(note: u64) -> ([f64; 3], [f64; 3]) {
-    if nth(note) is .Some(i) { return (SLACK[i], HITS[i]) }
-    // A key that wasn't recorded is about as well tuned as the next one down that was, but not in the same way.
-    let i = std.num.min((std.num.max(note, FIRST) - FIRST) / 12, 6)
-    let (k, much) = (note % 3, 0.5 + 0.4 * chance(note, 16).to_f64())
-    let (a, h) = (SLACK[i], HITS[i])
-    ([a[k] * much, a[(k + 1) % 3] * much, a[(k + 2) % 3] * much], [h[(k + 1) % 3].max(0.5), h[(k + 2) % 3].max(0.5), h[k].max(0.5)])
+/// How loud overtone `n` would be if it were as loud as those beside it.
+pub fn Copied.even(k: Copied, n: u64) -> f32 {
+    let (sum, many): (f32, f32) = (0.0, 0.0)
+    for i in (if n > 4 { n - 4 } else { 1 })..n + 5 { sum += k.overtone(i).louder; many += 1.0 }
+    sum / many
 }
-priv const SLACK: [[f64; 3]; 7] = [[0.00, 0.00, 0.00], [-0.17, 0.17, 0.00], [0.00, 0.00, 0.00], [-1.00, -1.00, 2.00], [-0.60, -0.30, 0.90], [-2.10, 0.90, 1.20], [-0.23, -0.23, 0.47]]
-priv const HITS: [[f64; 3]; 7] = [[1.00, 1.20, 0.00], [1.50, 0.50, 0.00], [1.00, 1.00, 1.00], [1.00, 1.50, 0.50], [1.50, 1.00, 0.50], [0.50, 1.00, 1.50], [0.50, 2.00, 0.50]]
-
-/// How many overtones of each were measured.
-priv const HEARD: u64 = 40
-/// How much louder each is than the build alone would make it, in dB.
-priv const LOUDER: [[f32; 40]; 7] = [
-    [-20.0, -7.2, -9.5, -8.1, -2.1, -2.6, 11.6, -1.9, 6.1, -0.1, 1.6, -7.3, -15.4, -5.7, 11.2, 7.8, 2.3, -1.6, -2.5, -3.2, -2.1, -2.5, 8.1, -7.0, 4.0, 2.1, 4.2, 3.2, 3.6, 7.7, -5.5, -11.0, 6.2, -6.9, -0.5, 1.4, -0.9, 5.7, -2.9, -12.5]
-    [0.3, -4.9, -2.3, -8.4, -9.1, -12.5, -9.6, 7.8, 4.6, -0.8, 5.2, -4.4, -3.4, 0.4, 2.0, 14.0, -0.5, 0.7, -5.5, -1.0, -1.7, 7.8, 9.6, 13.8, 14.0, 2.8, -12.4, -13.4, -2.1, -3.2, 13.0, 12.7, 0.0, -0.2, -9.1, 2.7, 13.8, -0.7, -1.8, 6.0]
-    [4.2, -1.8, 3.0, 3.3, -6.5, 8.6, 2.8, 14.0, 6.1, 0.8, -3.8, -2.7, 2.4, -3.1, 3.0, 10.7, -8.9, 5.7, -10.5, 11.6, 4.5, -6.2, 2.0, 10.0, 10.0, 4.0, 0.0, 1.2, 6.3, 0.8, 0.8, 7.8, 10.0, 0.0, 7.3, 8.9, 0.0, 9.4, 10.0, 10.0]
-    [-1.9, -12.4, -0.9, 1.8, 0.5, -14.0, -8.1, 14.0, -3.0, 1.0, 2.2, -3.1, 1.2, 2.5, 7.5, 10.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    [0.2, 4.9, -14.4, -1.8, 7.3, 10.0, 0.3, 0.0, 10.0, 10.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    [1.9, 6.1, 1.1, 5.6, 9.2, 8.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    [-3.6, 6.0, 7.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-]
-/// How many times as much of each the wire loses.
-priv const WIRE: [[f32; 24]; 7] = [
-    [5.00, 1.12, 1.51, 1.12, 1.12, 1.12, 2.75, 2.04, 1.51, 0.83, 1.12, 1.51, 0.83, 1.51, 1.12, 2.75, 1.12, 2.04, 1.51, 0.34, 0.34, 0.34, 3.71, 0.34]
-    [2.04, 0.46, 2.04, 0.83, 0.61, 0.61, 0.83, 0.46, 0.61, 0.83, 0.61, 0.46, 0.83, 0.83, 0.46, 0.83, 0.46, 0.46, 0.61, 0.61, 1.12, 0.83, 0.83, 0.46]
-    [2.04, 1.51, 0.83, 0.83, 2.04, 0.83, 0.61, 1.12, 1.12, 0.61, 0.61, 0.46, 0.61, 0.61, 0.61, 0.83, 0.83, 0.61, 0.61, 0.83, 0.46, 0.34, 0.61, 0.25]
-    [1.12, 1.12, 1.12, 0.83, 1.51, 0.46, 1.51, 1.51, 1.51, 1.51, 2.04, 1.51, 2.75, 1.12, 2.75, 1.12, 1.12, 1.59, 1.59, 1.59, 1.59, 1.59, 1.59, 1.59]
-    [0.61, 0.83, 0.83, 0.25, 0.83, 1.51, 0.25, 0.50, 0.25, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50, 0.50]
-    [0.61, 1.12, 0.83, 1.12, 0.34, 0.74, 0.74, 0.74, 0.74, 0.74, 0.74, 0.74, 0.74, 0.74, 0.74, 0.74, 0.74, 0.74, 0.74, 0.74, 0.74, 0.74, 0.74, 0.74]
-    [0.83, 1.51, 0.46, 0.83, 0.83, 0.83, 0.83, 0.83, 0.83, 0.83, 0.83, 0.83, 0.83, 0.83, 0.83, 0.83, 0.83, 0.83, 0.83, 0.83, 0.83, 0.83, 0.83, 0.83]
-]
-/// How many times as much of each goes through the bridge.
-priv const BRIDGE: [[f32; 24]; 7] = [
-    [6.00, 1.53, 1.53, 4.26, 3.03, 4.26, 6.00, 6.00, 4.26, 1.09, 1.09, 1.53, 1.09, 1.53, 0.77, 1.53, 1.09, 4.26, 1.09, 0.39, 0.39, 0.39, 1.09, 0.39]
-    [3.03, 6.00, 1.09, 0.77, 0.28, 0.28, 0.39, 0.20, 0.28, 0.55, 0.28, 0.28, 0.77, 0.39, 0.20, 1.09, 0.28, 0.55, 0.39, 0.20, 0.77, 0.39, 0.77, 1.09]
-    [0.77, 0.55, 1.53, 1.09, 1.09, 1.09, 0.20, 1.09, 1.53, 0.39, 0.28, 0.20, 0.77, 0.39, 0.28, 0.55, 0.39, 0.55, 0.55, 0.77, 0.77, 0.20, 0.55, 0.14]
-    [0.55, 0.77, 0.20, 0.20, 0.55, 0.39, 0.28, 0.55, 0.28, 0.39, 0.39, 0.39, 0.39, 0.39, 0.39, 0.39, 0.55, 0.41, 0.41, 0.41, 0.41, 0.41, 0.41, 0.41]
-    [0.55, 0.10, 0.20, 0.39, 0.20, 4.26, 0.55, 0.65, 2.15, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65, 0.65]
-    [0.28, 0.14, 0.20, 0.39, 0.28, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24, 0.24]
-    [0.20, 0.05, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10, 0.10]
-]
-/// What is special about overtone `n`: how much louder it is, in dB, how many times as much of it the wire loses, and the same for the bridge.
-pub fn copied_overtone(note: u64, n: u64) -> (f32, f32, f32) {
-    if nth(note) is .Some(i) { let k = std.num.min(n, 24) - 1; return (if n <= HEARD { LOUDER[i][n - 1] } else { 0.0 }, WIRE[i][k], BRIDGE[i][k]) }
-    (0.0, between(note.to_f32(), [1.78, 0.93, 1.10, 1.18, 0.62, 0.74, 0.87]), between(note.to_f32(), [2.61, 1.06, 0.68, 0.43, 0.38, 0.24, 0.12]))
+/// How much of its damper overtone `n` feels. In the bass that lies an eighth of the way along the string, where overtone 8 stands still and gets away.
+/// In the shorter strings above no overtone was seen to last longer than the others.
+pub fn copied_damping(note: u64, n: u64) -> f64 {
+    if note > 40 { return 1.0 }
+    let still = (n.to_f64() * std.f64.TAU * 0.06).sin()
+    0.7 + 0.6 * still * still
 }
+/// How much softer the big hammers of the bass are than those above.
+pub fn copied_felt(note: f32) -> f32 { 3.0 * ((42.0 - note) / 16.0).clamp(0.0, 1.0) }
+/// How hard its hammers knock on the board, and how much more of a crack that has. It's little: most of what is heard of the blow is the case around it (wood.blood).
+pub fn copied_knock(note: f32) -> (f32, f32) { (dsp.gain(-34.0), dsp.gain(across(note, [4.0, 4.0, 4.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]))) }

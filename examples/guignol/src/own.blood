@@ -67,6 +67,8 @@ pub struct Own {
     wide: Percent
     @vst.Params(default: "0 dB", name: "Loudness")
     level: Boost
+    @vst.Params(default: "-8 dB", name: "Case")
+    thump: Boost
     /// Whether the soft pedal shifts the hammers to fewer strings. Otherwise it only brings them closer.
     shifts: bool = true
 }
@@ -76,7 +78,7 @@ pub fn Own.build(o: Own) -> Build {
         long: o.long, stiff: o.stiff, sour: o.sour, worn: o.worn, drain: o.drain, ring: o.ring
         damp: o.damp, iron: o.iron, low: o.low, wood: o.wood, tilt: o.tilt, honk: o.honk
         honk_db: o.honk_db, body: o.body, boom: o.boom, knock: o.knock, wide: o.wide, level: o.level
-        shifts: o.shifts, copied: false
+        thump: o.thump, shifts: o.shifts, copied: false
     }
 }
 /// Whether the strings have to be worked out again, or the soundboard. The hammers are taken as they are with every stroke.
@@ -92,7 +94,7 @@ pub fn Own.has_other_board(a: Own, b: Own) -> bool {
 pub fn Params.build(p: Params) -> Build { if p.piano == .Creature { p.own.build() } else { p.piano.build() } }
 
 /// Each knob of the workshop, its name, and where it stands for another piano: the hammers, the strings and the board, two rows each.
-pub fn knobs(b: Build) -> [(Own.Id, str, f32); 24] {
+pub fn knobs(b: Build) -> [(Own.Id, str, f32); 25] {
     [
         (.Hard, "HARDNESS", b.hard)
         (.Weight, "WEIGHT", b.weight)
@@ -116,6 +118,7 @@ pub fn knobs(b: Build) -> [(Own.Id, str, f32); 24] {
         (.Body, "THUMP", b.body)
         (.Boom, "THUMP LENGTH", b.boom)
         (.Knock, "KNOCK", b.knock)
+        (.Thump, "CASE", b.thump)
         (.Wide, "SPREAD", b.wide)
         (.Level, "LOUDNESS", b.level)
     ]

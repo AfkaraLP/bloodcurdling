@@ -127,7 +127,7 @@ priv fn Face.works(mut face: Face, mut ui: panel.Ui, p: Piano) {
 
 // --- Pedals
 
-pub fn pedal_x(n: u64) -> f32 { let l = lyre(); l.x + l.width * (0.5 + 0.30 * (n.to_f32() - 1.0)) }
+pub fn pedal_x(n: u64) -> f32 { let l = lyre(); l.x + l.width * (0.5 + 0.34 * (n.to_f32() - 1.0)) }
 /// What the mouse can take hold of.
 pub fn pedal_rect(n: u64) -> panel.Rect { let l = lyre(); panel.rect(pedal_x(n) - 25.0, l.y + 14.0, 50.0, 108.0) }
 /// The outline of a pedal, and the same stretched and moved.
@@ -264,11 +264,11 @@ priv fn workshop(mut ui: panel.Ui, p: Params) {
             ui.set(vst.within(Params.Id.Own, Own.Id.Shifts), if b.shifts { 1.0 } else { 0.0 })
         }
     }
-    for (x, text) in [(0.0f32, "HAMMERS"), (3.0, "STRINGS"), (7.0, "SOUNDBOARD")] { ui.text(panel.rect(r.x + 24.0 + 92.0 * x, r.y + 38.0, 90.0, 12.0), 8.5, .Left, panel.hex(BLOOD), text) }
-    let shift = panel.rect(r.x + 92.0, r.y + 38.0, 190.0, 12.0)
+    for (x, text) in [(0.0f32, "HAMMERS"), (3.0, "STRINGS"), (7.0, "SOUNDBOARD")] { ui.text(panel.rect(r.x + 24.0 + 85.0 * x, r.y + 38.0, 90.0, 12.0), 8.5, .Left, panel.hex(BLOOD), text) }
+    let shift = panel.rect(r.x + 80.0, r.y + 38.0, 180.0, 12.0)
     if word(mut ui, "shifts", 0, shift, .Right, if p.own.shifts { "SOFT PEDAL SHIFTS THEM" } else { "SOFT PEDAL LIFTS THEM" }) { ui.set(vst.within(Params.Id.Own, Own.Id.Shifts), if p.own.shifts { 0.0 } else { 1.0 }) }
     let all = knobs(p.build())
-    for i in 0..24 { let (id, name, _) = all[i]; dial(mut ui, knob_at(i), 19.0, vst.within(Params.Id.Own, id), name) }
+    for i in 0..25 { let (id, name, _) = all[i]; dial(mut ui, knob_at(i), 19.0, vst.within(Params.Id.Own, id), name) }
 }
 
 priv fn controls(mut ui: panel.Ui, p: Params, mut is_building: bool) {
@@ -284,29 +284,20 @@ priv fn controls(mut ui: panel.Ui, p: Params, mut is_building: bool) {
 
     let h = hammer_card()
     title(mut ui, h, "HAMMERS")
-    dial(mut ui, at(h.x + 50.0, h.y + 70.0), 21.0, Params.Id.Hardness, "HARDNESS")
-    dial(mut ui, at(h.x + 128.0, h.y + 70.0), 21.0, Params.Id.Dynamics, "DYNAMICS")
-    dial(mut ui, at(h.x + 50.0, h.y + 170.0), 21.0, Params.Id.Strike, "STRIKE POINT")
-    dial(mut ui, at(h.x + 128.0, h.y + 170.0), 21.0, Params.Id.Action, "ACTION NOISE")
+    for (i, id, name) in [(0u64, Params.Id.Hardness, "HARDNESS"), (1, Params.Id.Bite, "BITE"), (2, Params.Id.Dynamics, "DYNAMICS"), (3, Params.Id.Varies, "VARIATION")] { dial(mut ui, at(h.x + 38.0 + 62.0 * i.to_f32(), h.y + 70.0), 18.0, id, name) }
+    for (i, id, name) in [(0u64, Params.Id.Strike, "STRIKE POINT"), (1, Params.Id.Case, "CASE"), (2, Params.Id.Action, "ACTION NOISE")] { dial(mut ui, at(h.x + 49.0 + 82.0 * i.to_f32(), h.y + 170.0), 18.0, id, name) }
 
     let s = string_card()
     title(mut ui, s, "STRINGS")
-    let x = [s.x + 46.0 + 71.0 * i.to_f32() for i in 0..5]
-    dial(mut ui, at(x[0], s.y + 70.0), 21.0, Params.Id.Sustain, "SUSTAIN")
-    dial(mut ui, at(x[1], s.y + 70.0), 21.0, Params.Id.Sympathy, "SYMPATHY")
-    dial(mut ui, at(x[2], s.y + 70.0), 21.0, Params.Id.Dampers, "DAMPERS")
-    dial(mut ui, at(x[3], s.y + 70.0), 21.0, Params.Id.Stiffness, "STIFFNESS")
-    dial(mut ui, at(x[4], s.y + 70.0), 21.0, Params.Id.Iron, "IRON")
-    dial(mut ui, at(x[0], s.y + 170.0), 21.0, Params.Id.Unison, "DETUNE")
-    dial(mut ui, at(x[1], s.y + 170.0), 21.0, Params.Id.Age, "AGE")
-    dial(mut ui, at(x[2], s.y + 170.0), 21.0, Params.Id.Stretch, "STRETCH")
-    dial(mut ui, at(x[3], s.y + 170.0), 21.0, Params.Id.Tune, "TUNE")
-    ui.menu(panel.rect(x[4] - 36.0, s.y + 158.0, 74.0, 24.0), Params.Id.Temper)
-    say(mut ui, x[4], s.y + 204.0, 8.5, faint(), "TEMPER")
+    let x = [s.x + 34.0 + 57.0 * i.to_f32() for i in 0..6]
+    for (i, id, name) in [(0u64, Params.Id.Sustain, "SUSTAIN"), (1, Params.Id.Bridge, "BRIDGE"), (2, Params.Id.Sympathy, "SYMPATHY"), (3, Params.Id.Dampers, "DAMPERS"), (4, Params.Id.Stiffness, "STIFFNESS"), (5, Params.Id.Iron, "IRON")] { dial(mut ui, at(x[i], s.y + 70.0), 18.0, id, name) }
+    for (i, id, name) in [(0u64, Params.Id.Character, "CHARACTER"), (1, Params.Id.Unison, "DETUNE"), (2, Params.Id.Age, "AGE"), (3, Params.Id.Stretch, "STRETCH"), (4, Params.Id.Tune, "TUNE")] { dial(mut ui, at(x[i], s.y + 170.0), 18.0, id, name) }
+    ui.menu(panel.rect(x[5] - 27.0, s.y + 158.0, 62.0, 24.0), Params.Id.Temper)
+    say(mut ui, x[5] + 3.0, s.y + 201.0, 8.5, faint(), "TEMPER")
 
     let k = pedal_card()
     title(mut ui, k, "PEDALS")
-    let line = panel.rect(k.x + 104.0, k.y + 6.0, 98.0, 20.0)
+    let line = panel.rect(k.x + 82.0, k.y + 6.0, 98.0, 20.0)
     let turned = ui.turn(line, Params.Id.Creaks)
     ui.text(panel.rect(line.x, line.y, 40.0, 20.0), 8.5, .Left, if turned { panel.hex(0xFF_F4E4) } else { faint() }, if turned { ui.shown(Params.Id.Creaks) } else { "NOISE" })
     let track = panel.rect(line.x + 38.0, line.y + 8.5, 60.0, 3.0)
@@ -315,12 +306,10 @@ priv fn controls(mut ui: panel.Ui, p: Params, mut is_building: bool) {
     ui.canvas.disc(at(track.x + track.width * ui.normal(Params.Id.Creaks), track.y + 1.5), 4.6, panel.hex(0xE2_B868))
 
     let r = room_card()
-    title(mut ui, r, "LID, MICROPHONES AND ROOM")
+    title(mut ui, r, "LID AND ROOM")
     from_the_side(mut ui, p)
-    ui.choice(panel.rect(r.x + 12.0, r.y + 130.0, 166.0, 24.0), Params.Id.Lid)
-    dial(mut ui, at(r.x + 208.0, r.y + 153.0), 16.0, Params.Id.Width, "WIDTH")
-    dial(mut ui, at(r.x + 258.0, r.y + 153.0), 16.0, Params.Id.Room, "ROOM")
-    dial(mut ui, at(r.x + 308.0, r.y + 153.0), 16.0, Params.Id.Size, "SIZE")
+    ui.choice(panel.rect(r.x + 112.0, r.y + 5.0, 172.0, 20.0), Params.Id.Lid)
+    for (i, id, name) in [(0u64, Params.Id.Warmth, "WARMTH"), (1, Params.Id.Brightness, "BRIGHTNESS"), (2, Params.Id.Width, "WIDTH"), (3, Params.Id.Room, "ROOM"), (4, Params.Id.Size, "SIZE")] { dial(mut ui, at(r.x + 38.0 + 55.0 * i.to_f32(), r.y + 151.0), 16.0, id, name) }
     let own = panel.rect(r.x + 12.0, r.y + 202.0, r.width - 24.0, 22.0)
     ui.canvas.fill(own, 5.0, panel.hex(0x0A_0607))
     let _ = own.cut_left(9.0)
