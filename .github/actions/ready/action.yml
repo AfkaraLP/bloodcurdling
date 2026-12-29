@@ -3,10 +3,10 @@ name: ready
 description: Blood, mise, a screen, the validator, and what clang made before
 inputs:
   os: { description: "The kind of computer", required: true }
-  part: { description: "Whose objects to keep apart", required: true }
 outputs:
-  objects: { description: "Whether nothing has changed since they were kept", value: "${{ steps.objects.outputs.cache-hit }}" }
-  key: { description: "What to keep them as", value: "${{ steps.objects.outputs.cache-primary-key }}" }
+  kept: { description: "Whether nothing has changed since it was kept", value: "${{ steps.kept.outputs.cache-hit }}" }
+  key: { description: "What to keep it as", value: "${{ steps.kept.outputs.cache-primary-key }}" }
+  paths: { description: "And what that is", value: "${{ steps.paths.outputs.all }}" }
 runs:
   using: composite
   steps:
@@ -16,17 +16,19 @@ runs:
       run: |
         echo DISPLAY=:99 >> "$GITHUB_ENV"
         nohup bash .github/screen.sh start > "$RUNNER_TEMP/screen.log" 2>&1 &
-    # What clang made of the same code before, by its content. Everything is still compiled and checked by Blood.
-    - shell: bash
-      run: echo "BLOOD_CACHE_DIR=${RUNNER_TEMP//\\//}/blood" >> "$GITHUB_ENV"
-    - id: objects
+    # What was compiled before, and what was fetched for it. Blood goes by content, and only does again what has changed.
+    - id: paths
+      shell: bash
+      run: |
+        at="${RUNNER_TEMP//\\//}/blood"
+        echo "BLOOD_CACHE_DIR=$at" >> "$GITHUB_ENV"
+        { echo "all<<END"; printf '%s\n' "$at/objs" "$at/v1" .cache/fuzz .cache/bare .cache/wgpu .cache/clap-validator; echo END; } >> "$GITHUB_OUTPUT"
+    - id: kept
       uses: actions/cache/restore@v4
       with:
-        path: |
-          ${{ env.BLOOD_CACHE_DIR }}/objs
-          ${{ env.BLOOD_CACHE_DIR }}/v1/pkgs
-        key: "blood-${{ inputs.os }}-${{ inputs.part }}-${{ hashFiles('mise.toml', 'workspace.blood') }}-${{ hashFiles('**/*.blood', '**/*.c', 'tasks.toml') }}"
-        restore-keys: "blood-${{ inputs.os }}-${{ inputs.part }}-${{ hashFiles('mise.toml', 'workspace.blood') }}-"
+        path: "${{ steps.paths.outputs.all }}"
+        key: "kept-${{ inputs.os }}-${{ hashFiles('mise.toml', 'workspace.blood') }}-${{ hashFiles('**/*.blood', '**/*.c', 'tasks.toml') }}"
+        restore-keys: "kept-${{ inputs.os }}-${{ hashFiles('mise.toml', 'workspace.blood') }}-"
     - id: validator
       uses: actions/cache/restore@v4
       with: { path: .cache/validator/bin, key: "validator-${{ inputs.os }}-${{ hashFiles('scripts/vst3sdk.version') }}" }
@@ -43,22 +45,38 @@ runs:
     - if: runner.os != 'Windows'
       uses: jdx/mise-action@v3
       with: { cache_key_prefix: "mise-${{ steps.validator.outputs.cache-hit == 'true' && 'compile' || 'all' }}" }
-    # Both at once.
+    # A minute of installing otherwise.
+    - if: runner.os == 'Windows'
+      id: tools
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ~/AppData/Local/mise/installs
+          ~/AppData/Local/Programs/Blood
+        key: "tools-${{ inputs.os }}-${{ hashFiles('mise.toml', 'workspace.blood') }}-${{ steps.validator.outputs.cache-hit }}"
     - if: runner.os == 'Windows'
       shell: pwsh
       run: |
-        $blood = Start-Job { Set-Location $using:PWD
+        if ("${{ steps.tools.outputs.cache-hit }}" -ne "true") {
           Invoke-WebRequest -MaximumRetryCount 5 -RetryIntervalSec 3 https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.ps1 -OutFile $env:RUNNER_TEMP\install.ps1
-          & "$env:RUNNER_TEMP\install.ps1" -Version 0.0.26 }
+          & "$env:RUNNER_TEMP\install.ps1" -Version 0.0.26
+        }
         Invoke-WebRequest -MaximumRetryCount 5 -RetryIntervalSec 3 https://github.com/jdx/mise/releases/download/v2026.12.15/mise-v2026.12.15-windows-x64.zip -OutFile $env:RUNNER_TEMP\mise.zip
-        Expand-Archive $env:RUNNER_TEMP\mise.zip $env:RUNNER_TEMP
+        tar -xf $env:RUNNER_TEMP\mise.zip -C $env:RUNNER_TEMP
         "$env:RUNNER_TEMP\mise\bin" >> $env:GITHUB_PATH
         "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
         & "$env:RUNNER_TEMP\mise\bin\mise.exe" trust
         & "$env:RUNNER_TEMP\mise\bin\mise.exe" install
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
-        Receive-Job $blood -Wait -ErrorAction Stop
-        if (!(Test-Path "$env:LOCALAPPDATA\Programs\Blood\bin")) { exit 1 }
+        & "$env:RUNNER_TEMP\mise\bin\mise.exe" install python@3.14.11
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    - if: runner.os == 'Windows' && steps.tools.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          ~/AppData/Local/mise/installs
+          ~/AppData/Local/Programs/Blood
+        key: "${{ steps.tools.outputs.cache-primary-key }}"
     # The tool behind the commands. mise goes by which files are newer, and a checkout is as new as can be.
     - id: tool
       uses: actions/cache/restore@v4
@@ -68,7 +86,7 @@ runs:
       run: touch .cache/bin/*
     - shell: bash
       run: mise run validator
-    - if: steps.tool.outputs.cache-hit != 'true' && inputs.part == '1'
+    - if: steps.tool.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with: { path: .cache/bin, key: "tool-${{ inputs.os }}-${{ hashFiles('tool/**', 'tasks.toml', 'mise.toml') }}" }
     # Right away, so that a run that fails later doesn't build it again.

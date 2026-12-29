@@ -42,7 +42,7 @@ For VST3 that is one bundle with a program for each system, and it works on all 
 - C of your own can't include the system's headers, as there are none for the other systems.
 - For Macs it's still unsigned, or rather signed by nobody. Signing and notarizing take an Apple account, and tools like `rcodesign` do it from any system.
 
-`.github/workflows/ci.yml` tries the framework, the examples and what `new` makes on all three, and keeps pictures of their windows.
+`.github/workflows/ci.yml` tries the framework and two plugins on all three, and compiles every example. `full.yml` tries every example, what `new` makes and what `export` makes on all three. It runs by itself when the compiler or the export changes, and otherwise with `gh workflow run full`. Both keep pictures of the windows.
 
 ## On the graphics card
 

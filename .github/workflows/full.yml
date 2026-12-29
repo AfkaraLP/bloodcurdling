@@ -1,0 +1,118 @@
+# Every example and a new synth and effect, tested and tried on every system, and every system plays what `mise run export`
+# made on each of them. That is some fifty builds, so it's for what can break any of them: another compiler, and the export
+# itself. `gh workflow run full` asks for it, and `ci` is for every day.
+name: full
+on:
+  push:
+    branches: [main]
+    paths: ["workspace.blood", "package.lock", "tool/cross/**", "tool/src/export.blood", "tool/src/clang.blood", ".github/workflows/full.yml"]
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency: { group: "full-${{ github.ref }}", cancel-in-progress: true }
+
+jobs:
+  plugins:
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-24.04, macos-15, windows-2025], part: [1, 2, 3, 4] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v5
+      - id: ready
+        uses: ./.github/actions/ready
+        with: { os: "${{ matrix.os }}" }
+      - name: Which plugins
+        run: |
+          small="beep|echo|ectoplasm"
+          if [ $PART = 4 ]; then mise run new my_synth instrument && mise run new my_effect effect gpu && names="my_synth my_effect $(echo $small | tr '|' ' ')"
+          else names=$(for p in examples/*/package.blood; do basename "$(dirname "$p")"; done | grep -vxE "$small" | awk "NR % 3 == $PART % 3" | xargs); fi
+          echo "$names" && [ -n "$names" ] && echo "PLUGINS=$names" >> "$GITHUB_ENV"
+        env: { PART: "${{ matrix.part }}" }
+      - run: bash .github/screen.sh && mise run validate $PLUGINS
+        if: "!cancelled() && steps.ready.outcome == 'success'"
+      - run: mise run test ${{ matrix.part == 4 && 'framework' || '' }} $PLUGINS
+        if: "!cancelled() && steps.ready.outcome == 'success'"
+      # It would look the same without.
+      - name: The graphics card draws, or what plays one here
+        run: |
+          mise x python@3.14.11 -- python scripts/host.py build/MyEffect.vst3 --both 2>&1 | tee said.txt
+          grep "gpu: .* draws, through" said.txt
+        env: { PYTHONUTF8: "1" }
+        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 4"
+      # Writes into a compiled program, which each system has its own rules for.
+      - run: |
+          mise run render beep real.wav notes=C3:1 "Release=700 ms"
+          mise run render beep notes=C3:1 like=real.wav "Release=10 ms..2 s" | tee said.txt
+          grep "0.[01] dB apart" said.txt
+          mise run render echo click "Feedback=0 %" "LONGEST=0.1|2" | tee said.txt
+          [ "$(grep -c "^0.1 .* 0.1 s |" said.txt)" = 1 ]
+        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 4"
+      - uses: actions/upload-artifact@v4
+        if: "!cancelled()"
+        with: { name: "windows-of-the-plugins-${{ matrix.os }}-${{ matrix.part }}", path: "build/*.png", retention-days: 7 }
+
+  exports:
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-24.04, macos-15, windows-2025] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v5
+      - id: ready
+        uses: ./.github/actions/ready
+        with: { os: "${{ matrix.os }}" }
+      - run: mise run export beep ectoplasm
+      - uses: actions/upload-artifact@v4
+        with: { name: "exported-on-${{ matrix.os }}", path: build/export, retention-days: 7 }
+
+  exported:
+    needs: exports
+    if: "!cancelled()"
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-24.04, macos-15, windows-2025] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults: { run: { shell: bash } }
+    env: { PYTHONUTF8: "1" }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/cache/restore@v4
+        with: { path: .cache/validator/bin, key: "validator-${{ matrix.os }}-${{ hashFiles('scripts/vst3sdk.version') }}", fail-on-cache-miss: true }
+      - uses: actions/download-artifact@v4
+        with: { pattern: "exported-on-*", path: exported }
+      - if: runner.os == 'Linux'
+        run: |
+          echo DISPLAY=:99 >> "$GITHUB_ENV"
+          nohup bash .github/screen.sh start > "$RUNNER_TEMP/screen.log" 2>&1 &
+          bash .github/screen.sh
+      - run: |
+          validator=$(find .cache/validator/bin -name validator -o -name validator.exe | head -1)
+          bad=0; played=0
+          for plugin in exported/*/*.vst3; do
+            echo "== $plugin"
+            "$validator" "$plugin" > said.txt 2>&1 || { bad=1; grep -i "failed\|error" said.txt || tail -20 said.txt; }
+            grep "^Result" said.txt || bad=1
+            if [[ $plugin = *Ectoplasm* ]]; then how=--both; else how=--window; fi
+            python scripts/host.py "$plugin" $how "${plugin%.vst3}.png" > said.txt 2>&1 || bad=1
+            cat said.txt
+            [ $how = --window ] || grep -q "gpu: .* draws, through" said.txt || bad=1
+            played=$((played + 1))
+          done
+          [ $bad = 0 ] && [ $played = 6 ]
+      - name: The same as CLAP plugins
+        if: "!cancelled()"
+        run: |
+          case "$RUNNER_OS" in Linux) system=linux ;; macOS) system=macos ;; *) system=windows ;; esac
+          bad=0; played=0
+          for name in Beep Ectoplasm; do for from in exported/*/; do
+            plugin=$(find "$from/clap/$system" -name "$name.clap" | head -1)
+            echo "== $plugin"
+            python scripts/clap.py "$plugin" --like "$from/$name.vst3" --window "$from/$name.clap.png" || bad=1
+            played=$((played + 1))
+          done; done
+          [ $bad = 0 ] && [ $played = 6 ]
