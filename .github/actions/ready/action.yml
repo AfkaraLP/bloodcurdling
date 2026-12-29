@@ -3,6 +3,7 @@ name: ready
 description: Blood, mise, a screen, the validator, and what clang made before
 inputs:
   os: { description: "The kind of computer", required: true }
+  does: { description: "What for, as each keeps what it compiled. Only `tests` needs no screen and no validator", default: "all" }
 outputs:
   kept: { description: "Whether nothing has changed since it was kept", value: "${{ steps.kept.outputs.cache-hit }}" }
   key: { description: "What to keep it as", value: "${{ steps.kept.outputs.cache-primary-key }}" }
@@ -11,7 +12,7 @@ runs:
   using: composite
   steps:
     # In the background, as it takes half a minute and is needed last. `.github/screen.sh` waits for it.
-    - if: runner.os == 'Linux'
+    - if: runner.os == 'Linux' && inputs.does != 'tests'
       shell: bash
       run: |
         echo DISPLAY=:99 >> "$GITHUB_ENV"
@@ -27,8 +28,8 @@ runs:
       uses: actions/cache/restore@v4
       with:
         path: "${{ steps.paths.outputs.all }}"
-        key: "kept-${{ inputs.os }}-${{ hashFiles('mise.toml', 'workspace.blood') }}-${{ hashFiles('**/*.blood', '**/*.c', 'tasks.toml') }}"
-        restore-keys: "kept-${{ inputs.os }}-${{ hashFiles('mise.toml', 'workspace.blood') }}-"
+        key: "kept-${{ inputs.does }}-${{ inputs.os }}-${{ hashFiles('mise.toml', 'workspace.blood') }}-${{ hashFiles('**/*.blood', '**/*.c', 'tasks.toml') }}"
+        restore-keys: "kept-${{ inputs.does }}-${{ inputs.os }}-${{ hashFiles('mise.toml', 'workspace.blood') }}-"
     - id: validator
       uses: actions/cache/restore@v4
       with: { path: .cache/validator/bin, key: "validator-${{ inputs.os }}-${{ hashFiles('scripts/vst3sdk.version') }}" }
@@ -70,6 +71,11 @@ runs:
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         & "$env:RUNNER_TEMP\mise\bin\mise.exe" install python@3.14.11
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    - if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        cd ~/AppData/Local/mise/installs && du -sm -- * ../../Programs/Blood | sort -rn | head -12
+        find . -type f -size +15M -printf '%s %p\n' | sort -rn | head -40 | awk '{printf "%d MB %s\n", $1/1048576, $2}'
     - if: runner.os == 'Windows' && steps.tools.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
@@ -84,12 +90,13 @@ runs:
     - if: steps.tool.outputs.cache-hit == 'true'
       shell: bash
       run: touch .cache/bin/*
-    - shell: bash
+    - if: inputs.does != 'tests'
+      shell: bash
       run: mise run validator
-    - if: steps.tool.outputs.cache-hit != 'true'
+    - if: steps.tool.outputs.cache-hit != 'true' && inputs.does != 'tests'
       uses: actions/cache/save@v4
       with: { path: .cache/bin, key: "tool-${{ inputs.os }}-${{ hashFiles('tool/**', 'tasks.toml', 'mise.toml') }}" }
     # Right away, so that a run that fails later doesn't build it again.
-    - if: steps.validator.outputs.cache-hit != 'true'
+    - if: steps.validator.outputs.cache-hit != 'true' && inputs.does != 'tests'
       uses: actions/cache/save@v4
       with: { path: .cache/validator/bin, key: "validator-${{ inputs.os }}-${{ hashFiles('scripts/vst3sdk.version') }}" }
