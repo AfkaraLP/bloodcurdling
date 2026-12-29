@@ -1,6 +1,6 @@
 # What `mise run validate` and `mise run test` do, on every system: the framework, the examples, and a
 # synth and an effect as `mise run new` makes them. Then every system plays what `mise run export` made on each of them.
-# All of it runs side by side: what is exported, and three parts that share the rest. What they need is in `actions/ready`.
+# All of it runs side by side: what is exported, and four parts that share the rest. What they need is in `actions/ready`.
 name: ci
 # Only for what differs between systems. The rest is tried where it's written, and `gh workflow run ci` asks for a run.
 on:
@@ -30,7 +30,7 @@ jobs:
   plugins:
     strategy:
       fail-fast: false
-      matrix: { os: [ubuntu-24.04, macos-15, windows-2025], part: [1, 2, 3] }
+      matrix: { os: [ubuntu-24.04, macos-15, windows-2025], part: [1, 2, 3, 4] }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     defaults: { run: { shell: bash } }
@@ -41,13 +41,14 @@ jobs:
         with: { os: "${{ matrix.os }}", part: "${{ matrix.part }}" }
       - name: Which plugins
         run: |
-          names=$(for p in examples/*/package.blood; do basename "$(dirname "$p")"; done | grep -vxE "$EXPORTED" | awk "NR % 3 == $PART % 3" | xargs)
-          if [ $PART = 2 ]; then mise run new my_synth instrument && mise run new my_effect effect gpu && names="$names my_synth my_effect"; fi
+          small="beep|echo|ectoplasm"
+          if [ $PART = 4 ]; then mise run new my_synth instrument && mise run new my_effect effect gpu && names="my_synth my_effect $(echo $small | tr '|' ' ')"
+          else names=$(for p in examples/*/package.blood; do basename "$(dirname "$p")"; done | grep -vxE "$small" | awk "NR % 3 == $PART % 3" | xargs); fi
           echo "$names" && [ -n "$names" ] && echo "PLUGINS=$names" >> "$GITHUB_ENV"
-        env: { PART: "${{ matrix.part }}", EXPORTED: "beep|echo|ectoplasm" }
+        env: { PART: "${{ matrix.part }}" }
       - run: bash .github/screen.sh && mise run validate $PLUGINS
         if: "!cancelled() && steps.ready.outcome == 'success'"
-      - run: mise run test ${{ matrix.part == 2 && 'framework' || '' }} $PLUGINS
+      - run: mise run test ${{ matrix.part == 4 && 'framework' || '' }} $PLUGINS
         if: "!cancelled() && steps.ready.outcome == 'success'"
       # It would look the same without.
       - name: The graphics card draws, or what plays one here
@@ -55,7 +56,15 @@ jobs:
           mise x python@3.14.11 -- python scripts/host.py build/MyEffect.vst3 --both 2>&1 | tee said.txt
           grep "gpu: .* draws, through" said.txt
         env: { PYTHONUTF8: "1" }
-        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 2"
+        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 4"
+      # Writes into a compiled program, which each system has its own rules for.
+      - run: |
+          mise run render beep real.wav notes=C3:1 "Release=700 ms"
+          mise run render beep notes=C3:1 like=real.wav "Release=10 ms..2 s" | tee said.txt
+          grep "0.[01] dB apart" said.txt
+          mise run render echo click "Feedback=0 %" "LONGEST=0.1|2" | tee said.txt
+          [ "$(grep -c "^0.1 .* 0.1 s |" said.txt)" = 1 ]
+        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 4"
       - uses: actions/upload-artifact@v4
         if: "!cancelled()"
         with: { name: "windows-of-the-plugins-${{ matrix.os }}-${{ matrix.part }}", path: "build/*.png", retention-days: 7 }
@@ -70,7 +79,6 @@ jobs:
             ${{ env.BLOOD_CACHE_DIR }}/v1/pkgs
           key: "${{ steps.ready.outputs.key }}"
 
-  # The three that are rendered and exported.
   exports:
     strategy:
       fail-fast: false
@@ -83,25 +91,9 @@ jobs:
       - id: ready
         uses: ./.github/actions/ready
         with: { os: "${{ matrix.os }}", part: exports }
-      # First, as the other computers wait for it.
       - run: mise run export beep ectoplasm
       - uses: actions/upload-artifact@v4
         with: { name: "exported-on-${{ matrix.os }}", path: build/export, retention-days: 7 }
-      - run: bash .github/screen.sh && mise run validate beep echo ectoplasm
-        if: "!cancelled() && steps.ready.outcome == 'success'"
-      - run: mise run test beep echo ectoplasm
-        if: "!cancelled() && steps.ready.outcome == 'success'"
-      # Writes into a compiled program, which each system has its own rules for.
-      - run: |
-          mise run render beep real.wav notes=C3:1 "Release=700 ms"
-          mise run render beep notes=C3:1 like=real.wav "Release=10 ms..2 s" | tee said.txt
-          grep "0.[01] dB apart" said.txt
-          mise run render echo click "Feedback=0 %" "LONGEST=0.1|2" | tee said.txt
-          [ "$(grep -c "^0.1 .* 0.1 s |" said.txt)" = 1 ]
-        if: "!cancelled() && steps.ready.outcome == 'success'"
-      - uses: actions/upload-artifact@v4
-        if: "!cancelled()"
-        with: { name: "windows-of-the-plugins-${{ matrix.os }}-exports", path: "build/*.png", retention-days: 7 }
       # Also after a failure, as what did compile is as good. Without what is only for this checkout, and what is old.
       - run: rm -rf "$BLOOD_CACHE_DIR/v1/ws" && blood cache prune --max-gb 1
         if: "!cancelled() && steps.ready.outcome == 'success' && steps.ready.outputs.objects != 'true'"

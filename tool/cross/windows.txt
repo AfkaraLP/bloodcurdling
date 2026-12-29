@@ -20,6 +20,7 @@ kernel32 KERNEL32.dll
     FindFirstFileW
     FindNextFileW FlsAlloc FlsFree FlsGetValue FlsSetValue FlushInstructionCache FormatMessageW FreeLibrary
     GetCommandLineW GetCurrentDirectoryW GetCurrentProcess GetCurrentProcessId GetCurrentThread GetCurrentThreadId
+    GetCurrentThreadStackLimits
     GetEnvironmentVariableW GetFileAttributesExW GetFileAttributesW GetFileSizeEx GetFileType GetFullPathNameW
     GetLastError GetLogicalDrives GetModuleFileNameA GetModuleFileNameW GetModuleHandleA GetModuleHandleExA
     GetModuleHandleExW GetModuleHandleW GetProcAddress GetProcessHeap GetStdHandle GetSystemInfo
@@ -28,6 +29,7 @@ kernel32 KERNEL32.dll
     MultiByteToWideChar OutputDebugStringA QueryPerformanceCounter QueryPerformanceFrequency RaiseException ReadFile
     ReleaseSRWLockExclusive RtlCaptureContext RtlCaptureStackBackTrace RtlLookupFunctionEntry RtlUnwindEx
     RtlVirtualUnwind SetEnvironmentVariableW SetFilePointerEx SetLastError SetThreadPriority
+    SetThreadStackGuarantee
     SetUnhandledExceptionFilter Sleep SwitchToThread TerminateProcess TlsAlloc TlsFree TlsGetValue TlsSetValue
     UnhandledExceptionFilter VirtualAlloc VirtualFree VirtualProtect VirtualQuery WaitForSingleObject
     WideCharToMultiByte WriteFile

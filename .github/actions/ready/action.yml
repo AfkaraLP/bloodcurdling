@@ -59,8 +59,18 @@ runs:
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         Receive-Job $blood -Wait -ErrorAction Stop
         if (!(Test-Path "$env:LOCALAPPDATA\Programs\Blood\bin")) { exit 1 }
+    # The tool behind the commands. mise goes by which files are newer, and a checkout is as new as can be.
+    - id: tool
+      uses: actions/cache/restore@v4
+      with: { path: .cache/bin, key: "tool-${{ inputs.os }}-${{ hashFiles('tool/**', 'tasks.toml', 'mise.toml') }}" }
+    - if: steps.tool.outputs.cache-hit == 'true'
+      shell: bash
+      run: touch .cache/bin/*
     - shell: bash
       run: mise run validator
+    - if: steps.tool.outputs.cache-hit != 'true' && inputs.part == '1'
+      uses: actions/cache/save@v4
+      with: { path: .cache/bin, key: "tool-${{ inputs.os }}-${{ hashFiles('tool/**', 'tasks.toml', 'mise.toml') }}" }
     # Right away, so that a run that fails later doesn't build it again.
     - if: steps.validator.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4

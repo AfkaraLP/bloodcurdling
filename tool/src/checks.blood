@@ -25,14 +25,15 @@ priv fn Desk.too_much(d: Desk, name: str, memory: bool, native: Verdict) -> str 
     "$name is refused, though nothing went wrong when it was played natively: $what.\nLeave playing it to the native run, which `mise run check`, `build` and `install` always do:\n    @derive(vst.Fuzz)\n    @vst.Fuzz(huge: true)\nThe compiler still proves the types and effects.$less"
 }
 
-pub enum Job { Check, CheckAlone, Test, Build, Export(Vec<Abroad>) }
+pub enum Job { Check, CheckAlone, Test, Build, Export(Vec<Abroad>), Validate(Judges) }
 /// What came of one plugin.
 pub struct Report { pub ok: bool, pub text: str }
 
 /// Does the job for each plugin, as many at a time as there can be compilers, and shows what came of them in order.
 pub fn Desk.each(d: Desk, names: Vec<str>, job: Job) needs { World, std.tasks.Tasks } fails { Stop } {
     let shown = Mutex.new(Queue { waiting: [Option<Report>.None for _ in names], next: 0, bad: false })
-    let _ = std.tasks.for_n_bounded(names.len(), d.at_once) { i => d.turn(names, i, job, shown) }
+    // Some can be tried while others are built.
+    let _ = std.tasks.for_n_bounded(names.len(), if job is .Validate(_) { d.at_once + 2 } else { d.at_once }) { i => d.turn(names, i, job, shown) }
     if Mutex.into_inner(move shown).bad { fail Stop { text: "" } }
 }
 priv fn Desk.turn(d: Desk, names: Vec<str>, i: u64, job: Job, shown: Mutex<Queue>) needs { World, std.tasks.Tasks } {
@@ -49,7 +50,7 @@ priv fn Queue.take(mut s: Queue, i: u64, r: Report) needs { std.sys.Stdio } {
     }
 }
 priv fn Desk.work_on(d: Desk, name: str, job: Job) -> Report needs { World, std.tasks.Tasks } fails { Stop } {
-    match job { .Check => d.check_one(name, false)?, .CheckAlone => d.check_one(name, true)?, .Test => d.test_one(name)?, .Build => d.build_one(name)?, .Export(others) => d.export_one(name, others)? }
+    match job { .Check => d.check_one(name, false)?, .CheckAlone => d.check_one(name, true)?, .Test => d.test_one(name)?, .Build => d.build_one(name)?, .Export(others) => d.export_one(name, others)?, .Validate(by) => d.validate_one(name, by)? }
 }
 
 /// The compiler's share of the fuzzing, with the plugin's tests if it has nothing against it, and the long native run at the same time.

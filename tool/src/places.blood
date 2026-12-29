@@ -17,6 +17,8 @@ pub struct Desk {
     /// How many compilers run at a time, as one takes over a gigabyte for a large plugin.
     pub at_once: u64
     pub compilers: std.sync.Semaphore
+    /// Hosts mostly wait for each other, so a few of them hardly slow a compiler down.
+    pub hosts: std.sync.Semaphore
 }
 
 pub const HOMES: [str; 2] = ["plugins", "examples"]
@@ -54,7 +56,7 @@ pub fn Desk.open() -> Desk needs { std.sys.Env, std.sys.Process, std.sys.Fs } fa
     let work = if std.sys.Env.var_non_empty("MISE_PROJECT_ROOT") is .Some(w) { resolved(w) } else { root.clone() }
     let vars = [v.clone() for v in std.sys.Env.vars() if !v.0.is_empty() && !v.0.starts_with("=")]
     let at_once = compilers_for(std.sys.Fs.read_text("/proc/cpuinfo") ?? "", std.sys.Fs.read_text("/proc/meminfo") ?? "")
-    Desk { root, work, here, vars, at_once, compilers: std.sync.Semaphore.new(at_once) }
+    Desk { root, work, here, vars, at_once, compilers: std.sync.Semaphore.new(at_once), hosts: std.sync.Semaphore.new(4) }
 }
 /// Three with enough cores and memory, and two for all that don't say what they have.
 priv fn compilers_for(cores: str, memory: str) -> u64 {
