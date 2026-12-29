@@ -16,6 +16,13 @@ priv fn helpers_are_there() -> bool {
 }
 priv const HELPERS_ARE_THERE: Fact = Fact(helpers_are_there())
 
+/// So is what it may call for light.
+priv fn lights_are_there() -> bool {
+    for line in LIGHT_NAMES.lines() { if line.starts_with("fn ") && !LIGHT.contains("\n${line.split(" { ")[0]} {") { return false } }
+    LIGHT_NAMES.lines().len() == std.text.count(LIGHT, "\nfn ")
+}
+priv const LIGHTS_ARE_THERE: Fact = Fact(lights_are_there())
+
 /// Every kind of shape has its own case in the program that draws them, or is one of the two that have a program or a
 /// branch of their own.
 priv fn shapes_have_cases() -> bool {
@@ -25,6 +32,9 @@ priv fn shapes_have_cases() -> bool {
     SHAPES.contains("in.what.x == ${panel.Kind.Glow.code()}u") && SHAPES.contains("const TALL = ${panel.FONT_TALL}u;")
 }
 priv const SHAPES_HAVE_CASES: Fact = Fact(shapes_have_cases())
+
+/// Letters and boxes that aren't flat have a branch each, and what's left over is what stands out.
+priv const RELIEFS_HAVE_BRANCHES: Fact = Fact(SHAPES.contains("in.what.w != ${panel.Relief.Flat.code()}u") && SHAPES.contains("in.what.w == ${panel.Relief.Cut.code()}u") && SHAPES.contains("in.what.w == ${panel.Relief.Printed.code()}u") && panel.Relief.Raised.code() == 2)
 
 /// A struct's fields are where WGSL looks for them: two at an even place, four and arrays at every fourth, and all of
 /// them a multiple of four.

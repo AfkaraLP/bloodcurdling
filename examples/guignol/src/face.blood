@@ -10,6 +10,8 @@ pub struct Face {
     flash: Vec<f32>, was: Vec<bool>, sunk: Vec<f32>
     /// Where the pedals look to be, and where the one that is held was when it was taken.
     feet: [f32; 3], from: f32, held_y: f32, is_moved: bool
+    /// The keys with something in motion inside of the piano, and how many drawings ago that was looked at.
+    awake: Vec<bool>, since: u64
     /// How hard the mouse plays.
     touch: f32
     /// Whether the workshop is open, for the piano that has one.
@@ -25,6 +27,15 @@ priv fn say(mut ui: panel.Ui, x: f32, y: f32, size: f32, color: panel.Color, tex
 }
 priv fn title(mut ui: panel.Ui, r: panel.Rect, text: str) { ui.text(panel.rect(r.x + 14.0, r.y + 9.0, 160.0, 14.0), 10.0, .Left, panel.hex(BONE), text) }
 
+/// A value that shows while somebody turns something: it isn't on the surface but shines, so it's as flat as light is.
+priv fn shine(mut ui: panel.Ui, x: f32, y: f32, size: f32, text: str) {
+    let words = ui.theme.words
+    ui.theme.words = .Flat
+    ui.canvas.glow(at(x, y), 22.0, panel.hex(0xFF_3A20).fade(0.22))
+    say(mut ui, x, y, size, panel.hex(0xFF_E2C8), text)
+    ui.theme.words = words
+}
+
 // --- Knobs
 
 /// A turned brass knob on black, with a lit arc around it, and its name below, which gives way to the value while somebody turns it.
@@ -32,6 +43,11 @@ priv fn dial<I: vst.ParamId>(mut ui: panel.Ui, p: panel.Point, r: f32, id: I, na
     let is_active = ui.turn(panel.rect(p.x - r - 10.0, p.y - r - 6.0, r * 2.0 + 20.0, r * 2.0 + 24.0), id)
     let normal = ui.normal(id)
     let turn = REACH * (normal * 2.0 - 1.0)
+    if ui.canvas.is_noting() {
+        gpu.paint(mut ui, panel.rect(p.x - r * 1.6, p.y - r * 1.6, r * 3.2, r * 3.2), Knob { glow: panel.hex(0xFF_2A20), size: r, value: normal, held: if is_active { 1.0 } else { 0.0 } })
+        if is_active { shine(mut ui, p.x, p.y + r + 13.0, 9.0, ui.shown(id)) } else { say(mut ui, p.x, p.y + r + 13.0, 8.5, faint(), name) }
+        return
+    }
     ui.canvas.arc(p, r + 5.0, 2.2, -REACH, REACH, panel.hex(0x3A_2A2C))
     if normal > 0.0 { ui.canvas.arc(p, r + 5.0, 2.2, -REACH, turn, panel.hex(BLOOD)) }
     ui.canvas.disc(at(p.x + r * 0.12, p.y + r * 0.28), r * 1.04, panel.hex(0).fade(0.45))
@@ -47,7 +63,7 @@ priv fn dial<I: vst.ParamId>(mut ui: panel.Ui, p: panel.Point, r: f32, id: I, na
     ui.canvas.disc(at(p.x - r * 0.18, p.y - r * 0.28), r * 0.28, panel.hex(0xE8_C480))
     let d = panel.point_on(turn)
     ui.canvas.line(at(p.x + d.x * r * 0.28, p.y + d.y * r * 0.28), at(p.x + d.x * r * 0.80, p.y + d.y * r * 0.80), (r * 0.15).max(1.8), panel.hex(0x22_1008))
-    say(mut ui, p.x, p.y + r + 13.0, 8.5, if is_active { panel.hex(0xFF_F4E4) } else { faint() }, if is_active { ui.shown(id) } else { name })
+    if is_active { shine(mut ui, p.x, p.y + r + 13.0, 9.0, ui.shown(id)) } else { say(mut ui, p.x, p.y + r + 13.0, 8.5, faint(), name) }
 }
 
 // --- What moves in the piano
@@ -85,14 +101,48 @@ priv fn Face.works(mut face: Face, mut ui: panel.Ui, p: Piano) {
     let ends = if face.scene is .Some(s) { s.ends.clone() } else { return }
     let f = p.finish()
     let is_upright = p.is_upright()
+    let is_quick = false
     for key in 0..KEYS {
         let is_down = ui.level_at(DOWN + key) > 0.5
         if is_down && !face.was[key] { face.flash[key] = 1.0 }
         face.was[key] = is_down
         let to: f32 = if is_down { 1.0 } else { 0.0 }
         face.sunk[key] += (to - face.sunk[key]) * 0.6
-        if (face.sunk[key] - to).abs() < 0.03 { face.sunk[key] = to } else { ui.animate() }
+        if (face.sunk[key] - to).abs() < 0.03 { face.sunk[key] = to } else { ui.animate(); is_quick = true }
         if face.flash[key] > 0.02 { ui.animate() } else { face.flash[key] = 0.0 }
+    }
+    // A key goes down in a moment, and strings take seconds to come to rest, which looks the same with half as many pictures.
+    ui.redraw_at_most(if is_quick { 60 } else { 30 })
+    if ui.canvas.is_noting() {
+        let swing: Vec<f32> = [0.0f32 for _ in 0..KEYS]
+        for key in 0..KEYS {
+            let s = (ui.level_at(SWING + key) * 60.0).max(0.0).sqrt() * (1.15 - 0.0075 * key.to_f32())
+            if s >= 0.10 { swing[key] = s.min(if key < 20 { 3.4 } else { 2.2 }); ui.animate() }
+        }
+        let lift = [if key < FREE - LOWEST { ui.level_at(LIFT + key) } else { 0.0 } for key in 0..KEYS]
+        // Whoever moves wakes up at once, and those that have come to rest go back into the picture together, three times a second.
+        face.since += 1
+        let is_time = face.since >= 10
+        if is_time { face.since = 0 }
+        for key in 0..KEYS {
+            let moves = swing[key] > 0.0 || lift[key] > 0.02 || face.flash[key] > 0.0
+            if moves || is_time { face.awake[key] = moves } else if face.awake[key] { ui.animate() }
+        }
+        paint_resting(mut ui, p, face.awake)
+        ui.canvas.rest()
+        paint_keys(mut ui, p, face.sunk, false)
+        ui.canvas.rest()
+        paint_moving(mut ui, p, face.awake, swing, face.flash, lift)
+        ui.canvas.clip(inside())
+        for key in 0..KEYS {
+            if face.flash[key] <= 0.0 { continue }
+            ui.canvas.glow(at(string_x(key), p.hammer_y() - 4.0), 34.0, panel.hex(0xFF_4020).fade(0.40 * face.flash[key]))
+            face.flash[key] *= 0.86
+        }
+        ui.canvas.unclip()
+        ui.meter(panel.rect(880.0, 33.0, 264.0, 3.0), Meter.Left, 0.0, 1.0)
+        ui.meter(panel.rect(880.0, 37.5, 264.0, 3.0), Meter.Right, 0.0, 1.0)
+        return
     }
     ui.canvas.clip(inside())
     if !is_upright { for key in 0..KEYS { if face.flash[key] > 0.0 { hammer(mut ui.canvas, p, key, face.flash[key]) } } }
@@ -170,7 +220,7 @@ priv fn Face.step(mut face: Face, mut ui: panel.Ui, p: Params) {
         let to = ui.level(meters[n]).max(match n { 0 => p.soft, 1 => if p.middle { 1.0 } else { 0.0 }, _ => p.pedal })
         face.feet[n] += (to - face.feet[n]) * 0.5
         if (to - face.feet[n]).abs() > 0.01 { ui.animate() } else { face.feet[n] = to }
-        brass(mut ui.canvas, n, face.feet[n])
+        if ui.canvas.is_noting() { gpu.paint(mut ui, panel.rect(pedal_x(n) - 25.0, lyre().y + 12.0, 62.0, 112.0), Pedal { down: face.feet[n] }) } else { brass(mut ui.canvas, n, face.feet[n]) }
         let names: [str; 3] = ["UNA CORDA", "SOSTENUTO", "SUSTAIN"]
         say(mut ui, pedal_x(n), r.y + 46.0, 8.5, if is_held { panel.hex(0xFF_F4E4) } else { faint() }, if is_held && n == 2 { ui.shown(Params.Id.Pedal) } else if is_held && n == 0 { ui.shown(Params.Id.Soft) } else { names[n] })
     }
@@ -195,6 +245,17 @@ pub fn side() -> panel.Rect { let r = room_card(); panel.rect(r.x + 12.0, r.y + 
 pub fn mic_x(away: f32) -> f32 { let s = side(); s.x + 118.0 + (s.width - 142.0) * away }
 priv fn from_the_side(mut ui: panel.Ui, p: Params) {
     let (s, f) = (side(), p.piano.finish())
+    let (x, y) = (mic_x(p.away), s.y + s.height - 62.0)
+    let handle = panel.rect(x - 13.0, y - 14.0, 30.0, 66.0)
+    if ui.canvas.is_noting() {
+        let has_mics = ui.file_name(BOARD) == ""
+        let is_held = has_mics && ui.hovered(handle)
+        if has_mics { if ui.drag_within("microphones", handle, panel.rect(mic_x(0.0), s.y, mic_x(1.0) - mic_x(0.0), s.height)) is .Some(d) { is_held = true; ui.follow(Params.Id.Away, d, d.x) } }
+        let open: f32 = if p.piano.is_upright() { match p.lid { .Closed => 0.0, .Half => 0.75, .Open => 1.75 } } else { match p.lid { .Closed => 0.0, .Half => 0.28, .Open => 0.72 } }
+        gpu.paint(mut ui, s, Side { dark: panel.hex(f.dark), light: panel.hex(f.light), figure: f.figure, gloss: f.gloss, open, upright: if p.piano.is_upright() { 1.0 } else { 0.0 }, away: x - s.x, mics: if has_mics { 1.0 } else { 0.0 }, held: if is_held { 1.0 } else { 0.0 } })
+        if is_held { ui.text(panel.rect(s.x + s.width - 120.0, s.y + 4.0, 112.0, 12.0), 8.5, .Right, panel.hex(BONE), "Distance ${ui.shown(Params.Id.Away)}") }
+        return
+    }
     let (dark, light) = (panel.hex(f.dark), panel.hex(f.dark).mix(panel.hex(f.light), 0.6))
     ui.canvas.fill(s, 6.0, panel.hex(0x0A_0607))
     ui.canvas.clip(s)
@@ -226,8 +287,6 @@ priv fn from_the_side(mut ui: panel.Ui, p: Params) {
         ui.canvas.line(at(b.x + 1.0, b.y - 2.0), tip, 3.0, dark.mix(panel.hex(f.ink), 0.45))
     }
     if ui.file_name(BOARD) != "" { return }
-    let (x, y) = (mic_x(p.away), floor - 50.0)
-    let handle = panel.rect(x - 13.0, y - 14.0, 30.0, 66.0)
     let is_held = ui.hovered(handle)
     if ui.drag_within("microphones", handle, panel.rect(mic_x(0.0), s.y, mic_x(1.0) - mic_x(0.0), s.height)) is .Some(d) { is_held = true; ui.follow(Params.Id.Away, d, d.x) }
     let metal = panel.hex(if is_held { 0xFF_F0D0 } else { 0xB8_B2AC })
@@ -251,7 +310,7 @@ priv fn word(mut ui: panel.Ui, id: str, nth: u64, r: panel.Rect, side: panel.Ali
 /// A knob for every number that a piano is made of.
 priv fn workshop(mut ui: panel.Ui, p: Params) {
     let r = bench()
-    paint_bench(mut ui.canvas)
+    if !ui.canvas.is_noting() { paint_bench(mut ui.canvas) }
     title(mut ui, r, "WORKSHOP")
     ui.text(panel.rect(r.x + 100.0, r.y + 6.0, 76.0, 20.0), 8.5, .Left, panel.hex(BONE), "START FROM")
     // Any but the one that's being built.
@@ -272,7 +331,8 @@ priv fn workshop(mut ui: panel.Ui, p: Params) {
 }
 
 priv fn controls(mut ui: panel.Ui, p: Params, mut is_building: bool) {
-    ui.canvas.text(at(16.0, 31.0), 25.0, panel.hex(BLOOD), "GRAND GUIGNOL")
+    if ui.canvas.is_noting() { gilded(mut ui.canvas, 18.0, 28.0, 17.0, 4.2, panel.hex(0xD8_A050), "GRAND GUIGNOL") }
+    else { ui.canvas.text(at(16.0, 31.0), 25.0, panel.hex(BLOOD), "GRAND GUIGNOL") }
     ui.presets(panel.rect(250.0, 9.0, 280.0, 26.0))
     ui.slider(panel.rect(880.0, 9.0, 264.0, 20.0), Params.Id.Level)
     choose_piano(mut ui, p)
@@ -301,7 +361,9 @@ priv fn controls(mut ui: panel.Ui, p: Params, mut is_building: bool) {
     let turned = ui.turn(line, Params.Id.Creaks)
     ui.text(panel.rect(line.x, line.y, 40.0, 20.0), 8.5, .Left, if turned { panel.hex(0xFF_F4E4) } else { faint() }, if turned { ui.shown(Params.Id.Creaks) } else { "NOISE" })
     let track = panel.rect(line.x + 38.0, line.y + 8.5, 60.0, 3.0)
-    ui.canvas.fill(track, 1.5, panel.hex(0x3A_2A2C))
+    ui.canvas.relief(.Cut)
+    ui.canvas.fill(track, 1.5, panel.hex(0x14_0E0F))
+    ui.canvas.relief(.Flat)
     ui.canvas.fill(panel.rect(track.x, track.y, track.width * ui.normal(Params.Id.Creaks), 3.0), 1.5, panel.hex(BLOOD))
     ui.canvas.disc(at(track.x + track.width * ui.normal(Params.Id.Creaks), track.y + 1.5), 4.6, panel.hex(0xE2_B868))
 
@@ -311,7 +373,9 @@ priv fn controls(mut ui: panel.Ui, p: Params, mut is_building: bool) {
     ui.choice(panel.rect(r.x + 112.0, r.y + 5.0, 172.0, 20.0), Params.Id.Lid)
     for (i, id, name) in [(0u64, Params.Id.Warmth, "WARMTH"), (1, Params.Id.Brightness, "BRIGHTNESS"), (2, Params.Id.Width, "WIDTH"), (3, Params.Id.Room, "ROOM"), (4, Params.Id.Size, "SIZE")] { dial(mut ui, at(r.x + 38.0 + 55.0 * i.to_f32(), r.y + 151.0), 16.0, id, name) }
     let own = panel.rect(r.x + 12.0, r.y + 202.0, r.width - 24.0, 22.0)
+    ui.canvas.relief(.Cut)
     ui.canvas.fill(own, 5.0, panel.hex(0x0A_0607))
+    ui.canvas.relief(.Flat)
     let _ = own.cut_left(9.0)
     ui.text(own.cut_left(94.0), 9.0, .Left, ui.theme.dim, "OWN SOUNDBOARD")
     ui.file_line(own, BOARD)
@@ -334,11 +398,12 @@ priv fn same(a: [f32], b: [f32]) -> bool {
 impl panel.Panel for Face {
     fn size() -> panel.Size { panel.Size { width: WIDTH.to_u32(), height: HEIGHT.to_u32() } }
     fn new() -> Self {
-        Face { scene: .None, desk: [], shown: [], flash: Vec.filled(KEYS, 0.0f32), was: Vec.filled(KEYS, false), sunk: Vec.filled(KEYS, 0.0f32), feet: [0.0; 3], from: 0.0, held_y: 0.0, is_moved: false, touch: 0.7, is_building: true }
+        Face { scene: .None, desk: [], shown: [], flash: Vec.filled(KEYS, 0.0f32), was: Vec.filled(KEYS, false), sunk: Vec.filled(KEYS, 0.0f32), awake: Vec.filled(KEYS, false), since: 0, feet: [0.0; 3], from: 0.0, held_y: 0.0, is_moved: false, touch: 0.7, is_building: true }
     }
     fn draw(mut face: Self, mut ui: panel.Ui) {
-        ui.theme = panel.Theme { back: panel.hex(0xFF_F4E8), card: panel.hex(0x1E_1416), track: panel.hex(0x34_2426), text: panel.hex(BONE), dim: panel.hex(0xB8_9E92), accent: panel.hex(0xC0_1826) }
+        ui.theme = panel.Theme { back: panel.hex(0xFF_F4E8), card: panel.hex(0x17_1112), track: panel.hex(if ui.canvas.is_noting() { 0x24_1A1C } else { 0x34_2426 }), text: panel.hex(BONE), dim: panel.hex(0xB8_9E92), accent: panel.hex(0xC0_1826), words: .Cut }
         let p = ui.params<Params>()
+        if ui.canvas.is_noting() { face.on_a_card(mut ui, p); face.play(mut ui); return }
         let (width, height) = (ui.canvas.width, ui.canvas.height)
         let s = match move face.scene { .Some(s) => s, .None => Scene.new(width, height, p.piano) }
         if s.still.width != width || s.still.height != height { s = Scene.new(width, height, p.piano) }
@@ -364,13 +429,33 @@ impl panel.Panel for Face {
         ui.meter(panel.rect(880.0, 37.5, 264.0, 3.0), Meter.Right, 0.0, 1.0)
         face.works(mut ui, p.piano)
         if p.piano != .Creature || !face.is_building { face.step(mut ui, p) }
-        if ui.drag("keys", keyboard()) is .Some(d) {
-            // Further down on a key is louder, as with any keyboard for the mouse.
-            if key_at(d.at) is .Some(key) {
-                let r = key_rect(key)
-                if d.started { face.touch = (0.25 + 0.72 * (d.at.y - r.y) / r.height).clamp(0.1, 1.0) }
-                ui.play((key + LOWEST).to_u8(), face.touch)
-            }
+        face.play(mut ui)
+    }
+}
+/// The keys under the mouse.
+priv fn Face.play(mut face: Face, mut ui: panel.Ui) {
+    if ui.drag("keys", keyboard()) is .Some(d) {
+        // Further down on a key is louder, as with any keyboard for the mouse.
+        if key_at(d.at) is .Some(key) {
+            let r = key_rect(key)
+            if d.started { face.touch = (0.25 + 0.72 * (d.at.y - r.y) / r.height).clamp(0.1, 1.0) }
+            ui.play((key + LOWEST).to_u8(), face.touch)
         }
     }
+}
+/// The whole window where a graphics card paints it.
+priv fn Face.on_a_card(mut face: Face, mut ui: panel.Ui, p: Params) {
+    if face.scene is .None { face.scene = .Some(Scene { still: panel.Canvas.new(1, 1, panel.Size { width: 1, height: 1 }), piano: p.piano, ends: [] }) }
+    build_stage(mut ui, p.piano, p.piano == .Creature && face.is_building)
+    let (name, _) = p.piano.about()
+    let ink = panel.hex(p.piano.finish().ink)
+    gilded(mut ui.canvas, WIDTH * 0.5 - spaced_width(20.0, 8.0, name) * 0.5, 401.5, 20.0, 8.0, ink, name)
+    let f = p.piano.finish()
+    gpu.paint(mut ui, panel.rect(WIDTH * 0.5 - 120.0, 382.0, 240.0, 24.0), Flakes { under: panel.hex(f.dark).mix(panel.hex(f.light), 0.3), age: p.piano.age() })
+    // The scene is made once, the controls again when somebody turns one, and the rest is what moves.
+    ui.canvas.rest()
+    controls(mut ui, p, mut face.is_building)
+    ui.canvas.rest()
+    if p.piano != .Creature || !face.is_building { face.step(mut ui, p) }
+    face.works(mut ui, p.piano)
 }

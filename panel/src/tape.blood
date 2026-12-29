@@ -13,6 +13,20 @@ pub fn Kind.code(k: Kind) -> u32 {
 @repr(C) @derive(Copy, Eq)
 pub struct Four { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0, pub w: f32 = 0.0 }
 
+/// How letters and boxes meet the light, which comes from above. See [[Canvas.relief]].
+@derive(Copy, Eq)
+pub enum Relief {
+    /// Not at all, like anything on a screen.
+    Flat
+    /// Cut into what's below and filled with paint that has begun to come out.
+    Cut
+    /// Standing out, with rounded edges.
+    Raised
+    /// Printed on, and rubbed off here and there.
+    Printed
+}
+pub fn Relief.code(r: Relief) -> u32 { match r { .Flat => 0, .Cut => 1, .Raised => 2, .Printed => 3 } }
+
 /// One shape.
 @repr(C) @derive(Copy, Eq)
 pub struct Shape {
@@ -26,12 +40,15 @@ pub struct Shape {
     /// Where its part of [[Tape.numbers]] begins, and how many pieces that is.
     pub first: u32 = 0
     pub count: u32 = 0
-    pub rest: u32 = 0
+    /// How it meets the light: the code of a [[Relief]].
+    pub relief: u32 = 0
 }
 /// A picture of the plugin's own.
 pub struct Picture { pub pixels: Vec<u32>, pub width: u64, pub height: u64 }
-/// A program that paints a rectangle: see [[Canvas.program]].
-pub struct Painted { pub source: str, pub within: Four, pub over: Rect, pub time: f32, pub scale: f32, pub mouse: Point, pub first: u64, pub count: u64 }
+/// A program that paints a rectangle: see [[Canvas.program]]. `source` says which of [[Tape.sources]] it is, and `along` where the
+/// rectangle's upper edge points to: (1, 0) unless it's turned around its first corner.
+@derive(Copy)
+pub struct Painted { pub source: u64, pub within: Four, pub over: Rect, pub along: Point, pub time: f32, pub scale: f32, pub mouse: Point, pub first: u64, pub count: u64 }
 
 /// What to draw next.
 @derive(Copy, Eq)
@@ -39,7 +56,8 @@ pub enum Turn {
     Shapes { first: u64, count: u64 }
     /// A single shape that shows a picture.
     Picture { shape: u64, picture: u64 }
-    Program { program: u64 }
+    /// The same program for each of some rectangles, all at once.
+    Programs { first: u64, count: u64 }
 }
 
 pub struct Tape {
@@ -50,8 +68,11 @@ pub struct Tape {
     pub numbers: Vec<f32>
     pub pictures: Vec<Picture>
     pub programs: Vec<Painted>
+    pub sources: Vec<str>
+    /// After how many turns there's a rest: see [[Canvas.rest]].
+    pub rests: Vec<u64>
 }
-pub fn Tape.blank() -> Tape { Tape { back: Four {}, turns: [], shapes: [], numbers: [], pictures: [], programs: [] } }
+pub fn Tape.blank() -> Tape { Tape { back: Four {}, turns: [], shapes: [], numbers: [], pictures: [], programs: [], sources: [], rests: [] } }
 pub fn Tape.wipe(mut t: Tape, back: Four) {
     t.back = back
     t.turns.clear()
@@ -59,21 +80,38 @@ pub fn Tape.wipe(mut t: Tape, back: Four) {
     t.numbers.clear()
     t.pictures.clear()
     t.programs.clear()
+    t.sources.clear()
+    t.rests.clear()
 }
 pub fn Tape.clone_of(t: Tape) -> Tape {
     Tape {
         back: t.back, turns: t.turns.clone(), shapes: t.shapes.clone(), numbers: t.numbers.clone()
-        pictures: [Picture { pixels: p.pixels.clone(), width: p.width, height: p.height } for p in t.pictures], programs: [Painted { source: p.source.clone(), within: p.within, over: p.over, time: p.time, scale: p.scale, mouse: p.mouse, first: p.first, count: p.count } for p in t.programs]
+        pictures: [Picture { pixels: p.pixels.clone(), width: p.width, height: p.height } for p in t.pictures], programs: t.programs.clone(), sources: [s.clone() for s in t.sources], rests: t.rests.clone()
     }
 }
 fn four_of(c: Color) -> Four { Four { x: (c.red / 255.0).clamp(0.0, 1.0), y: (c.green / 255.0).clamp(0.0, 1.0), z: (c.blue / 255.0).clamp(0.0, 1.0), w: c.alpha.clamp(0.0, 1.0) } }
 
+/// How many turns lie before the last rest. Nothing joins those any more.
+fn Tape.rested(t: Tape) -> u64 { if t.rests.is_empty() { 0 } else { t.rests[t.rests.len() - 1] } }
 /// Adds one, and joins it to the shapes before it if there are any.
 pub fn Tape.add(mut t: Tape, s: Shape) {
     t.shapes.push(s)
     let n = t.turns.len()
-    if n > 0 && t.turns[n - 1] is .Shapes { first, count } && first + count + 1 == t.shapes.len() { t.turns[n - 1] = .Shapes { first, count: count + 1 }; return }
+    if n > t.rested() && t.turns[n - 1] is .Shapes { first, count } && first + count + 1 == t.shapes.len() { t.turns[n - 1] = .Shapes { first, count: count + 1 }; return }
     t.turns.push(.Shapes { first: t.shapes.len() - 1, count: 1 })
+}
+
+/// Adds a program, and joins it to the one before it if that's the same.
+pub fn Tape.paint(mut t: Tape, source: str, numbers: [f32], p: Painted) {
+    let which = t.sources.len()
+    // Most often it's the last one again.
+    for i in 0..t.sources.len() { let k = t.sources.len() - 1 - i; if t.sources[k] == source { which = k; break } }
+    if which == t.sources.len() { t.sources.push(source.clone()) }
+    t.programs.push(Painted { source: which, first: t.numbers.len(), count: numbers.len(), ..p })
+    for x in numbers { t.numbers.push(x) }
+    let (n, last) = (t.turns.len(), t.programs.len() - 1)
+    if n > t.rested() && t.turns[n - 1] is .Programs { first, count } && first + count == last && t.programs[first].source == which { t.turns[n - 1] = .Programs { first, count: count + 1 }; return }
+    t.turns.push(.Programs { first: last, count: 1 })
 }
 
 /// How a tile of a path knows its pieces, and a band of a polygon its edges: both are cut up, so that no pixel has to

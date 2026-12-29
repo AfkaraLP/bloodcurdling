@@ -24,6 +24,8 @@ pub struct Theme {
     pub dim: Color
     /// The part that is.
     pub accent: Color
+    /// How words meet the light: see [[Canvas.relief]]. With anything but `Flat`, buttons stand out as well, and what they lie in is cut.
+    pub words: Relief = .Flat
 }
 pub fn dark(accent: u32) -> Theme {
     Theme { back: hex(0x17181C), card: hex(0x202228), track: hex(0x363A44), text: hex(0xECEDF0), dim: hex(0x9297A3), accent: hex(accent) }
@@ -480,7 +482,24 @@ priv fn Ui.drag_over(mut ui: Ui, me: u64, handle: Rect, r: Rect) -> Option<Drag>
 pub fn Ui.text(mut ui: Ui, r: Rect, size: f32, align: Align, color: Color, text: str) {
     let w = text_width(text, size)
     let x = match align { .Left => r.x, .Center => r.x + (r.width - w) / 2.0, .Right => r.x + r.width - w }
+    ui.canvas.relief(ui.theme.words)
     ui.canvas.text(Point { x, y: r.y + r.height / 2.0 + size * 0.36 }, size, color, text)
+    ui.canvas.relief(.Flat)
+}
+/// Between a button of a row and the one to its left.
+pub fn Ui.groove(mut ui: Ui, r: Rect) {
+    let (top, tall) = (r.y + 3.0, r.height - 6.0)
+    ui.canvas.fill(Rect { x: r.x - 0.6, y: top, width: 0.8, height: tall }, 0.0, hex(0).fade(0.55))
+    ui.canvas.fill(Rect { x: r.x + 0.2, y: top, width: 0.6, height: tall }, 0.0, hex(0xFF_FFFF).fade(0.09))
+}
+/// A box that a control is made of: one that stands out for what can be pressed, or one that something lies in.
+priv fn Ui.piece(mut ui: Ui, r: Rect, radius: f32, color: Color, up: bool) {
+    if ui.theme.words != .Flat {
+        if up { ui.canvas.fill(Rect { x: r.x - 0.5, y: r.y + 1.2, width: r.width + 1.0, height: r.height + 0.8 }, radius + 0.5, hex(0).fade(0.5)) }
+        ui.canvas.relief(if up { .Raised } else { .Cut })
+    }
+    ui.canvas.fill(r, radius, color)
+    ui.canvas.relief(.Flat)
 }
 /// A rounded background for a group of controls.
 pub fn Ui.card(mut ui: Ui, r: Rect) { ui.canvas.fill(r, 8.0, ui.theme.card) }
@@ -600,7 +619,7 @@ pub fn Ui.slider_at(mut ui: Ui, r: Rect, index: u64) {
     let bar = area.middle(area.width, 4.0)
     let x = ui.normal[index].to_f32()
     let zero = rest(ui.specs[index])
-    ui.canvas.fill(bar, 2.0, theme.track)
+    ui.piece(bar, 2.0, theme.track, false)
     ui.canvas.fill(Rect { x: bar.x + bar.width * x.min(zero), width: bar.width * (x - zero).abs(), ..bar }, 2.0, theme.accent)
     ui.canvas.disc(Point { x: bar.x + bar.width * x, y: bar.y + 2.0 }, 6.0, theme.text)
 }
@@ -613,7 +632,7 @@ pub fn Ui.toggle_at(mut ui: Ui, r: Rect, index: u64) {
     let on = ui.normal[index] > 0.5
     let theme = ui.theme
     let face = r.middle(r.width, r.height.min(28.0))
-    ui.canvas.fill(face, 6.0, if on { theme.accent } else if hot { theme.track.mix(theme.text, 0.08) } else { theme.track })
+    ui.piece(face, 6.0, if on { theme.accent } else if hot { theme.track.mix(theme.text, 0.08) } else { theme.track }, !on)
     let label = ui.label_for(index, 9.0, face.width - 12.0)
     ui.text(face, fit(label, face.width - 12.0), .Center, if on { theme.back } else { theme.text }, label)
 }
@@ -640,13 +659,15 @@ pub fn Ui.choice_at(mut ui: Ui, r: Rect, index: u64) {
     if size < 8.0 { ui.menu_at(r, index); return }
     let theme = ui.theme
     let face = r.middle(r.width, r.height.min(28.0))
-    ui.canvas.fill(face, 6.0, theme.track)
+    ui.piece(face, 6.0, theme.track, true)
     let cells = face.columns(count)
+    if theme.words != .Flat { for i in 1..count { ui.groove(cells[i]) } }
     if ui.pressed(index, face) { for i in 0..count { if cells[i].contains(ui.mouse.at) { ui.set_at(index, i.to_f32()) } } }
     let now = ui.value_at(index).to_u64()
     for i in 0..count {
         let hot = ui.hovered(cells[i])
-        if i == now { ui.canvas.fill(cells[i].inset(2.0), 5.0, theme.accent) }
+        // One that has any depth is a single bar, with whatever is chosen pressed in.
+        if i == now { if theme.words == .Flat { ui.canvas.fill(cells[i].inset(2.0), 5.0, theme.accent) } else { ui.piece(cells[i], 6.0, theme.accent, false) } }
         let label: str = ui.specs[index].labels[i].clone()
         ui.text(cells[i], size, .Center, if i == now { theme.back } else if hot { theme.text } else { theme.dim }, label)
     }
@@ -660,7 +681,7 @@ pub fn Ui.menu_at(mut ui: Ui, r: Rect, index: u64) {
     let face = r.middle(r.width, r.height.min(28.0))
     let hot = ui.hovered(face)
     if ui.pressed(index, face) { ui.menu = .Some(Menu { index, from: face }); ui.mouse.pressed = false }
-    ui.canvas.fill(face, 6.0, if hot { theme.track.mix(theme.text, 0.08) } else { theme.track })
+    ui.piece(face, 6.0, if hot { theme.track.mix(theme.text, 0.08) } else { theme.track }, true)
     let inner = face.inset(8.0)
     let arrow = inner.cut_right(10.0).center()
     ui.canvas.line(Point { x: arrow.x - 4.0, y: arrow.y - 2.0 }, Point { x: arrow.x, y: arrow.y + 2.0 }, 1.5, theme.dim)
@@ -689,7 +710,7 @@ pub fn Ui.presets_and(mut ui: Ui, r: Rect, own: [str]) -> Option<u64> {
     let face = r.middle(r.width, r.height.min(26.0))
     let (all, count) = (face, names.len())
     let (back, on) = (all.cut_left(24.0), all.cut_right(24.0))
-    ui.canvas.fill(face, 6.0, theme.track)
+    ui.piece(face, 6.0, if theme.words == .Flat { theme.track } else { theme.track.mix(hex(0), 0.45) }, false)
     for (arrow, by, name) in [(back, count - 1, "panel.preset.back"), (on, 1u64, "panel.preset.on")] {
         let (c, side) = (arrow.center(), if by == 1 { 1.0f32 } else { -1.0 })
         let color = if ui.hovered(arrow) { theme.text } else { theme.dim }

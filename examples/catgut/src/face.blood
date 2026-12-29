@@ -23,6 +23,15 @@ priv fn say(mut ui: panel.Ui, x: f32, y: f32, size: f32, color: panel.Color, tex
     ui.text(panel.rect(x - 70.0, y - 8.0, 140.0, 16.0), size, .Center, color, text)
 }
 
+/// A value that shows while somebody turns something: it isn't on the surface but shines, so it's as flat as light is.
+priv fn shine(mut ui: panel.Ui, x: f32, y: f32, size: f32, text: str) {
+    let words = ui.theme.words
+    ui.theme.words = .Flat
+    ui.canvas.glow(at(x, y), 22.0, panel.hex(0xFF_3A20).fade(0.22))
+    say(mut ui, x, y, size, panel.hex(0xFF_E2C8), text)
+    ui.theme.words = words
+}
+
 // --- Knobs
 
 /// What a knob is made of: its cap, the light on it, and its pointer.
@@ -47,16 +56,27 @@ priv fn cap(mut c: panel.Canvas, x: f32, y: f32, r: f32, normal: f32, k: Cap) {
     let d = panel.point_on(turn)
     c.line(at(x + d.x * r * 0.30, y + d.y * r * 0.30), at(x + d.x * r * 0.92, y + d.y * r * 0.92), (r * 0.16).max(1.6), panel.hex(k.line))
 }
+priv fn knob(mut ui: panel.Ui, p: panel.Point, r: f32, normal: f32, k: Cap, arc: bool, is_held: bool) {
+    if !ui.canvas.is_noting() { cap(mut ui.canvas, p.x, p.y, r, normal, k); return }
+    let wide = r * 3.2 + 12.0
+    gpu.paint(mut ui, panel.rect(p.x - wide * 0.5, p.y - wide * 0.5, wide, wide), Dial { body: panel.hex(k.body), line: panel.hex(k.line), glow: panel.hex(0xFF_2418), size: r, value: normal, held: if is_held { 1.0 } else { 0.0 }, arc: if arc { 1.0 } else { 0.0 } })
+}
 /// A knob with its name below, which gives way to the value while somebody turns it.
 priv fn dial<I: vst.ParamId>(mut ui: panel.Ui, p: panel.Point, r: f32, id: I, name: str, ink: panel.Color, k: Cap) { named_dial(mut ui, p, r, r + 13.0, id, name, ink, k) }
 /// The same with its name `below` the middle.
 priv fn named_dial<I: vst.ParamId>(mut ui: panel.Ui, p: panel.Point, r: f32, below: f32, id: I, name: str, ink: panel.Color, k: Cap) {
     let is_active = ui.turn(panel.rect(p.x - r - 10.0, p.y - r - 6.0, r * 2.0 + 20.0, r * 2.0 + 24.0), id)
-    cap(mut ui.canvas, p.x, p.y, r, ui.normal(id), k)
-    say(mut ui, p.x, p.y + below, 8.5, if is_active { panel.hex(0xFF_FFFF).mix(ink, 0.3) } else { ink }, if is_active { ui.shown(id) } else { name })
+    knob(mut ui, p, r, ui.normal(id), k, false, is_active)
+    if is_active { shine(mut ui, p.x, p.y + below, 9.0, ui.shown(id)) } else { say(mut ui, p.x, p.y + below, 8.5, ink, name) }
 }
 /// The same with a lit arc around it, for the cards, which have no marks painted on.
 priv fn lit_dial<I: vst.ParamId>(mut ui: panel.Ui, p: panel.Point, r: f32, id: I, name: str) {
+    if ui.canvas.is_noting() {
+        let is_active = ui.turn(panel.rect(p.x - r - 10.0, p.y - r - 6.0, r * 2.0 + 20.0, r * 2.0 + 24.0), id)
+        knob(mut ui, p, r, ui.normal(id), BLACK, true, is_active)
+        if is_active { shine(mut ui, p.x, p.y + r + 13.0, 9.0, ui.shown(id)) } else { say(mut ui, p.x, p.y + r + 13.0, 8.5, faint(), name) }
+        return
+    }
     ui.canvas.arc(p, r + 5.0, 2.2, -REACH, REACH, panel.hex(0x3A_2A2C))
     let normal = ui.normal(id)
     if normal > 0.0 { ui.canvas.arc(p, r + 5.0, 2.2, -REACH, REACH * (normal * 2.0 - 1.0), panel.hex(BLOOD)) }
@@ -65,12 +85,9 @@ priv fn lit_dial<I: vst.ParamId>(mut ui: panel.Ui, p: panel.Point, r: f32, id: I
 
 // --- The guitar
 
-/// How thick each string looks, from the lowest.
-priv const THICK: [f32; 6] = [3.6, 3.0, 2.5, 1.9, 1.5, 1.2]
-
 /// One string between two places, as the blur that it is while it moves.
-priv fn string(mut c: panel.Canvas, n: u64, from: f32, to: f32, off: f32, swing: f32, thick: f32) {
-    let (a, b) = (at(from, string_y(n, from) + off), at(to, string_y(n, to) + off))
+priv fn string(mut c: panel.Canvas, l: Lay, n: u64, from: f32, to: f32, off: f32, swing: f32, thick: f32) {
+    let (a, b) = (at(from, l.string_y(n, from) + off), at(to, l.string_y(n, to) + off))
     let is_wound = thick > 2.0
     let body = panel.hex(if is_wound { 0xA8_9C8A } else { 0xC4_C6CA })
     if swing < 0.35 {
@@ -95,64 +112,107 @@ priv fn string(mut c: panel.Canvas, n: u64, from: f32, to: f32, off: f32, swing:
 }
 
 priv fn Face.strings(mut face: Face, mut ui: panel.Ui, p: Params) {
-    let far: f32 = match p.guitar { .Butcher | .Wraith | .Hydra => SADDLE + 52.0, _ => SADDLE + 2.0 }
+    let l = p.guitar.lay()
+    // Behind the bridge they go on to a tailpiece, or into the plate or the wood.
+    let far: f32 = match p.guitar { .Butcher | .Wraith | .Hydra | .Galvanist => l.saddle + 40.0, .Mourner => l.saddle + 10.0, .Imp => l.saddle + 9.0, _ => l.saddle + 2.0 }
     let is_double = p.guitar == .Hydra
     ui.canvas.clip(stage())
-    for n in 0..STRINGS {
-        let (thick, fret) = (THICK[n], ui.level_at(FRETS + n) - 1.0)
+    for n in 0..std.num.min(l.count, STRINGS) {
+        let ((thick, kind), fret) = (p.guitar.thread(n), ui.level_at(FRETS + n) - 1.0)
         let swing = (ui.level_at(MOVES + n) * 9.0).min(3.0)
         if swing > 0.02 || face.flash[n] > 0.01 { ui.animate() }
-        let stop = if fret > 0.0 { fret_x(fret) } else { NUT }
+        let stop = if fret > 0.0 { l.fret_x(fret) } else { l.nut }
         // Shadows: next to nothing over the frets, and long over the body.
-        ui.canvas.line(at(NUT, string_y(n, NUT) + 4.0), at(SADDLE, string_y(n, SADDLE) + 9.0), thick + 0.6, panel.hex(0).fade(0.34))
+        if ui.canvas.is_noting() {
+            face.string_on_a_card(mut ui, p.guitar, n, thick, kind, fret, stop, far, swing, is_double)
+            face.flash[n] *= 0.88
+            continue
+        }
+        ui.canvas.line(at(l.nut, l.string_y(n, l.nut) + 4.0), at(l.saddle, l.string_y(n, l.saddle) + 8.0), thick + 0.6, panel.hex(0).fade(0.34))
         // Behind the nut they run towards their tuners.
-        let y = string_y(n, NUT)
-        ui.canvas.line(at(-4.0, y + (y - MIDDLE) * 0.32), at(NUT - 3.0, y), thick, panel.hex(0x8E_8478))
+        let (post, _) = p.guitar.post(n, false)
+        ui.canvas.line(post, at(l.nut - 3.0, l.string_y(n, l.nut)), thick, panel.hex(0x8E_8478))
         for twin in 0..(if is_double { 2u64 } else { 1 }) {
-            let (off, w): (f32, f32) = if !is_double { (0.0, thick) } else if twin == 0 { (1.8, thick) } else { (-2.4, 1.2) }
-            if fret > 0.0 { string(mut ui.canvas, n, NUT - 3.0, stop, off, 0.0, w) }
-            string(mut ui.canvas, n, if fret > 0.0 { stop } else { NUT - 3.0 }, SADDLE, off, swing, w)
-            if far > SADDLE + 10.0 { string(mut ui.canvas, n, SADDLE, far, off, 0.0, w) }
+            let (off, w): (f32, f32) = if !is_double { (0.0, thick) } else if twin == 0 { (1.5, thick) } else { (-2.0, 1.0) }
+            if fret > 0.0 { string(mut ui.canvas, l, n, l.nut - 3.0, stop, off, 0.0, w) }
+            string(mut ui.canvas, l, n, if fret > 0.0 { stop } else { l.nut - 3.0 }, l.saddle, off, swing, w)
+            if far > l.saddle + 5.0 { string(mut ui.canvas, l, n, l.saddle, far, off, 0.0, w) }
         }
         // A finger, just behind its fret.
         if fret >= 0.0 {
-            let x = if fret > 0.0 { (fret_x(fret) + fret_x(fret - 1.0).max(fret_x(fret) - 34.0)) * 0.5 } else { NUT - 22.0 }
-            let y = string_y(n, x)
-            let hot = face.flash[n]
-            ui.canvas.glow(at(x, y), 24.0, panel.hex(0xFF_2030).fade(0.30 + 0.60 * hot))
-            ui.canvas.disc(at(x + 0.8, y + 2.0), 8.0, panel.hex(0).fade(0.5))
-            ui.canvas.disc(at(x, y), 7.8, panel.hex(0x5A_060C))
-            ui.canvas.disc(at(x, y), 6.8, panel.hex(BLOOD).mix(panel.hex(0xFF_E0C8), 0.75 * hot))
-            say(mut ui, x, y, 9.0, panel.hex(if hot > 0.5 { 0x3A_0408 } else { 0xFF_F4E8 }), "${fret.to_u64()}")
+            let (x, y) = finger_at(l, n, fret)
+            let (hot, r) = (face.flash[n], bead_size(l, x))
+            ui.canvas.glow(at(x, y), 20.0, panel.hex(0xFF_2030).fade(0.30 + 0.60 * hot))
+            ui.canvas.disc(at(x + 0.8, y + 2.0), r, panel.hex(0).fade(0.5))
+            ui.canvas.disc(at(x, y), r, panel.hex(0x5A_060C))
+            ui.canvas.disc(at(x, y), r - 0.9, panel.hex(BLOOD).mix(panel.hex(0xFF_E0C8), 0.75 * hot))
+            say(mut ui, x, y, r + 1.6, panel.hex(if hot > 0.5 { 0x3A_0408 } else { 0xFF_F4E8 }), "${fret.to_u64()}")
         }
         face.flash[n] *= 0.88
     }
     ui.canvas.unclip()
 }
+/// Where a finger is that holds string `n`, or the sign that it's open.
+priv fn finger_at(l: Lay, n: u64, fret: f32) -> (f32, f32) {
+    let x = if fret > 0.0 { l.fret_x(fret) - ((l.fret_x(fret) - l.fret_x(fret - 1.0)) * 0.5).min(13.0) } else { l.nut - 13.0 }
+    (x, l.string_y(n, x))
+}
+/// As large as they can be side by side.
+priv fn bead_size(l: Lay, x: f32) -> f32 { (l.gap(x) * 0.60).min(7.4) }
+
+/// The same of nickel and steel, with a bead of glass for the finger. Its shadow is in the scene already.
+priv fn Face.string_on_a_card(face: Face, mut ui: panel.Ui, g: Guitar, n: u64, thick: f32, kind: f32, fret: f32, stop: f32, far: f32, swing: f32, is_double: bool) requires n < STRINGS {
+    let (l, age) = (g.lay(), g.age())
+    let b = at(l.nut - 3.0, l.string_y(n, l.nut))
+    for twin in 0..(if is_double { 2u64 } else { 1 }) {
+        let (off, w): (f32, f32) = if !is_double { (0.0, thick) } else if twin == 0 { (1.5, thick) } else { (-2.0, 1.0) }
+        let (post, _) = g.post(n, twin == 1)
+        gpu.paint_along(mut ui, at(post.x + 1.0, post.y + 4.5), at(b.x, b.y + off + 1.8), w + 2.6, Shadow { strong: 0.5 })
+        gpu.paint_along(mut ui, post, at(b.x, b.y + off), w + 2.0, Cord { way: way(post, b), thick: w, kind, swing: 0.0, age, seed: n.to_f32(), begins: 0.0 })
+        if fret > 0.0 { paint_string(mut ui, l, n, l.nut - 3.0, stop, off, 0.0, w, kind, age) }
+        paint_string(mut ui, l, n, if fret > 0.0 { stop } else { l.nut - 3.0 }, l.saddle, off, swing, w, kind, age)
+        if far > l.saddle + 5.0 { paint_string(mut ui, l, n, l.saddle, far, off, 0.0, w, kind, age) }
+    }
+    if fret < 0.0 { return }
+    let (x, y) = finger_at(l, n, fret)
+    let big = bead_size(l, x)
+    gpu.paint(mut ui, panel.rect(x - 24.0, y - 24.0, 48.0, 48.0), Bead { tint: panel.hex(BLOOD), hot: face.flash[n], big })
+    say(mut ui, x, y, big + 1.6, panel.hex(0xFF_F4E8), "${fret.to_u64()}")
+}
 
 /// The string and fret at a place on the neck.
-pub fn under(p: panel.Point, frets: i32) -> (u64, i32) {
+pub fn under(l: Lay, p: panel.Point, frets: i32) -> (u64, i32) {
     let (near, best): (f32, u64) = (1.0e6, 0)
-    for n in 0..STRINGS { let off = (string_y(n, p.x) - p.y).abs(); if off < near { near = off; best = n } }
-    if p.x <= NUT { return (best, 0) }
-    for f in 1..frets { if p.x <= fret_x(f.to_f32()) { return (best, f) } }
+    for n in 0..l.count { let off = (l.string_y(n, p.x) - p.y).abs(); if off < near { near = off; best = n } }
+    if p.x <= l.nut { return (best, 0) }
+    for f in 1..frets { if p.x <= l.fret_x(f.to_f32()) { return (best, f) } }
     (best, frets)
 }
 
 priv fn Face.pick(mut face: Face, mut ui: panel.Ui, p: Params) {
-    let k = per_mm(p.guitar.build().scale)
-    let x = SADDLE - picked_at(p.place) * k
+    let b = p.guitar.build()
+    let l = p.guitar.lay()
+    let k = l.per_mm(b.scale)
+    let x = l.saddle - b.picked_at(p.place) * k
     // It crosses the strings as they are struck, and rests beside the last one.
     face.pick_y += (face.pick_goal - face.pick_y) * 0.45
     if (face.pick_goal - face.pick_y).abs() > 0.3 { ui.animate() }
     let y = face.pick_y
     let handle = panel.rect(x - 15.0, y - 18.0, 30.0, 42.0)
     let is_held = ui.hovered(handle)
-    if ui.drag_within("pick", handle, panel.rect(SADDLE - picked_at(1.0) * k, MIDDLE - 60.0, (picked_at(1.0) - picked_at(0.0)) * k, 120.0)) is .Some(d) {
+    if ui.drag_within("pick", handle, panel.rect(l.saddle - b.picked_at(1.0) * k, MIDDLE - 60.0, (b.picked_at(1.0) - b.picked_at(0.0)) * k, 120.0)) is .Some(d) {
         ui.follow(Params.Id.Place, d, 1.0 - d.x)
         is_held = true
     }
     let soft: f32 = p.pick
+    if ui.canvas.is_noting() {
+        gpu.paint(mut ui, panel.rect(x - 24.0, y - 16.0, 52.0, 56.0), Pick { tint: panel.hex(0xE0_A468).mix(panel.hex(0xB0_0C1A), soft), held: if is_held { 1.0 } else { 0.0 } })
+        if is_held {
+            ui.canvas.fill(panel.rect(x - 50.0, y + 32.0, 100.0, 18.0), 5.0, panel.hex(0x10_0A0B).fade(0.9))
+            say(mut ui, x, y + 41.0, 9.5, panel.hex(BONE), "${b.picked_at(p.place).round().to_u64()} mm from bridge")
+        }
+        return
+    }
     let tip = y - 8.0
     let shape = [at(x + q.0, tip + q.1) for q in [(0.0f32, 0.0f32), (4.5, 5.0), (10.5, 17.0), (12.5, 25.0), (10.0, 30.0), (0.0, 32.0), (-10.0, 30.0), (-12.5, 25.0), (-10.5, 17.0), (-4.5, 5.0)]]
     ui.canvas.polygon([at(q.x + 4.0, q.y + 8.0) for q in shape], panel.hex(0).fade(0.42))
@@ -163,57 +223,83 @@ priv fn Face.pick(mut face: Face, mut ui: panel.Ui, p: Params) {
     if is_held {
         ui.canvas.path([shape[i % 10] for i in 0..11], 1.4, panel.hex(0xFF_E8C8))
         ui.canvas.fill(panel.rect(x - 50.0, y + 30.0, 100.0, 18.0), 5.0, panel.hex(0x10_0A0B).fade(0.9))
-        say(mut ui, x, y + 39.0, 9.5, panel.hex(BONE), "${picked_at(p.place).round().to_u64()} mm from bridge")
+        say(mut ui, x, y + 39.0, 9.5, panel.hex(BONE), "${b.picked_at(p.place).round().to_u64()} mm from bridge")
     }
 }
 
 /// The five-way switch and the tone knob, where a guitar has them.
 priv fn electrics(mut ui: panel.Ui, p: Params) {
-    let s = switch()
+    let s = p.guitar.switch()
     let area = panel.rect(s.x - 25.0, s.y - 16.0, 50.0, 30.0)
     if ui.drag("switch", area.inset(-5.0)) is .Some(d) { ui.change(Params.Id.Pickup, d, (((d.at.x - area.x) / area.width).clamp(0.0, 1.0) * 4.0).round()) }
-    let x = s.x - 21.0 + 42.0 * ui.normal(Params.Id.Pickup)
-    ui.canvas.line(at(x + 3.0, s.y + 5.0), at(x + 4.0, s.y - 6.0), 9.0, panel.hex(0).fade(0.4))
-    ui.canvas.line(at(x, s.y), at(x, s.y - 8.0), 4.0, panel.hex(0xA0_A0A4))
-    ui.canvas.fill(panel.rect(x - 5.0, s.y - 21.0, 10.0, 15.0), 4.0, panel.hex(0x9A_8A70))
-    ui.canvas.fill(panel.rect(x - 5.0, s.y - 21.0, 8.6, 13.6), 4.0, panel.hex(0xF8_EED8))
+    if ui.canvas.is_noting() {
+        gpu.paint(mut ui, panel.rect(s.x - 42.0, s.y - 34.0, 88.0, 54.0), Lever { metal: panel.hex(p.guitar.finish().metal), tip: panel.hex(0xF4_E8CE), value: ui.normal(Params.Id.Pickup) })
+    } else {
+        let x = s.x - 21.0 + 42.0 * ui.normal(Params.Id.Pickup)
+        ui.canvas.line(at(x + 3.0, s.y + 5.0), at(x + 4.0, s.y - 6.0), 9.0, panel.hex(0).fade(0.4))
+        ui.canvas.line(at(x, s.y), at(x, s.y - 8.0), 4.0, panel.hex(0xA0_A0A4))
+        ui.canvas.fill(panel.rect(x - 5.0, s.y - 21.0, 10.0, 15.0), 4.0, panel.hex(0x9A_8A70))
+        ui.canvas.fill(panel.rect(x - 5.0, s.y - 21.0, 8.6, 13.6), 4.0, panel.hex(0xF8_EED8))
+    }
     let label = panel.rect(s.x - 46.0, s.y + 13.0, 92.0, 15.0)
-    ui.canvas.fill(label, 4.0, panel.hex(0x10_0A0B).fade(0.72))
-    ui.text(label, 9.0, .Center, panel.hex(BONE), ui.shown(Params.Id.Pickup))
-    let t = tone_knob()
+    ui.canvas.relief(.Raised)
+    ui.canvas.fill(label, 3.0, panel.hex(0x24_1C1D))
+    ui.canvas.relief(.Flat)
+    ui.text(label, 9.0, .Center, panel.hex(BONE), if p.guitar.kind().is_hollow() {
+        let names: [str; 5] = ["Crystal", "Mostly Crystal", "Both", "Mostly Mics", "Mics"]
+        names[vst.Choice.index(p.pickup)]
+    } else { ui.shown(Params.Id.Pickup) })
+    let t = p.guitar.tone_knob()
     let tag = panel.rect(t.x - 26.0, t.y + 23.0, 52.0, 15.0)
-    ui.canvas.fill(tag, 4.0, panel.hex(0x10_0A0B).fade(0.72))
-    dial(mut ui, t, 16.5, Params.Id.Tone, "TONE", panel.hex(BONE), if p.guitar == .Banshee || p.guitar == .Butcher { IVORY } else { BLACK })
+    ui.canvas.relief(.Raised)
+    ui.canvas.fill(tag, 3.0, panel.hex(0x24_1C1D))
+    ui.canvas.relief(.Flat)
+    dial(mut ui, t, 16.5, Params.Id.Tone, "TONE", panel.hex(BONE), if p.guitar == .Banshee || p.guitar == .Butcher || p.guitar.kind().is_hollow() { IVORY } else { BLACK })
 }
 
-priv const GUITARS: [Guitar; 6] = [.Banshee, .Undertaker, .Butcher, .Wraith, .Reaper, .Hydra]
+priv const GUITARS: [Guitar; 12] = [.Banshee, .Undertaker, .Butcher, .Wraith, .Reaper, .Hydra, .Gallows, .Behemoth, .Mourner, .Imp, .Galvanist, .Tormentor]
+/// Where the name of each is.
+pub fn guitar_tab(n: u64) -> panel.Rect { panel.rect(14.0 + 92.0 * (n % 6).to_f32(), 49.0 + 23.0 * (n / 6).to_f32(), 92.0, 22.0) }
+/// What each kind is usually plugged into and played with. It's only set when somebody takes up another kind.
+priv fn usual(k: Kind) -> (Amp, Cab, f32) { match k { .Electric => (.Glass, .Two, 0.75), .Bass => (.Glass, .Eight, 0.15), .Acoustic => (.Off, .Off, 0.62), .Ukulele => (.Off, .Off, 0.30) } }
 /// What the guitar is, and which others there are.
 priv fn choose_guitar(mut ui: panel.Ui, p: Params) {
-    let tabs = panel.rect(14.0, 52.0, 504.0, 24.0).columns(6)
-    for i in 0..6 {
-        let g = GUITARS[i]
+    for i in 0..12 {
+        let (g, tab) = (GUITARS[i], guitar_tab(i))
         let is_on = g == p.guitar
-        if ui.clicked_nth("guitar", i, tabs[i]) { ui.set(Params.Id.Guitar, i.to_f32()) }
+        if ui.clicked_nth("guitar", i, tab) && !is_on {
+            ui.set(Params.Id.Guitar, i.to_f32())
+            if g.kind() != p.guitar.kind() {
+                let (amp, cab, pick) = usual(g.kind())
+                ui.set(Params.Id.Amp, vst.Choice.index(amp).to_f32())
+                ui.set(Params.Id.Cab, vst.Choice.index(cab).to_f32())
+                ui.set(Params.Id.Pick, pick)
+            }
+        }
         let (name, _) = g.about()
-        ui.text(tabs[i], 10.0, .Center, if is_on { panel.hex(BONE) } else { faint().fade(if ui.hovered(tabs[i]) { 1.0 } else { 0.65 }) }, name)
-        if is_on { ui.canvas.fill(panel.rect(tabs[i].x + 8.0, tabs[i].y + 22.0, tabs[i].width - 16.0, 2.0), 1.0, panel.hex(BLOOD)) }
+        ui.text(tab, 10.0, .Center, if is_on { panel.hex(BONE) } else { faint().fade(if ui.hovered(tab) { 1.0 } else { 0.65 }) }, name)
+        if is_on { ui.canvas.fill(panel.rect(tab.x + 8.0, tab.y + 20.0, tab.width - 16.0, 2.0), 1.0, panel.hex(BLOOD)) }
     }
     let (name, what) = p.guitar.about()
-    ui.canvas.text(at(23.0, 273.0), 33.0, panel.hex(0), name)
-    ui.canvas.text(at(21.0, 271.0), 33.0, panel.hex(BONE), name)
-    ui.canvas.text(at(23.0, 291.0), 10.5, faint(), what)
-    ui.menu(panel.rect(262.0, 246.0, 122.0, 26.0), Params.Id.Tuning)
-    say(mut ui, 323.0, 283.0, 8.5, faint(), "TUNING")
-    lit_dial(mut ui, at(414.0, 260.0), 13.0, Params.Id.Wear, "WEAR")
-    lit_dial(mut ui, at(468.0, 260.0), 13.0, Params.Id.Action, "BUZZ")
+    if ui.canvas.is_noting() { plated(mut ui.canvas, 23.0, 282.0, 23.0, 2.6, panel.hex(0xD8_C4A4), name) } else {
+        ui.canvas.text(at(23.0, 273.0), 33.0, panel.hex(0), name)
+        ui.canvas.text(at(21.0, 271.0), 33.0, panel.hex(BONE), name)
+        ui.canvas.text(at(23.0, 291.0), 10.5, faint(), what)
+    }
+    ui.menu(panel.rect(222.0, 252.0, 116.0, 26.0), Params.Id.Tuning)
+    say(mut ui, 280.0, 288.0, 8.5, faint(), "TUNING")
+    lit_dial(mut ui, at(368.0, 265.0), 13.0, Params.Id.Wear, "WEAR")
+    lit_dial(mut ui, at(418.0, 265.0), 13.0, Params.Id.Action, "BUZZ")
+    lit_dial(mut ui, at(468.0, 265.0), 13.0, Params.Id.Frets, "FRETS")
+    lit_dial(mut ui, at(518.0, 265.0), 13.0, Params.Id.Hum, "HUM")
 }
 
 // --- The hands and the pattern
 
-priv fn hands(mut ui: panel.Ui) {
+priv fn hands(mut ui: panel.Ui, p: Params) {
     let r = hands_card()
     ui.text(panel.rect(r.x + 14.0, r.y + 8.0, 200.0, 14.0), 10.0, .Left, panel.hex(BONE), "HANDS")
-    ui.text(panel.rect(r.x + 60.0, r.y + 8.0, r.width - 74.0, 14.0), 9.0, .Right, faint().fade(0.75), "Hold C0 to F#0 for a touch.  G0, G#0 and A0 strum the chord again.")
+    ui.text(panel.rect(r.x + 60.0, r.y + 8.0, r.width - 74.0, 14.0), 9.0, .Right, faint().fade(0.75), if is_low(p.guitar.keys(p.tuning)) { "Hold B-2 to F#-1 for a touch.  G-1, G#-1 and A-1 strum the chord again." } else { "Hold B-1 to F#0 for a touch.  G0, G#0 and A0 strum the chord again." })
     ui.choice(panel.rect(r.x + 12.0, r.y + 28.0, r.width - 24.0, 28.0), Params.Id.Touch)
     ui.choice(panel.rect(r.x + 12.0, r.y + 64.0, 262.0, 26.0), Params.Id.Order)
     ui.choice(panel.rect(r.x + 282.0, r.y + 64.0, 176.0, 26.0), Params.Id.Voicing)
@@ -258,13 +344,18 @@ priv fn Face.tablature(mut face: Face, mut ui: panel.Ui, p: Params) {
     ui.text(panel.rect(r.x + 198.0, r.y + 8.0, 60.0, 24.0), 9.0, .Left, faint(), "SWING")
     let track = panel.rect(r.x + 246.0, r.y + 8.0, 86.0, 24.0)
     let turned = ui.turn(track, Params.Id.Swing)
-    ui.canvas.fill(panel.rect(track.x, track.y + 10.0, track.width, 4.0), 2.0, ui.theme.track)
+    ui.canvas.relief(.Cut)
+    ui.canvas.fill(panel.rect(track.x, track.y + 10.0, track.width, 4.0), 2.0, panel.hex(0x14_0E0F))
+    ui.canvas.relief(.Flat)
     ui.canvas.fill(panel.rect(track.x, track.y + 10.0, track.width * ui.normal(Params.Id.Swing), 4.0), 2.0, panel.hex(BLOOD))
     ui.canvas.disc(at(track.x + track.width * ui.normal(Params.Id.Swing), track.y + 12.0), 5.5, panel.hex(if turned { 0xFF_FFFF } else { BONE }))
     let clear = panel.rect(r.x + r.width - 62.0, r.y + 8.0, 50.0, 24.0)
     ui.text(panel.rect(track.x + 96.0, r.y + 8.0, 162.0, 24.0), 9.0, .Right, faint().fade(0.75), if turned { ui.shown(Params.Id.Swing) } else { "Hold a chord and it's strummed." })
     if ui.clicked("clear", clear) { for i in 0..STEPS * ROWS { ui.keep(i, 0.0) } }
+    ui.canvas.fill(panel.rect(clear.x - 0.5, clear.y + 1.2, clear.width + 1.0, clear.height + 0.8), 6.5, panel.hex(0).fade(0.5))
+    ui.canvas.relief(.Raised)
     ui.canvas.fill(clear, 6.0, if ui.hovered(clear) { ui.theme.track.mix(ui.theme.text, 0.15) } else { ui.theme.track })
+    ui.canvas.relief(.Flat)
     ui.text(clear, 11.0, .Center, ui.theme.text, "Clear")
 
     if ui.drag("tab", g) is .Some(d) {
@@ -295,12 +386,14 @@ priv fn Face.tablature(mut face: Face, mut ui: panel.Ui, p: Params) {
         if step + 1 == now && p.pattern { ui.canvas.fill(column, 4.0, panel.hex(BLOOD).fade(0.42)) }
     }
     let names: [str; 6] = ["E", "A", "D", "G", "B", "e"]
+    let keys = p.guitar.keys(p.tuning)
     for row in 1..ROWS {
         let line = cell_rect(0, row)
         let y = line.y + line.height * 0.5
+        if keys[row - 1] == ABSENT { ui.canvas.line(at(g.x, y), at(g.x + g.width, y), 1.0, panel.hex(0x7A_5E58).fade(0.18)); continue }
         ui.canvas.line(at(g.x, y), at(g.x + g.width, y), 1.0, panel.hex(0x7A_5E58).fade(0.8))
-        let open = p.tuning.keys()[row - 1] % 12
-        ui.text(panel.rect(r.x + 8.0, y - 8.0, 20.0, 16.0), 10.0, .Center, faint(), if p.tuning == .Standard { names[row - 1] } else { NOTE_NAMES[open.to_u64()] })
+        let open = keys[row - 1] % 12
+        ui.text(panel.rect(r.x + 8.0, y - 8.0, 20.0, 16.0), 10.0, .Center, faint(), if p.tuning == .Standard && p.guitar != .Tormentor && (p.guitar.kind() == .Electric || p.guitar.kind() == .Acoustic) { names[row - 1] } else { NOTE_NAMES[open.to_u64()] })
     }
     let dim: f32 = if p.pattern { 1.0 } else { 0.55 }
     for step in 0..STEPS {
@@ -310,10 +403,13 @@ priv fn Face.tablature(mut face: Face, mut ui: panel.Ui, p: Params) {
             let hard = ui.kept(cell(step, row)) / 3.0
             if hard <= 0.0 { continue }
             let c = cell_rect(step, row).center()
+            let dim = if keys[row - 1] == ABSENT { 0.16 } else { dim }
             let w = 8.0 + 14.0 * hard
             let fret = ui.level_at(FRETS + row - 1) - 1.0
-            ui.canvas.fill(panel.rect(c.x - w * 0.5, c.y - 7.0, w, 14.0), 7.0, panel.hex(0x16_1113))
+            ui.canvas.fill(panel.rect(c.x - w * 0.5, c.y - 6.0, w, 14.0), 7.0, panel.hex(0).fade(0.55))
+            ui.canvas.relief(.Raised)
             ui.canvas.fill(panel.rect(c.x - w * 0.5, c.y - 6.0, w, 12.0), 6.0, panel.hex(0x5E_141C).mix(panel.hex(0xF0_3040), hard).mix(panel.hex(0xFF_F0DC), if is_now { 0.7 } else { 0.0 }).fade(dim))
+            ui.canvas.relief(.Flat)
             // Whatever chord is held is written into it.
             if fret >= 0.0 && p.pattern { say(mut ui, c.x, c.y, 9.0, panel.hex(if is_now { 0x4A_060C } else { 0xFF_F6EC }), "${fret.to_u64()}") }
         }
@@ -323,13 +419,14 @@ priv const NOTE_NAMES: [str; 12] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "
 
 // --- Pedals
 
-priv fn light(mut c: panel.Canvas, n: u64, is_on: bool) {
+priv fn light(mut ui: panel.Ui, n: u64, is_on: bool) {
     let r = pedal(n)
     let p = at(r.x + r.width * 0.5, r.y + 15.0)
-    c.disc(p, 5.2, panel.hex(0xB8_B6B8))
-    c.disc(p, 4.0, panel.hex(if is_on { 0xFF_3A30 } else { 0x3A_0A0C }))
-    c.disc(at(p.x - 1.2, p.y - 1.4), 1.2, panel.hex(0xFF_FFFF).fade(0.8))
-    if is_on { c.glow(p, 26.0, panel.hex(0xFF_2A20).fade(0.75)) }
+    if ui.canvas.is_noting() { gpu.paint(mut ui, panel.rect(p.x - 26.0, p.y - 26.0, 52.0, 52.0), Jewel { on: if is_on { 1.0 } else { 0.0 } }); return }
+    ui.canvas.disc(p, 5.2, panel.hex(0xB8_B6B8))
+    ui.canvas.disc(p, 4.0, panel.hex(if is_on { 0xFF_3A30 } else { 0x3A_0A0C }))
+    ui.canvas.disc(at(p.x - 1.2, p.y - 1.4), 1.2, panel.hex(0xFF_FFFF).fade(0.8))
+    if is_on { ui.canvas.glow(p, 26.0, panel.hex(0xFF_2A20).fade(0.75)) }
 }
 priv fn foot(mut ui: panel.Ui, n: u64) -> bool {
     let s = switch_of(n)
@@ -340,6 +437,7 @@ priv fn foot(mut ui: panel.Ui, n: u64) -> bool {
 priv fn Face.pedals(mut face: Face, mut ui: panel.Ui, p: Params) {
     let ink = panel.hex(0xF8_EEDC)
     dial(mut ui, pedal_knob(0), 14.0, Params.Id.Squeeze, "AMOUNT", ink, BLACK)
+    dial(mut ui, pedal_knob(8), 14.0, Params.Id.Gate, "GATE", ink, IVORY)
     dial(mut ui, pedal_knob(1), 14.0, Params.Id.Drive, "DRIVE", ink, IVORY)
     dial(mut ui, pedal_knob(2), 14.0, Params.Id.Color, "TONE", ink, IVORY)
     dial(mut ui, pedal_knob(3), 14.0, Params.Id.Boost, "LEVEL", ink, IVORY)
@@ -348,19 +446,25 @@ priv fn Face.pedals(mut face: Face, mut ui: panel.Ui, p: Params) {
     dial(mut ui, pedal_knob(6), 14.0, Params.Id.Repeats, "REPEATS", ink, IVORY)
     dial(mut ui, pedal_knob(7), 14.0, Params.Id.Time, "TIME ${ui.shown(Params.Id.Time)}", ink, IVORY)
 
-    // Which of the two circuits is in the box.
+    // Which of the three circuits is in the box.
     let r = pedal(1)
-    let halves = panel.rect(r.x + 12.0, r.y + 28.0, r.width - 24.0, 18.0).columns(2)
+    let halves = panel.rect(r.x + 12.0, r.y + 28.0, r.width - 24.0, 18.0).columns(3)
     if p.pedal != .Off { face.kind = p.pedal }
-    for i in 0..2 {
-        let kind: Pedal = if i == 0 { .Overdrive } else { .Fuzz }
+    let bar = panel.rect(halves[0].x, halves[0].y, halves[0].width * 3.0, halves[0].height)
+    ui.canvas.fill(panel.rect(bar.x - 0.5, bar.y + 1.2, bar.width + 1.0, bar.height + 0.6), 4.5, panel.hex(0).fade(0.5))
+    ui.canvas.relief(.Raised)
+    ui.canvas.fill(bar, 4.0, panel.hex(0x1E_321C))
+    ui.canvas.relief(.Flat)
+    for i in 1..3 { ui.groove(halves[i]) }
+    for i in 0..3 {
+        let kind: Pedal = if i == 0 { .Overdrive } else if i == 1 { .Fuzz } else { .Chainsaw }
         if ui.clicked_nth("circuit", i, halves[i]) { face.kind = kind; ui.set(Params.Id.Pedal, vst.Choice.index(kind).to_f32()) }
         let is_on = face.kind == kind
-        ui.canvas.fill(halves[i].inset(1.0), 4.0, panel.hex(if is_on { 0xF8_EEDC } else { 0x14_2413 }).fade(if is_on { 0.92 } else { 0.45 }))
-        ui.text(halves[i], 9.0, .Center, panel.hex(if is_on { 0x16_2A15 } else { 0xF8_EEDC }), if i == 0 { "OVERDRIVE" } else { "FUZZ" })
+        if is_on { ui.canvas.relief(.Cut); ui.canvas.fill(halves[i], 4.0, panel.hex(0xE8_DCC2)); ui.canvas.relief(.Flat) }
+        ui.text(halves[i], 8.5, .Center, panel.hex(if is_on { 0x16_2A15 } else { 0xF8_EEDC }), if i == 0 { "SOFT" } else if i == 1 { "FUZZ" } else { "SAW" })
     }
     if foot(mut ui, 1) { ui.set(Params.Id.Pedal, vst.Choice.index(if p.pedal == .Off { face.kind } else { Pedal.Off }).to_f32()) }
-    light(mut ui.canvas, 1, p.pedal != .Off)
+    light(mut ui, 1, p.pedal != .Off)
     face.step_on(mut ui, 0, 0, Params.Id.Squeeze)
     face.step_on(mut ui, 2, 1, Params.Id.Chorus)
     face.step_on(mut ui, 3, 2, Params.Id.Echo)
@@ -370,7 +474,7 @@ priv fn Face.step_on<I: vst.ParamId>(mut face: Face, mut ui: panel.Ui, n: u64, s
     let x = ui.value(id)
     if x > 0.0 { face.before[slot] = x }
     if foot(mut ui, n) { ui.set(id, if x > 0.0 { 0.0 } else { face.before[slot] }) }
-    light(mut ui.canvas, n, x > 0.0)
+    light(mut ui, n, x > 0.0)
 }
 
 // --- The amp and its cabinet
@@ -418,11 +522,18 @@ priv fn stage_mic(mut c: panel.Canvas, p: panel.Point, away: f32, is_held: bool)
 pub fn mic_area(cab: Cab) -> panel.Rect {
     let (places, radius) = cab.cones()
     let q = places[if places.len() > 1 { 1 } else { 0 }]
-    panel.rect(q.x, q.y - 6.0, radius * 0.86, if places.len() == 4 { 56.0 } else { 40.0 })
+    panel.rect(q.x, q.y - 6.0, radius * 0.86, if places.len() >= 4 { 50.0 } else { 40.0 })
 }
 priv fn cabinet(mut ui: panel.Ui, p: Params) {
     let r = box_()
-    ui.choice(panel.rect(r.x + 10.0, r.y + 4.0, r.width - 20.0, 22.0), Params.Id.Cab)
+    let tabs = panel.rect(r.x + 10.0, r.y + 5.0, r.width - 20.0, 20.0).columns(5)
+    let (all, names): ([Cab; 5], [str; 5]) = ([.One, .Two, .Four, .Eight, .Off], ["1x12", "2x12", "4x12", "8x10", "OFF"])
+    for i in 0..5 {
+        let is_on = p.cab == all[i]
+        if ui.clicked_nth("cab", i, tabs[i]) { ui.set(Params.Id.Cab, vst.Choice.index(all[i]).to_f32()) }
+        ui.text(tabs[i], 10.0, .Center, panel.hex(0xFF_F6E6).fade(if is_on { 1.0 } else if ui.hovered(tabs[i]) { 0.85 } else { 0.50 }), names[i])
+        if is_on { ui.canvas.fill(panel.rect(tabs[i].x + 6.0, tabs[i].y + 18.0, tabs[i].width - 12.0, 2.0), 1.0, panel.hex(0xFF_4030)) }
+    }
     if p.cab != .Off && ui.file_name(0) == "" {
         let area = mic_area(p.cab)
         let place = at(area.x + area.width * ui.normal(Params.Id.Edge), area.y + area.height * ui.normal(Params.Id.Away))
@@ -434,7 +545,8 @@ priv fn cabinet(mut ui: panel.Ui, p: Params) {
             ui.follow(Params.Id.Away, d, 1.0 - d.y)
         }
         ui.canvas.clip(cloth())
-        stage_mic(mut ui.canvas, place, ui.normal(Params.Id.Away), is_held)
+        if ui.canvas.is_noting() { gpu.paint(mut ui, panel.rect(place.x - 26.0, place.y - 26.0, 130.0, 150.0), Mic { away: ui.normal(Params.Id.Away), held: if is_held { 1.0 } else { 0.0 } }) }
+        else { stage_mic(mut ui.canvas, place, ui.normal(Params.Id.Away), is_held) }
         ui.canvas.unclip()
     }
     let (ink, y) = (panel.hex(0xFF_F2E0), r.y + 170.0)
@@ -466,64 +578,82 @@ priv fn same(a: [f32], b: [f32]) -> bool {
 }
 priv fn Face.controls(mut face: Face, mut ui: panel.Ui, p: Params) {
     // The bar at the top.
-    ui.canvas.text(at(16.0, 31.0), 25.0, panel.hex(BLOOD), "CATGUT")
+    if ui.canvas.is_noting() { plated(mut ui.canvas, 18.0, 30.0, 21.0, 5.0, panel.hex(0xE8_3038), "CATGUT") } else { ui.canvas.text(at(16.0, 31.0), 25.0, panel.hex(BLOOD), "CATGUT") }
     ui.presets(panel.rect(140.0, 9.0, 270.0, 26.0))
     ui.slider(panel.rect(880.0, 9.0, 264.0, 20.0), Params.Id.Level)
     choose_guitar(mut ui, p)
     electrics(mut ui, p)
-    hands(mut ui)
-    face.tablature(mut ui, p)
+    hands(mut ui, p)
     face.pedals(mut ui, p)
     amplifier(mut ui, p)
     cabinet(mut ui, p)
+    // While a pattern plays, this is another picture at every step.
+    ui.canvas.rest()
+    face.tablature(mut ui, p)
+}
+
+/// Without a graphics card the scene is a picture, and so are the controls while nobody touches them.
+priv fn Face.by_hand(mut face: Face, mut ui: panel.Ui, p: Params) {
+    let (width, height) = (ui.canvas.width, ui.canvas.height)
+    let s = match move face.scene { .Some(s) => s, .None => Scene.new(width, height, p) }
+    if s.cold.width != width || s.cold.height != height { s = Scene.new(width, height, p) }
+    s.refresh(p)
+    face.scene = .Some(s)
+    // Drawing the controls takes longer than everything that moves, so while the mouse is elsewhere they are a picture.
+    let now = said(ui)
+    let is_same = same(face.shown, now) && face.desk.len() == ui.canvas.pixels.len()
+    let is_left_alone = ui.hovered(panel.rect(-1.0e6, -1.0e6, 2.0e6, 2.0e6)) && !ui.is_typing() && (if ui.mouse() is .Some(m) { m.y > 84.0 && m.y < 230.0 } else { true })
+    if is_left_alone && is_same { copy(face.desk, mut ui.canvas.pixels) } else {
+        if face.scene is .Some(s) { copy(s.cold.pixels, mut ui.canvas.pixels) }
+        face.controls(mut ui, p)
+        if is_left_alone {
+            if face.desk.len() != ui.canvas.pixels.len() { face.desk = Vec.filled(ui.canvas.pixels.len(), 0u32) }
+            copy(ui.canvas.pixels, mut face.desk)
+            face.shown = now
+        } else { face.shown = [] }
+    }
+    if face.scene is .Some(s) { s.warm_up(mut ui.canvas, face.heat) }
 }
 
 impl panel.Panel for Face {
     fn size() -> panel.Size { panel.Size { width: WIDTH.to_u32(), height: HEIGHT.to_u32() } }
-    fn new() -> Self { Face { scene: .None, desk: [], shown: [], heat: 0.4, pick_y: MIDDLE + 50.0, pick_goal: MIDDLE + 50.0, flash: [0.0; 6], before: [0.5, 0.4, 0.3], kind: .Overdrive, paint: 0.0, row: 0 } }
+    fn new() -> Self { Face { scene: .None, desk: [], shown: [], heat: 0.4, pick_y: MIDDLE + 40.0, pick_goal: MIDDLE + 40.0, flash: [0.0; 6], before: [0.5, 0.4, 0.3], kind: .Overdrive, paint: 0.0, row: 0 } }
     fn draw(mut face: Self, mut ui: panel.Ui) {
-        ui.theme = panel.Theme { back: panel.hex(0xFF_F4E8), card: panel.hex(0x1E_1618), track: panel.hex(0x32_2527), text: panel.hex(BONE), dim: panel.hex(0xB8_9E92), accent: panel.hex(0xC8_1826) }
+        ui.theme = panel.Theme { back: panel.hex(0xFF_F4E8), card: panel.hex(0x1E_1618), track: panel.hex(0x32_2527), text: panel.hex(BONE), dim: panel.hex(0xB8_9E92), accent: panel.hex(0xC8_1826), words: .Cut }
         let p = ui.params<Params>()
-        let (width, height) = (ui.canvas.width, ui.canvas.height)
-        let s = match move face.scene { .Some(s) => s, .None => Scene.new(width, height, p) }
-        if s.cold.width != width || s.cold.height != height { s = Scene.new(width, height, p) }
-        s.refresh(p)
-        face.scene = .Some(s)
         // Warm when it's on, and glowing when it's worked.
         let goal: f32 = if p.amp == .Off { 0.0 } else { 0.45 + 0.55 * ui.level(Meter.Effort).min(1.0) }
         face.heat += (goal - face.heat) * (if goal > face.heat { 0.25 } else { 0.06 })
         if (goal - face.heat).abs() > 0.004 { ui.animate() } else { face.heat = goal }
 
-        // Drawing the controls takes longer than everything that moves, so while the mouse is elsewhere they are a picture.
-        let now = said(ui)
-        let is_same = same(face.shown, now) && face.desk.len() == ui.canvas.pixels.len()
-        let is_left_alone = ui.hovered(panel.rect(-1.0e6, -1.0e6, 2.0e6, 2.0e6)) && !ui.is_typing() && (if ui.mouse() is .Some(m) { m.y > 84.0 && m.y < 230.0 } else { true })
-        if is_left_alone && is_same { copy(face.desk, mut ui.canvas.pixels) } else {
-            if face.scene is .Some(s) { copy(s.cold.pixels, mut ui.canvas.pixels) }
+        if ui.canvas.is_noting() {
+            // The scene is made once, the controls again when somebody turns one, and the rest is what moves.
+            face.scene = .None
+            build_stage(mut ui, p)
+            ui.canvas.rest()
             face.controls(mut ui, p)
-            if is_left_alone {
-                if face.desk.len() != ui.canvas.pixels.len() { face.desk = Vec.filled(ui.canvas.pixels.len(), 0u32) }
-                copy(ui.canvas.pixels, mut face.desk)
-                face.shown = now
-            } else { face.shown = [] }
-        }
-        if face.scene is .Some(s) { s.warm_up(mut ui.canvas, face.heat) }
+            ui.canvas.rest()
+            // Strings take seconds to come to rest and tubes to cool, which looks the same with half as many pictures.
+            ui.redraw_at_most(if (face.pick_goal - face.pick_y).abs() > 0.3 { 60 } else { 30 })
+            paint_grille(mut ui, p.amp, (face.heat * 40.0).round() / 40.0)
+        } else { face.by_hand(mut ui, p) }
 
+        let l = p.guitar.lay()
         for m in ui.marks() {
-            let n = std.num.min(m[0].max(0.0).to_u64(), STRINGS - 1)
+            let n = std.num.min(m[0].max(0.0).to_u64(), l.count.saturating_sub(1))
             face.flash[n] = 1.0
             // Beyond the string that was struck last, on the side the stroke goes to.
-            if m[3] < 1.5 { face.pick_goal = string_y(n, 780.0) + (if m[3] > 0.5 { 9.0 } else { -9.0 }) }
+            if m[3] < 1.5 { face.pick_goal = l.string_y(n, l.saddle - 100.0) + (if m[3] > 0.5 { 9.0 } else { -9.0 }) }
         }
 
         ui.meter(panel.rect(880.0, 34.0, 264.0, 4.0), Meter.Level, 0.0, 1.0)
         face.strings(mut ui, p)
         face.pick(mut ui, p)
         let frets = p.guitar.build().frets
-        let end = fret_x(frets.to_f32())
-        if ui.drag("neck", panel.rect(NUT - 40.0, MIDDLE - 46.0, end - NUT + 40.0, 92.0)) is .Some(d) {
-            let (string, fret) = under(d.at, frets)
-            ui.play((p.tuning.keys()[string] + fret).to_u8(), 0.8)
+        let end = l.fret_x(frets.to_f32())
+        if ui.drag("neck", panel.rect(l.nut - 24.0, MIDDLE - 36.0, end - l.nut + 24.0, 72.0)) is .Some(d) {
+            let (string, fret) = under(l, d.at, frets)
+            ui.play((p.guitar.keys(p.tuning)[string] + fret).to_u8(), 0.8)
         }
     }
 }

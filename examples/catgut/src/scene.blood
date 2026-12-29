@@ -1,4 +1,4 @@
-/// What of the window doesn't move: six guitars, the pedals, the amps and the stage they stand on, made pixel by pixel
+/// What of the window doesn't move: the guitars, the pedals, the amps and the stage they stand on, made pixel by pixel
 /// once and then kept.
 namespace catgut
 
@@ -9,15 +9,36 @@ pub const HEIGHT: f32 = 780.0
 
 /// The guitar lies with its headstock to the left, the lowest string at the bottom, as in tablature.
 pub fn stage() -> panel.Rect { panel.rect(0.0, 44.0, WIDTH, 276.0) }
-pub const NUT: f32 = 74.0
-pub const SADDLE: f32 = 884.0
 pub const MIDDLE: f32 = 180.0
+/// Where the strings of one guitar are: they begin at its nut and end at its saddle, and spread on their way there.
+@derive(Copy)
+pub struct Lay { pub nut: f32, pub saddle: f32, pub count: u64, pub near: f32, pub far: f32 }
+/// All of them are seen whole, so a bass is drawn smaller and a ukulele larger. Their necks are half as wide again as real ones, or
+/// nobody could read what's on them.
+pub fn Guitar.lay(g: Guitar) -> Lay {
+    match g {
+        .Gallows => Lay { nut: 250.0, saddle: 940.0, count: 4, near: 11.8, far: 16.6 }
+        .Behemoth => Lay { nut: 250.0, saddle: 940.0, count: 5, near: 10.2, far: 14.4 }
+        .Mourner => Lay { nut: 354.0, saddle: 885.0, count: 6, near: 9.4, far: 12.6 }
+        .Imp => Lay { nut: 353.0, saddle: 885.0, count: 4, near: 12.4, far: 17.0 }
+        _ => Lay { nut: 284.0, saddle: 900.0, count: 6, near: 9.8, far: 13.2 }
+    }
+}
 /// Points a millimetre of a guitar with a neck of `scale` millimetres takes.
-pub fn per_mm(scale: f32) -> f32 { (SADDLE - NUT) / scale }
-pub fn fret_x(fret: f32) -> f32 { SADDLE - (SADDLE - NUT) * dsp.exp2(-fret / 12.0) }
-/// Where string `n` is at `x`. They spread towards the bridge.
-pub fn string_y(n: u64, x: f32) -> f32 { MIDDLE + (2.5 - n.to_f32()) * (12.6 + 4.6 * (x - NUT) / (SADDLE - NUT)) }
+pub fn Lay.per_mm(l: Lay, scale: f32) -> f32 { (l.saddle - l.nut) / scale }
+pub fn Lay.fret_x(l: Lay, fret: f32) -> f32 { l.saddle - (l.saddle - l.nut) * dsp.exp2(-fret / 12.0) }
+/// From one string to the next.
+pub fn Lay.gap(l: Lay, x: f32) -> f32 { l.near + (l.far - l.near) * (x - l.nut) / (l.saddle - l.nut) }
+/// Where string `n` is at `x`, the lowest at the bottom.
+pub fn Lay.string_y(l: Lay, n: u64, x: f32) -> f32 { MIDDLE + ((l.count.to_f32() - 1.0) * 0.5 - n.to_f32()) * l.gap(x) }
+/// How wide the neck is to either side of its middle.
+pub fn Lay.half(l: Lay, x: f32) -> f32 { (l.count.to_f32() - 1.0) * 0.5 * l.gap(x) + 4.2 + 2.2 * (x - l.nut) / (l.saddle - l.nut) }
+/// A place on the body, in millimetres from the middle of the bridge.
+pub fn Guitar.on_body(g: Guitar, x: f32, y: f32) -> panel.Point { let l = g.lay(); let k = l.per_mm(g.build().scale); at(l.saddle + x * k, MIDDLE + y * k) }
 
+/// The plates behind the names of the guitars, and behind the name of this one and what belongs to it.
+pub fn names_card() -> panel.Rect { panel.rect(13.0, 51.0, 554.0, 44.0) }
+pub fn strings_card() -> panel.Rect { panel.rect(13.0, 247.0, 536.0, 62.0) }
 pub fn hands_card() -> panel.Rect { panel.rect(14.0, 328.0, 548.0, 200.0) }
 pub fn tab_card() -> panel.Rect { panel.rect(570.0, 328.0, 576.0, 200.0) }
 /// The four pedals, from left to right.
@@ -32,9 +53,19 @@ pub fn plate() -> panel.Rect { panel.rect(498.0, 666.0, 422.0, 90.0) }
 pub fn amp_knob(n: u64) -> panel.Point { panel.Point { x: 538.0 + 68.6 * n.to_f32(), y: 704.0 } }
 pub fn box_() -> panel.Rect { panel.rect(942.0, 536.0, 204.0, 232.0) }
 pub fn cloth() -> panel.Rect { panel.rect(952.0, 566.0, 184.0, 112.0) }
-/// Where the tone knob and the switch are on the guitar.
-pub fn tone_knob() -> panel.Point { panel.Point { x: 1046.0, y: 262.0 } }
-pub fn switch() -> panel.Point { panel.Point { x: 962.0, y: 272.0 } }
+/// Where the tone knob and the switch are: on the side of the thin strings, or beside a guitar that has none.
+pub fn Guitar.tone_knob(g: Guitar) -> panel.Point {
+    match g {
+        .Banshee => g.on_body(102.0, -88.0), .Undertaker => g.on_body(114.0, -86.0), .Butcher => g.on_body(98.0, -94.0), .Wraith => g.on_body(138.0, -74.0)
+        .Reaper => g.on_body(84.0, -98.0), .Hydra => g.on_body(104.0, -78.0), .Gallows => g.on_body(94.0, -74.0), .Behemoth => g.on_body(84.0, -70.0), .Galvanist => g.on_body(104.0, -88.0), .Tormentor => g.on_body(88.0, -92.0), _ => at(1106.0, 232.0)
+    }
+}
+pub fn Guitar.switch(g: Guitar) -> panel.Point {
+    match g {
+        .Banshee => g.on_body(22.0, -98.0), .Undertaker => g.on_body(36.0, -106.0), .Butcher => g.on_body(20.0, -112.0), .Wraith => g.on_body(60.0, -104.0)
+        .Reaper => g.on_body(4.0, -96.0), .Hydra => g.on_body(26.0, -92.0), .Gallows => g.on_body(-2.0, -112.0), .Behemoth => g.on_body(-10.0, -106.0), .Galvanist => g.on_body(28.0, -106.0), .Tormentor => g.on_body(6.0, -106.0), _ => at(1106.0, 150.0)
+    }
+}
 
 // --- Pictures from numbers
 
@@ -75,7 +106,9 @@ priv fn texture(mut c: panel.Canvas, r: panel.Rect, f: (f32, f32) -> u32) {
 }
 pub fn at(x: f32, y: f32) -> panel.Point { panel.Point { x, y } }
 pub fn write(mut c: panel.Canvas, x: f32, y: f32, size: f32, color: panel.Color, text: str) {
+    c.relief(.Cut)
     c.text(at(x - panel.text_width(text, size) * 0.5, y), size, color, text)
+    c.relief(.Flat)
 }
 /// Light or shade that is `strong` at one end of `r` and gone at the other.
 priv fn shade(mut c: panel.Canvas, r: panel.Rect, color: panel.Color, strong: f32, from_top: bool) {
@@ -94,7 +127,7 @@ priv fn screw(mut c: panel.Canvas, x: f32, y: f32, r: f32, turn: f32) {
     c.line(at(x - p.x * r * 0.7, y - p.y * r * 0.7), at(x + p.x * r * 0.7, y + p.y * r * 0.7), 0.9, panel.hex(0x33_3130))
 }
 /// A line of marks from 0 to 10 around a knob.
-priv fn marks(mut c: panel.Canvas, p: panel.Point, r: f32, ink: panel.Color, numbers: bool) {
+pub fn marks(mut c: panel.Canvas, p: panel.Point, r: f32, ink: panel.Color, numbers: bool) {
     for k in 0..11 {
         let d = panel.point_on(REACH * (k.to_f32() / 5.0 - 1.0))
         c.line(at(p.x + d.x * r, p.y + d.y * r), at(p.x + d.x * (r + 3.0), p.y + d.y * (r + 3.0)), 1.0, ink)
@@ -108,28 +141,90 @@ pub const REACH: f32 = 0.40
 
 /// How one is painted: the wood in the middle and at the rim, the fingerboard, the guard, and the metal.
 @derive(Copy)
-priv struct Finish { inner: u32, outer: u32, rim: u32, burst: f32, flame: f32, gloss: f32, board: u32, guard: u32, cover: u32, metal: u32 }
-priv fn Guitar.finish(g: Guitar) -> Finish {
+pub struct Finish { pub inner: u32, pub outer: u32, pub rim: u32, pub burst: f32, pub flame: f32, pub gloss: f32, pub board: u32, pub guard: u32, pub cover: u32, pub metal: u32 }
+pub fn Guitar.finish(g: Guitar) -> Finish {
     match g {
         .Banshee => Finish { inner: 0xC4_1620, outer: 0x2A_0206, rim: 0x12_0203, burst: 120.0, flame: 0.0, gloss: 1.0, board: 0xD9_A860, guard: 0xEC_E4D2, cover: 0xF4_EEDF, metal: 0xC9_CCD2 }
         .Undertaker => Finish { inner: 0xD8_9A45, outer: 0xB4_6E22, rim: 0x7C_4412, burst: 150.0, flame: 0.0, gloss: 0.8, board: 0xD6_A256, guard: 0x15_1314, cover: 0xC6_C8CC, metal: 0xC6_C9CE }
         .Butcher => Finish { inner: 0xE8_9A2C, outer: 0x6A_0E08, rim: 0xE4_D2A6, burst: 105.0, flame: 1.0, gloss: 1.0, board: 0x3A_2016, guard: 0x00_0000, cover: 0xD8_D9DC, metal: 0xD9_B25C }
         .Wraith => Finish { inner: 0x8E_0F16, outer: 0x3E_0408, rim: 0xE8_DCBC, burst: 130.0, flame: 0.35, gloss: 1.0, board: 0x34_1D14, guard: 0x10_0C0C, cover: 0xD8_D9DC, metal: 0xD0_D2D6 }
         .Reaper => Finish { inner: 0x17_1618, outer: 0x0C_0B0D, rim: 0xB0_0A14, burst: 60.0, flame: 0.0, gloss: 0.35, board: 0x16_1213, guard: 0x00_0000, cover: 0x2A_282D, metal: 0x4A_494E }
+        .Gallows => Finish { inner: 0xD6_8A30, outer: 0x1C_0705, rim: 0x0C_0403, burst: 88.0, flame: 0.0, gloss: 1.0, board: 0xD9_A860, guard: 0x46_100A, cover: 0x18_1617, metal: 0xC9_CCD2 }
+        .Behemoth => Finish { inner: 0x7A_4420, outer: 0x2C_120A, rim: 0x1A_0A06, burst: 95.0, flame: 0.55, gloss: 0.45, board: 0x24_1610, guard: 0x00_0000, cover: 0x1C_1A1C, metal: 0x54_5258 }
+        .Mourner => Finish { inner: 0xE6_B26A, outer: 0xCC_8C48, rim: 0xEE_E2C4, burst: 70.0, flame: -1.0, gloss: 0.9, board: 0x2A_1812, guard: 0x4A_160A, cover: 0xD8_D9DC, metal: 0xC9_CCD2 }
+        .Imp => Finish { inner: 0xB0_6428, outer: 0x74_3614, rim: 0xE6_D4AC, burst: 80.0, flame: 0.30, gloss: 0.55, board: 0x34_1D14, guard: 0x00_0000, cover: 0xD8_D9DC, metal: 0xD0_D2D6 }
+        .Galvanist => Finish { inner: 0x8A_1A10, outer: 0x56_0A08, rim: 0x3A_0605, burst: 70.0, flame: 0.0, gloss: 0.9, board: 0x36_1D14, guard: 0x12_0E0E, cover: 0xD8_D9DC, metal: 0xD0_D2D6 }
+        .Tormentor => Finish { inner: 0x9A_2A08, outer: 0x0C_0606, rim: 0x08_0404, burst: 118.0, flame: 0.85, gloss: 0.4, board: 0x14_1012, guard: 0x00_0000, cover: 0x1C_1A1C, metal: 0x46_444A }
         .Hydra => Finish { inner: 0xD8_6A1C, outer: 0x72_0C0A, rim: 0xF0_E6CC, burst: 90.0, flame: 0.25, gloss: 1.0, board: 0x4A_2014, guard: 0xF0_EDE6, cover: 0xD2_D4D8, metal: 0xCC_CFD4 }
     }
 }
-/// The outline of the body, from where the neck meets it, clockwise. Some of it lies outside of the window.
-priv fn Guitar.outline(g: Guitar) -> Vec<(f32, f32)> {
+/// One half of a body that is the same on both sides, and then the other.
+priv fn mirrored(half: [(f32, f32)]) -> Vec<(f32, f32)> {
+    let all: Vec<(f32, f32)> = [p for p in half]
+    for i in 0..half.len() { let p = half[half.len() - 1 - i]; if p.1 != 0.0 { all.push((p.0, -p.1)) } }
+    all
+}
+/// The outline of the body in millimetres from the middle of the bridge, beginning where the neck meets it.
+priv fn Guitar.shape(g: Guitar) -> Vec<(f32, f32)> {
     match g {
-        .Banshee => [(652.0f32, 138.0f32), (648.0, 116.0), (630.0, 98.0), (606.0, 88.0), (592.0, 76.0), (598.0, 61.0), (634.0, 53.0), (700.0, 62.0), (780.0, 72.0), (870.0, 62.0), (970.0, 40.0), (1080.0, 34.0), (1200.0, 60.0), (1260.0, 180.0), (1200.0, 310.0), (1080.0, 332.0), (970.0, 324.0), (870.0, 298.0), (780.0, 288.0), (700.0, 296.0), (620.0, 312.0), (560.0, 315.0), (538.0, 304.0), (546.0, 290.0), (590.0, 278.0), (630.0, 260.0), (650.0, 240.0), (654.0, 222.0)]
-        .Undertaker => [(650.0f32, 138.0f32), (646.0, 112.0), (628.0, 96.0), (610.0, 84.0), (610.0, 66.0), (636.0, 54.0), (700.0, 56.0), (780.0, 68.0), (870.0, 62.0), (970.0, 42.0), (1080.0, 36.0), (1200.0, 60.0), (1260.0, 180.0), (1200.0, 310.0), (1080.0, 330.0), (970.0, 322.0), (870.0, 300.0), (780.0, 294.0), (700.0, 306.0), (636.0, 308.0), (604.0, 290.0), (594.0, 256.0), (602.0, 222.0)]
-        .Butcher => [(636.0f32, 138.0f32), (634.0, 116.0), (620.0, 102.0), (596.0, 98.0), (582.0, 86.0), (590.0, 68.0), (630.0, 55.0), (700.0, 58.0), (780.0, 72.0), (870.0, 60.0), (970.0, 36.0), (1080.0, 28.0), (1200.0, 56.0), (1260.0, 180.0), (1200.0, 314.0), (1080.0, 336.0), (970.0, 326.0), (870.0, 302.0), (780.0, 292.0), (700.0, 308.0), (620.0, 314.0), (578.0, 290.0), (566.0, 252.0), (582.0, 222.0)]
-        .Wraith => [(612.0f32, 138.0f32), (608.0, 118.0), (590.0, 106.0), (562.0, 102.0), (546.0, 86.0), (556.0, 64.0), (600.0, 52.0), (690.0, 56.0), (780.0, 70.0), (870.0, 58.0), (970.0, 32.0), (1080.0, 24.0), (1200.0, 50.0), (1260.0, 180.0), (1200.0, 316.0), (1080.0, 340.0), (970.0, 330.0), (870.0, 302.0), (780.0, 292.0), (690.0, 306.0), (600.0, 310.0), (556.0, 298.0), (546.0, 276.0), (562.0, 260.0), (590.0, 256.0), (608.0, 244.0), (612.0, 222.0)]
-        .Reaper => [(662.0f32, 138.0f32), (654.0, 112.0), (624.0, 86.0), (560.0, 58.0), (640.0, 60.0), (740.0, 84.0), (850.0, 74.0), (1000.0, 36.0), (1220.0, 40.0), (1260.0, 180.0), (1220.0, 326.0), (1000.0, 322.0), (850.0, 286.0), (740.0, 278.0), (620.0, 300.0), (500.0, 308.0), (600.0, 276.0), (650.0, 246.0), (662.0, 222.0)]
-        .Hydra => [(630.0f32, 138.0f32), (628.0, 118.0), (612.0, 110.0), (580.0, 112.0), (556.0, 104.0), (560.0, 78.0), (606.0, 56.0), (700.0, 56.0), (790.0, 72.0), (880.0, 58.0), (980.0, 34.0), (1080.0, 26.0), (1200.0, 52.0), (1260.0, 180.0), (1200.0, 314.0), (1080.0, 338.0), (980.0, 328.0), (880.0, 304.0), (790.0, 290.0), (700.0, 306.0), (590.0, 310.0), (530.0, 290.0), (522.0, 262.0), (552.0, 254.0), (600.0, 254.0), (626.0, 244.0), (630.0, 222.0)]
+        .Banshee => [(-196.0f32, -30.0f32), (-200.0, -62.0), (-222.0, -84.0), (-252.0, -92.0), (-272.0, -112.0), (-262.0, -142.0), (-222.0, -156.0), (-165.0, -146.0), (-105.0, -124.0), (-55.0, -126.0), (5.0, -152.0), (75.0, -166.0), (135.0, -146.0), (168.0, -80.0), (172.0, 0.0), (166.0, 85.0), (130.0, 150.0), (65.0, 172.0), (0.0, 158.0), (-60.0, 130.0), (-115.0, 122.0), (-175.0, 140.0), (-235.0, 158.0), (-290.0, 158.0), (-322.0, 140.0), (-318.0, 116.0), (-285.0, 100.0), (-240.0, 90.0), (-208.0, 70.0), (-198.0, 32.0)]
+        .Undertaker => [(-196.0f32, -30.0f32), (-200.0, -60.0), (-218.0, -82.0), (-246.0, -88.0), (-262.0, -108.0), (-250.0, -138.0), (-210.0, -152.0), (-160.0, -142.0), (-100.0, -120.0), (-45.0, -122.0), (15.0, -150.0), (80.0, -164.0), (138.0, -142.0), (166.0, -75.0), (168.0, 0.0), (166.0, 75.0), (138.0, 142.0), (80.0, 164.0), (15.0, 152.0), (-50.0, 126.0), (-105.0, 122.0), (-160.0, 140.0), (-205.0, 152.0), (-240.0, 142.0), (-258.0, 112.0), (-252.0, 76.0), (-225.0, 50.0), (-200.0, 34.0)]
+        .Butcher => [(-172.0f32, -30.0f32), (-176.0, -58.0), (-196.0, -76.0), (-226.0, -80.0), (-246.0, -98.0), (-238.0, -126.0), (-205.0, -142.0), (-160.0, -136.0), (-105.0, -114.0), (-55.0, -116.0), (5.0, -150.0), (70.0, -168.0), (130.0, -146.0), (160.0, -75.0), (162.0, 0.0), (160.0, 75.0), (130.0, 146.0), (70.0, 168.0), (5.0, 152.0), (-55.0, 118.0), (-105.0, 116.0), (-165.0, 138.0), (-215.0, 144.0), (-255.0, 126.0), (-272.0, 88.0), (-262.0, 52.0), (-225.0, 34.0), (-190.0, 30.0)]
+        .Wraith => mirrored([(-168.0f32, -32.0f32), (-172.0, -70.0), (-195.0, -92.0), (-228.0, -90.0), (-256.0, -100.0), (-264.0, -128.0), (-238.0, -156.0), (-190.0, -162.0), (-135.0, -142.0), (-85.0, -132.0), (-25.0, -154.0), (45.0, -182.0), (115.0, -176.0), (165.0, -120.0), (182.0, 0.0)])
+        .Reaper => [(-168.0f32, -30.0f32), (-192.0, -74.0), (-290.0, -152.0), (-180.0, -132.0), (-70.0, -104.0), (20.0, -126.0), (168.0, -176.0), (126.0, -62.0), (106.0, 0.0), (126.0, 70.0), (188.0, 166.0), (30.0, 130.0), (-70.0, 106.0), (-190.0, 142.0), (-334.0, 150.0), (-212.0, 84.0), (-172.0, 32.0)]
+        // Two horns, and wood so thin that it's bevelled all around.
+        .Galvanist => mirrored([(-170.0f32, -30.0f32), (-176.0, -58.0), (-200.0, -88.0), (-236.0, -112.0), (-258.0, -130.0), (-240.0, -144.0), (-196.0, -142.0), (-142.0, -124.0), (-92.0, -110.0), (-42.0, -120.0), (14.0, -146.0), (74.0, -164.0), (128.0, -146.0), (160.0, -84.0), (168.0, 0.0)])
+        .Tormentor => [(-186.0f32, -36.0f32), (-194.0, -70.0), (-226.0, -100.0), (-282.0, -134.0), (-296.0, -152.0), (-262.0, -156.0), (-196.0, -138.0), (-120.0, -114.0), (-54.0, -124.0), (14.0, -156.0), (78.0, -164.0), (126.0, -132.0), (136.0, -66.0), (128.0, 0.0), (136.0, 74.0), (124.0, 142.0), (70.0, 170.0), (4.0, 156.0), (-64.0, 126.0), (-132.0, 122.0), (-204.0, 142.0), (-286.0, 164.0), (-336.0, 164.0), (-318.0, 142.0), (-256.0, 108.0), (-212.0, 78.0), (-190.0, 38.0)]
+        .Hydra => [(-165.0f32, -30.0f32), (-168.0, -62.0), (-190.0, -74.0), (-228.0, -76.0), (-262.0, -96.0), (-262.0, -130.0), (-222.0, -152.0), (-160.0, -146.0), (-100.0, -126.0), (-45.0, -128.0), (20.0, -154.0), (90.0, -166.0), (145.0, -138.0), (170.0, -70.0), (172.0, 0.0), (170.0, 75.0), (142.0, 144.0), (82.0, 168.0), (15.0, 156.0), (-50.0, 130.0), (-110.0, 130.0), (-170.0, 148.0), (-235.0, 156.0), (-290.0, 148.0), (-316.0, 118.0), (-300.0, 86.0), (-250.0, 72.0), (-200.0, 66.0), (-172.0, 50.0), (-166.0, 30.0)]
+        .Gallows => [(-285.0f32, -30.0f32), (-290.0, -66.0), (-312.0, -88.0), (-345.0, -98.0), (-368.0, -120.0), (-358.0, -150.0), (-315.0, -164.0), (-250.0, -152.0), (-180.0, -128.0), (-120.0, -128.0), (-50.0, -152.0), (20.0, -166.0), (85.0, -146.0), (122.0, -80.0), (128.0, 0.0), (122.0, 85.0), (85.0, 150.0), (15.0, 172.0), (-60.0, 158.0), (-130.0, 132.0), (-195.0, 128.0), (-265.0, 148.0), (-335.0, 166.0), (-395.0, 166.0), (-430.0, 146.0), (-424.0, 120.0), (-385.0, 102.0), (-330.0, 92.0), (-296.0, 70.0), (-286.0, 32.0)]
+        .Behemoth => [(-230.0f32, -36.0f32), (-238.0, -72.0), (-268.0, -98.0), (-318.0, -112.0), (-344.0, -136.0), (-325.0, -160.0), (-265.0, -158.0), (-190.0, -130.0), (-120.0, -118.0), (-50.0, -138.0), (20.0, -160.0), (80.0, -148.0), (112.0, -85.0), (118.0, 0.0), (114.0, 85.0), (80.0, 152.0), (15.0, 168.0), (-60.0, 148.0), (-135.0, 126.0), (-215.0, 136.0), (-305.0, 162.0), (-380.0, 172.0), (-428.0, 158.0), (-424.0, 132.0), (-370.0, 114.0), (-300.0, 102.0), (-250.0, 78.0), (-232.0, 38.0)]
+        .Mourner => mirrored([(-290.0f32, -30.0f32), (-291.0, -64.0), (-290.0, -118.0), (-266.0, -146.0), (-210.0, -154.0), (-145.0, -142.0), (-85.0, -136.0), (-15.0, -168.0), (65.0, -204.0), (140.0, -204.0), (198.0, -152.0), (217.0, -70.0), (219.0, 0.0)])
+        .Imp => mirrored([(-170.0f32, -16.0f32), (-170.0, -44.0), (-158.0, -70.0), (-122.0, -84.0), (-82.0, -76.0), (-48.0, -70.0), (-10.0, -88.0), (30.0, -107.0), (72.0, -103.0), (103.0, -66.0), (112.0, 0.0)])
     }
 }
+priv fn Guitar.placed(g: Guitar, shape: [(f32, f32)]) -> Vec<(f32, f32)> { [(q.x, q.y) for q in [g.on_body(p.0, p.1) for p in shape]] }
+/// The same in the window.
+pub fn Guitar.outline(g: Guitar) -> Vec<(f32, f32)> { g.placed(g.shape()) }
+/// The headstock, from the nut around and back to it.
+pub fn Guitar.headstock(g: Guitar) -> Vec<(f32, f32)> {
+    let l = g.lay()
+    let h = l.half(l.nut)
+    let shape: Vec<(f32, f32)> = match g {
+        // Six in a row, on the side of the low strings.
+        .Banshee | .Undertaker => [(6.0f32, -h), (-8.0, -h), (-24.0, -h - 6.0), (-46.0, -h - 15.0), (-74.0, -h - 11.0), (-108.0, -h - 9.0), (-142.0, -h - 15.0), (-172.0, -h - 11.0), (-184.0, -h + 6.0), (-174.0, -h + 21.0), (-152.0, -h + 20.0), (-122.0, 2.0), (-80.0, 19.0), (-42.0, 38.0), (-22.0, 41.0), (-9.0, h + 3.0), (6.0, h)]
+        .Reaper | .Tormentor => [(6.0f32, -h), (-12.0, -h - 1.0), (-100.0, -h - 12.0), (-206.0, -h - 38.0), (-164.0, -8.0), (-36.0, 40.0), (-14.0, h + 8.0), (6.0, h)]
+        .Gallows | .Behemoth => [(6.0f32, -h), (-8.0, -h), (-26.0, -h - 7.0), (-56.0, -h - 17.0), (-96.0, -h - 12.0), (-140.0, -h - 13.0), (-176.0, -h - 17.0), (-198.0, -h - 4.0), (-196.0, -h + 18.0), (-172.0, h - 16.0), (-120.0, h - 3.0), (-66.0, h + 11.0), (-28.0, h + 14.0), (-9.0, h + 3.0), (6.0, h)]
+        .Imp => mirrored([(6.0f32, -h), (-8.0, -h), (-22.0, -h - 8.0), (-46.0, -h - 13.0), (-86.0, -h - 15.0), (-116.0, -h - 18.0), (-130.0, -h - 6.0), (-124.0, -9.0), (-132.0, 0.0)])
+        .Mourner => mirrored([(6.0f32, -h), (-8.0, -h), (-20.0, -h - 9.0), (-42.0, -h - 13.0), (-90.0, -h - 14.0), (-136.0, -h - 15.0), (-143.0, -h - 14.0), (-145.0, -h + 6.0), (-145.0, 0.0)])
+        .Hydra => mirrored([(6.0f32, -h), (-8.0, -h), (-22.0, -h - 11.0), (-52.0, -h - 14.0), (-110.0, -h - 12.0), (-160.0, -h - 17.0), (-172.0, -h - 6.0), (-164.0, -8.0), (-158.0, 0.0)])
+        _ => mirrored([(6.0f32, -h), (-8.0, -h), (-22.0, -h - 11.0), (-52.0, -h - 15.0), (-100.0, -h - 11.0), (-140.0, -h - 16.0), (-156.0, -h - 10.0), (-150.0, -10.0), (-142.0, 0.0)])
+    }
+    [(l.nut + p.0, MIDDLE + p.1) for p in shape]
+}
+/// Where string `n` ends on the headstock, or its twin, and on which side the button is that tunes it: 1 for below, -1 for above.
+pub fn Guitar.post(g: Guitar, n: u64, twin: bool) -> (panel.Point, f32) {
+    let l = g.lay()
+    let (h, i) = (l.half(l.nut), n.to_f32())
+    match g {
+        .Banshee | .Undertaker | .Reaper | .Tormentor => (at(l.nut - 36.0 - 22.5 * i, MIDDLE + 24.0 - 9.6 * i), 1.0)
+        .Gallows | .Behemoth => (at(l.nut - 40.0 - (if l.count == 5 { 30.0 } else { 38.0 }) * i, l.string_y(n, l.nut) * 0.86 + MIDDLE * 0.14 + 2.0), 1.0)
+        .Imp => { let k: f32 = if n == 0 || n == 3 { 0.0 } else { 1.0 }; (at(l.nut - 46.0 - 46.0 * k, MIDDLE + (if n < 2 { h + 1.0 } else { -h - 1.0 })), if n < 2 { 1.0 } else { -1.0 }) }
+        _ => {
+            let k = if n < 3 { i } else { 5.0 - i }
+            let (step, first): (f32, f32) = if g == .Hydra { (44.0, 34.0) } else if g == .Mourner { (37.0, 40.0) } else { (36.0, 42.0) }
+            let side: f32 = if n < 3 { 1.0 } else { -1.0 }
+            (at(l.nut - first - step * k - (if twin { 22.0 } else { 0.0 }), MIDDLE + side * (h + 1.0)), side)
+        }
+    }
+}
+/// How thick a string looks, and what it's made of: 0 for steel, 1 for windings, 2 for nylon.
+pub fn Guitar.thread(g: Guitar, n: u64) -> (f32, f32) {
+    let b = g.build()
+    let thick: [f32; 6] = match g { .Gallows => [4.4, 3.7, 3.1, 2.6, 1.0, 1.0], .Behemoth => [5.0, 4.3, 3.6, 3.0, 2.5, 1.0], .Imp => [1.9, 2.6, 2.2, 1.8, 1.0, 1.0], .Tormentor => [4.6, 3.9, 3.3, 2.8, 2.4, 2.0], .Galvanist => [2.7, 2.3, 1.9, 1.55, 1.25, 1.0], .Mourner => [3.0, 2.6, 2.2, 1.8, 1.5, 1.25], _ => [2.9, 2.5, 2.1, 1.7, 1.35, 1.1] }
+    (thick[n], if g == .Imp { 2.0 } else if b.gauges[n].wound > 0.0 { 1.0 } else { 0.0 })
+}
+/// The hole of an acoustic one: how far it is from the bridge, and how large, in millimetres.
+pub fn Guitar.hole(g: Guitar) -> Option<(f32, f32)> { match g { .Mourner => .Some((-156.0, 51.0)), .Imp => .Some((-107.0, 29.0)), _ => .None } }
 /// A smooth line through all of the points, or a straight one, around and back to the first.
 priv fn around(points: [(f32, f32)], round: bool) -> Vec<panel.Point> {
     let (out, n): (Vec<panel.Point>, u64) = ([], points.len())
@@ -184,15 +279,13 @@ priv fn backdrop(x: f32, y: f32) -> Paint {
     let smoke = hills(x * 0.011 + 3.0, y * 0.016) * 0.6 + hills(x * 0.027, y * 0.034 + 9.0) * 0.4
     Paint { r: 13.0 + 62.0 * light * (0.35 + 0.8 * smoke), g: 9.0 + 17.0 * light * (0.2 + 0.8 * smoke), b: 11.0 + 20.0 * light * (0.3 + 0.7 * smoke) }.plus(dust(x.to_u32(), y.to_u32()) * 2.5)
 }
-/// How wide the neck is to either side of its middle.
-priv fn neck_half(x: f32) -> f32 { 39.5 + 13.0 * (x - NUT) / (SADDLE - NUT) }
-
 /// The guitar on its stage, without strings.
 priv fn paint_guitar(mut c: panel.Canvas, g: Guitar) {
-    let (r, f, b) = (stage(), g.finish(), g.build())
+    let (r, f, b, l) = (stage(), g.finish(), g.build(), g.lay())
     let field = Field.new(r, around(g.outline(), g != .Reaper))
+    let head = Field.new(r, around(g.headstock(), g != .Reaper && g != .Tormentor))
     let (inner, outer, rim, board) = (paint(f.inner), paint(f.outer), paint(f.rim), paint(f.board))
-    let end = fret_x(b.frets.to_f32()) + 9.0
+    let end = l.fret_x(b.frets.to_f32()) + 9.0
     let is_dark = f.board < 0x60_0000
     texture(mut c, r) { x, y =>
         let color = backdrop(x, y)
@@ -218,19 +311,17 @@ priv fn paint_guitar(mut c: panel.Canvas, g: Guitar) {
             color = color.to(wood, depth + 0.5)
         }
         if x < end + 14.0 {
-            let half = neck_half(x)
+            let half = l.half(x.max(l.nut))
             let off = half - (y - MIDDLE).abs()
             // Its shadow on the body.
             let low = half - (y - 7.0 - MIDDLE).abs()
-            if x < end + 5.0 && x > NUT - 70.0 { color = color.lit(1.0 - 0.55 * ((low + 6.0) / 12.0).max(0.0).min(1.0)) }
-            if x < NUT - 6.0 {
-                // The headstock widens behind the nut.
-                let reach = ((NUT - 6.0 - x) / 34.0).min(1.0)
-                let off = half + 16.0 * reach * reach * (3.0 - 2.0 * reach) + (NUT - 6.0 - x) * 0.10 - (y - MIDDLE).abs()
+            if x < end + 5.0 && x > l.nut - 6.0 { color = color.lit(1.0 - 0.55 * ((low + 6.0) / 12.0).max(0.0).min(1.0)) }
+            if x < l.nut - 6.0 {
+                let off = head.at(x, y)
                 if off > -1.0 {
                     let grain = hills(x * 0.03 + 11.0, y * 0.8) * 0.6 + hills(x * 0.12, y * 2.3 + 8.0) * 0.4
-                    let wood = (if is_dark { paint(0x1A_1214) } else { board }).lit((0.80 + 0.34 * (grain - 0.4)) * (1.0 - 0.30 * (y - MIDDLE) / half) * (0.72 + 0.28 * ((NUT - x) / 40.0).min(1.0)))
-                    if off < 3.0 { wood = (if is_dark { paint(f.rim) } else { wood.lit(1.25) }).to(wood, off - 2.0) }
+                    let wood = (if is_dark { paint(0x1A_1214) } else { board }).lit((0.80 + 0.34 * (grain - 0.4)) * (1.0 - 0.0045 * (y - MIDDLE)))
+                    if off < 2.0 { wood = wood.lit(1.35) }
                     color = color.to(wood, off + 0.5)
                 }
             } else if off > -1.0 && x < end {
@@ -250,26 +341,44 @@ priv fn paint_guitar(mut c: panel.Canvas, g: Guitar) {
     c.unclip()
 }
 priv fn furnish(mut c: panel.Canvas, g: Guitar, f: Finish, b: Build) {
+    let l = g.lay()
     guard(mut c, g, f)
-    if g == .Wraith { holes(mut c) }
-    if g == .Hydra { slash(mut c) }
+    if g == .Wraith { holes(mut c, g) }
+    if g == .Hydra { slash(mut c, g) }
     inlays(mut c, g, b)
     // Frets, each with a bright crown and a shadow to its right.
     for i in 1..b.frets + 1 {
-        let x = fret_x(i.to_f32())
-        let half = neck_half(x) - 1.0
+        let x = l.fret_x(i.to_f32())
+        let half = l.half(x) - 1.0
         c.line(at(x + 1.5, MIDDLE - half), at(x + 1.5, MIDDLE + half), 2.0, panel.hex(0).fade(0.45))
         c.line(at(x, MIDDLE - half), at(x, MIDDLE + half), 2.6, panel.hex(0x84_807A))
         c.line(at(x - 0.5, MIDDLE - half), at(x - 0.5, MIDDLE + half), 1.0, panel.hex(0xF2_EFE8))
     }
     // The nut.
-    let half = neck_half(NUT)
-    c.fill(panel.rect(NUT - 7.0, MIDDLE - half - 1.0, 8.0, half * 2.0 + 2.0), 1.5, panel.hex(0xE9_DFC6))
-    c.fill(panel.rect(NUT - 7.0, MIDDLE - half - 1.0, 2.5, half * 2.0 + 2.0), 1.0, panel.hex(0xFF_FBEF))
-    for p in 0..3 { if b.pickups[p].level > 0.0 { pickup(mut c, g, f, b, p) } }
-    bridge(mut c, g, f)
+    let half = l.half(l.nut)
+    c.fill(panel.rect(l.nut - 7.0, MIDDLE - half - 1.0, 8.0, half * 2.0 + 2.0), 1.5, panel.hex(0xE9_DFC6))
+    c.fill(panel.rect(l.nut - 7.0, MIDDLE - half - 1.0, 2.5, half * 2.0 + 2.0), 1.0, panel.hex(0xFF_FBEF))
+    if g.hole() is .Some((far, big)) {
+        let (m, k) = (g.on_body(far, 0.0), l.per_mm(b.scale))
+        c.disc(m, big * k * 1.24, panel.hex(0x2A_1208))
+        c.disc(m, big * k * 1.18, panel.hex(0xE6_D4AC))
+        c.disc(m, big * k * 1.08, panel.hex(0x3A_1A0C))
+        c.disc(m, big * k, panel.hex(0x0C_0504))
+        let half = l.far * l.count.to_f32() * 0.5 + 12.0
+        c.fill(panel.rect(l.saddle - 10.0, MIDDLE - half, 28.0, half * 2.0), 6.0, panel.hex(0x2E_160C))
+        c.fill(panel.rect(l.saddle - 1.5, MIDDLE - half + 10.0, 3.0, half * 2.0 - 20.0), 1.0, panel.hex(0xF0_E6CC))
+    } else {
+        for p in 0..3 { if b.pickups[p].level > 0.0 { pickup(mut c, g, f, b, p) } }
+        bridge(mut c, g, f)
+    }
+    for n in 0..l.count {
+        let (p, side) = g.post(n, false)
+        c.line(p, at(p.x, p.y + side * 20.0), 3.0, panel.hex(f.metal).mix(panel.hex(0), 0.4))
+        c.disc(at(p.x, p.y + side * 23.0), 6.0, panel.hex(f.metal))
+        c.disc(p, 4.6, panel.hex(f.metal).mix(panel.hex(0), 0.3))
+    }
     // The plate of the switch, and the marks around the tone knob.
-    let (s, t) = (switch(), tone_knob())
+    let (s, t) = (g.switch(), g.tone_knob())
     let dark = f.guard == 0 || f.guard < 0x80_0000
     c.fill(panel.rect(s.x - 34.0, s.y - 7.0, 68.0, 14.0), 7.0, panel.hex(f.metal).mix(panel.hex(0), 0.45))
     c.fill(panel.rect(s.x - 33.0, s.y - 6.5, 66.0, 12.0), 6.0, panel.hex(f.metal))
@@ -277,15 +386,24 @@ priv fn furnish(mut c: panel.Canvas, g: Guitar, f: Finish, b: Build) {
     c.disc(at(t.x + 1.5, t.y + 3.0), 19.0, panel.hex(0).fade(0.4))
     if dark { marks(mut c, t, 20.0, panel.hex(0xF0_E4D0).fade(0.75), false) } else { marks(mut c, t, 20.0, panel.hex(0xF6_EEE0).fade(0.85), false) }
 }
-/// The plastic that keeps the pick off the wood.
-priv fn guard(mut c: panel.Canvas, g: Guitar, f: Finish) {
+/// Where the plastic is cut that keeps the pick off the wood. Some have none.
+pub fn Guitar.guard_line(g: Guitar) -> Vec<(f32, f32)> {
     let shape: Vec<(f32, f32)> = match g {
-        .Banshee => [(662.0f32, 140.0f32), (654.0, 112.0), (668.0, 84.0), (720.0, 88.0), (800.0, 98.0), (850.0, 96.0), (866.0, 118.0), (866.0, 226.0), (900.0, 232.0), (1000.0, 226.0), (1090.0, 230.0), (1100.0, 262.0), (1070.0, 292.0), (980.0, 300.0), (860.0, 286.0), (760.0, 280.0), (690.0, 290.0), (640.0, 296.0), (650.0, 268.0), (664.0, 240.0), (666.0, 220.0)]
-        .Undertaker => [(664.0f32, 226.0f32), (664.0, 136.0), (672.0, 110.0), (720.0, 96.0), (780.0, 104.0), (808.0, 122.0), (806.0, 236.0), (790.0, 262.0), (720.0, 284.0), (664.0, 288.0), (636.0, 270.0), (644.0, 236.0)]
-        .Wraith => [(700.0f32, 232.0f32), (842.0, 246.0), (836.0, 262.0), (720.0, 278.0), (690.0, 262.0), (690.0, 240.0)]
-        .Hydra => [(664.0f32, 232.0f32), (860.0, 236.0), (960.0, 238.0), (1090.0, 232.0), (1096.0, 264.0), (1060.0, 292.0), (940.0, 294.0), (820.0, 278.0), (720.0, 288.0), (664.0, 276.0)]
-        _ => return
+        .Banshee => [(-190.0f32, 30.0f32), (-192.0, 60.0), (-180.0, 92.0), (-140.0, 100.0), (-90.0, 86.0), (-40.0, 84.0), (-22.0, 62.0), (-22.0, -46.0), (8.0, -62.0), (60.0, -58.0), (122.0, -58.0), (136.0, -86.0), (112.0, -124.0), (40.0, -136.0), (-20.0, -122.0), (-80.0, -102.0), (-130.0, -106.0), (-180.0, -120.0), (-228.0, -126.0), (-240.0, -108.0), (-214.0, -82.0), (-192.0, -60.0), (-190.0, -30.0)]
+        .Undertaker => [(-190.0f32, -50.0f32), (-190.0, 34.0), (-194.0, 66.0), (-180.0, 100.0), (-130.0, 108.0), (-80.0, 92.0), (-66.0, 66.0), (-66.0, -60.0), (-80.0, -88.0), (-130.0, -104.0), (-185.0, -116.0), (-226.0, -108.0), (-222.0, -84.0), (-198.0, -72.0)]
+        .Wraith => [(-156.0f32, -48.0f32), (-62.0, -50.0), (-54.0, -62.0), (-72.0, -84.0), (-140.0, -90.0), (-160.0, -74.0)]
+        .Hydra => [(-158.0f32, -42.0f32), (-20.0, -54.0), (50.0, -52.0), (124.0, -50.0), (138.0, -78.0), (110.0, -114.0), (30.0, -124.0), (-50.0, -106.0), (-120.0, -110.0), (-160.0, -96.0)]
+        // Black wings to both sides of the pickups.
+        .Galvanist => mirrored([(-158.0f32, -36.0f32), (-180.0, -72.0), (-216.0, -104.0), (-222.0, -122.0), (-190.0, -126.0), (-140.0, -108.0), (-92.0, -92.0), (-52.0, -76.0), (-22.0, -56.0), (-14.0, -30.0), (-14.0, 0.0)])
+        .Gallows => [(-276.0f32, 32.0f32), (-278.0, 66.0), (-256.0, 98.0), (-190.0, 96.0), (-110.0, 84.0), (-52.0, 70.0), (-42.0, 40.0), (-42.0, -44.0), (-20.0, -66.0), (40.0, -78.0), (66.0, -104.0), (48.0, -138.0), (-10.0, -142.0), (-70.0, -124.0), (-130.0, -108.0), (-200.0, -114.0), (-264.0, -122.0), (-284.0, -100.0), (-280.0, -66.0), (-276.0, -32.0)]
+        .Mourner => [(-196.0f32, -58.0f32), (-170.0, -56.0), (-132.0, -48.0), (-104.0, -40.0), (-74.0, -52.0), (-70.0, -84.0), (-92.0, -112.0), (-136.0, -104.0), (-176.0, -84.0)]
+        _ => []
     }
+    g.placed(shape)
+}
+priv fn guard(mut c: panel.Canvas, g: Guitar, f: Finish) {
+    let shape = g.guard_line()
+    if shape.is_empty() { return }
     let line = around(shape, true)
     c.polygon([at(p.x + 1.6, p.y + 2.8) for p in line], panel.hex(0).fade(0.45))
     // Three layers: white, black, white, or the other way around.
@@ -300,36 +418,37 @@ priv fn guard(mut c: panel.Canvas, g: Guitar, f: Finish) {
     while k < shape.len() { let p = shape[k]; screw(mut c, p.0 + (mx - p.0) * 0.05 + (if p.0 < mx { 4.0 } else { -4.0 }), p.1 + (my - p.1) * 0.07 + (if p.1 < my { 4.0 } else { -4.0 }), 2.3, 0.07 * k.to_f32()); k += 4 }
 }
 /// Two holes like an f, for the air in the body.
-priv fn holes(mut c: panel.Canvas) {
+pub fn holes(mut c: panel.Canvas, g: Guitar) {
     for side in 0..2 {
         let s: f32 = if side == 0 { -1.0 } else { 1.0 }
-        let line = [at(812.0 + 118.0 * t + 9.0 * dsp.sine(t), MIDDLE + s * (88.0 + 11.0 * dsp.sine((t * 0.9 + 0.05).fract()))) for t in [i.to_f32() / 20.0 for i in 0..21]]
-        let (a, b) = (line[0], line[20])
+        let line = [g.on_body(-104.0 + 92.0 * t + 7.0 * dsp.sine(t), s * (104.0 + 9.0 * dsp.sine((t * 0.9 + 0.05).fract()))) for t in [i.to_f32() / 20.0 for i in 0..21]]
+        let (a, b, m) = (line[0], line[20], line[10])
         for step in 0..2 {
-            let (off, ink) = if step == 0 { (1.2f32, panel.hex(0xE8_DCBC).fade(0.75)) } else { (0.0f32, panel.hex(0x08_0304)) }
-            c.path(line, 6.4 + off * 2.0, ink)
-            c.disc(at(a.x + 1.0, a.y + s * 5.0), 6.6 + off, ink)
-            c.disc(at(b.x - 1.0, b.y - s * 5.0), 6.6 + off, ink)
-            c.line(at(870.0, MIDDLE + s * 88.0 - 9.0), at(870.0, MIDDLE + s * 88.0 + 9.0), 2.0 + off, ink)
+            let (off, ink) = if step == 0 { (1.0f32, panel.hex(0xE8_DCBC).fade(0.75)) } else { (0.0f32, panel.hex(0x08_0304)) }
+            c.path(line, 5.0 + off * 2.0, ink)
+            c.disc(at(a.x + 1.0, a.y + s * 4.0), 5.2 + off, ink)
+            c.disc(at(b.x - 1.0, b.y - s * 4.0), 5.2 + off, ink)
+            c.line(at(m.x, m.y - 7.0), at(m.x, m.y + 7.0), 1.6 + off, ink)
         }
     }
 }
 /// A single slash, like the eye of a cat.
-priv fn slash(mut c: panel.Canvas) {
-    let top = [at(900.0 + 170.0 * t, 92.0 - 26.0 * dsp.sine(t * 0.5) - 10.0 * t) for t in [i.to_f32() / 16.0 for i in 0..17]]
-    let low = [at(1070.0 - 170.0 * t, 82.0 + 10.0 * t + 3.0 * dsp.sine(t * 0.5)) for t in [i.to_f32() / 16.0 for i in 0..17]]
+pub fn slash(mut c: panel.Canvas, g: Guitar) {
+    let top = [g.on_body(-10.0 + 136.0 * t, 104.0 + 21.0 * dsp.sine(t * 0.5) + 8.0 * t) for t in [i.to_f32() / 16.0 for i in 0..17]]
+    let low = [g.on_body(126.0 - 136.0 * t, 112.0 - 8.0 * t - 3.0 * dsp.sine(t * 0.5)) for t in [i.to_f32() / 16.0 for i in 0..17]]
     let shape = top.clone()
     for p in low { shape.push(p) }
-    c.path(shape, 3.0, panel.hex(0xF0_E6CC))
+    c.path(shape, 2.6, panel.hex(0xF0_E6CC))
     c.polygon(shape, panel.hex(0x0A_0405))
 }
 priv fn inlays(mut c: panel.Canvas, g: Guitar, b: Build) {
+    let l = g.lay()
     let light = panel.hex(if g.finish().board < 0x60_0000 { 0xE4_DECF } else { 0x1C_1412 })
     for n in [3i32, 5, 7, 9, 12, 15, 17, 19, 21, 24] {
         if n > b.frets { continue }
-        let (left, right) = (fret_x((n - 1).to_f32()), fret_x(n.to_f32()))
+        let (left, right) = (l.fret_x((n - 1).to_f32()), l.fret_x(n.to_f32()))
         let (x, wide) = ((left + right) * 0.5, right - left)
-        let half = neck_half(x)
+        let half = l.half(x)
         if g == .Butcher || g == .Hydra {
             // Trapezoids of mother of pearl.
             let (a, h) = (wide * 0.34, half * 0.62)
@@ -357,31 +476,33 @@ priv fn inlays(mut c: panel.Canvas, g: Guitar, b: Build) {
 }
 /// Pickups sit exactly where the sound takes them from.
 priv fn pickup(mut c: panel.Canvas, g: Guitar, f: Finish, b: Build, p: u64) {
-    let (coil, k) = (b.pickups[p], per_mm(b.scale))
-    let x = SADDLE - (coil.from_bridge - coil.slant * 0.5) * k
+    let l = g.lay()
+    let tall = l.far * l.count.to_f32() * 0.5 + 6.0
+    let (coil, k) = (b.pickups[p], l.per_mm(b.scale))
+    let x = l.saddle - (coil.from_bridge - coil.slant * 0.5) * k
     let lean = coil.slant * k * 0.5
     let (metal, cover) = (panel.hex(f.metal), panel.hex(f.cover))
     if coil.apart > 0.0 {
-        let r = panel.rect(x - 24.0, MIDDLE - 57.0, 48.0, 114.0)
+        let r = panel.rect(x - 18.0, MIDDLE - tall, 36.0, tall * 2.0)
         let ring = panel.hex(match g { .Butcher => 0xEA_DCB4, .Reaper => 0x3A_363C, _ => 0x14_1213 })
-        c.fill(panel.rect(r.x - 4.0, r.y - 6.0, 59.0, 130.0), 5.0, panel.hex(0).fade(0.45))
+        c.fill(panel.rect(r.x - 4.0, r.y - 6.0, 47.0, tall * 2.0 + 16.0), 5.0, panel.hex(0).fade(0.45))
         c.fill(r.inset(-6.0), 4.0, ring.mix(panel.hex(0), 0.35))
         c.fill(r.inset(-5.0), 4.0, ring)
         c.fill(r, 3.0, cover.mix(panel.hex(0), 0.4))
         c.fill(r.inset(0.8), 3.0, cover)
         if g == .Reaper {
             // Active ones have no poles to show, only a name.
-            for side in 0..2 { c.fill(panel.rect(r.x + 5.0 + 21.0 * side.to_f32(), r.y + 6.0, 17.0, 102.0), 2.0, panel.hex(0x19_171A)) }
-            c.fill(panel.rect(r.x + 1.0, r.y + 1.0, 2.0, 112.0), 1.0, panel.hex(0x5A_575C))
+            for side in 0..2 { c.fill(panel.rect(r.x + 3.0 + 16.0 * side.to_f32(), r.y + 6.0, 13.0, tall * 2.0 - 12.0), 2.0, panel.hex(0x19_171A)) }
+            c.fill(panel.rect(r.x + 1.0, r.y + 1.0, 2.0, tall * 2.0 - 2.0), 1.0, panel.hex(0x5A_575C))
         } else {
             shade(mut c, panel.rect(r.x + 1.0, r.y + 1.0, r.width - 2.0, 40.0), panel.hex(0xFF_FFFF), 0.55, true)
-            shade(mut c, panel.rect(r.x + 1.0, r.y + 66.0, r.width - 2.0, 47.0), panel.hex(0x20_1C24), 0.5, false)
-            c.fill(panel.rect(r.x + 2.0, r.y + 2.0, 2.0, 110.0), 1.0, panel.hex(0xFF_FFFF).fade(0.8))
-            for i in 0..STRINGS { screw(mut c, x + (if p == 0 { -12.0 } else { 12.0 }), string_y(i, x), 3.1, 0.05 + 0.13 * i.to_f32()) }
+            shade(mut c, panel.rect(r.x + 1.0, r.y + tall * 1.15, r.width - 2.0, tall * 0.84), panel.hex(0x20_1C24), 0.5, false)
+            c.fill(panel.rect(r.x + 2.0, r.y + 2.0, 2.0, tall * 2.0 - 4.0), 1.0, panel.hex(0xFF_FFFF).fade(0.8))
+            for i in 0..l.count { screw(mut c, x + (if p == 0 { -9.0 } else { 9.0 }), l.string_y(i, x), 3.1, 0.05 + 0.13 * i.to_f32()) }
         }
     } else {
         let is_steel = g == .Undertaker && p == 0 || g == .Hydra
-        let corners = [(-10.5f32, -56.0f32), (10.5, -56.0), (10.5, 56.0), (-10.5, 56.0)]
+        let corners = [(-8.0f32, -tall), (8.0, -tall), (8.0, tall), (-8.0, tall)]
         let shape = [at(x + q.0 + (if q.1 < 0.0 { lean } else { -lean }), MIDDLE + q.1) for q in corners]
         let face = if is_steel { metal } else { cover }
         let line = [shape[0], shape[1], shape[2], shape[3], shape[0]]
@@ -390,51 +511,52 @@ priv fn pickup(mut c: panel.Canvas, g: Guitar, f: Finish, b: Build, p: u64) {
         c.polygon(shape, face)
         c.path(line, 5.6, face)
         c.line(at(shape[0].x - 2.0, shape[0].y), at(shape[3].x - 2.0, shape[3].y), 1.2, panel.hex(0xFF_FFFF).fade(0.75))
-        if g == .Hydra { for i in 0..12 { let y = MIDDLE - 48.0 + 8.7 * i.to_f32(); c.line(at(x - 9.0, y), at(x + 9.0, y), 2.4, panel.hex(0x1A_1616)) } }
+        if g == .Hydra { for i in 0..12 { let y = MIDDLE - 36.0 + 6.5 * i.to_f32(); c.line(at(x - 6.5, y), at(x + 6.5, y), 2.4, panel.hex(0x1A_1616)) } }
         else if !is_steel {
-            for i in 0..STRINGS {
-                let y = string_y(i, x)
-                let px = x - lean * (y - MIDDLE) / 56.0
-                c.disc(at(px + 0.5, y + 0.8), 4.4, panel.hex(0).fade(0.35))
-                c.disc(at(px, y), 4.0, panel.hex(0x86_8686))
-                c.disc(at(px - 0.5, y - 0.6), 3.1, panel.hex(0xD0_D0D0))
+            for i in 0..l.count {
+                let y = l.string_y(i, x)
+                let px = x - lean * (y - MIDDLE) / tall
+                c.disc(at(px + 0.5, y + 0.8), 3.3, panel.hex(0).fade(0.35))
+                c.disc(at(px, y), 3.0, panel.hex(0x86_8686))
+                c.disc(at(px - 0.5, y - 0.6), 2.3, panel.hex(0xD0_D0D0))
             }
         }
     }
 }
 priv fn bridge(mut c: panel.Canvas, g: Guitar, f: Finish) {
+    let l = g.lay()
+    let tall = l.far * l.count.to_f32() * 0.5 + 7.0
     let metal = panel.hex(f.metal)
     let dark = metal.mix(panel.hex(0), 0.5)
     if g == .Butcher || g == .Wraith || g == .Hydra {
         // A bar of saddles on two posts, and a tailpiece behind it, or a trapeze.
-        for x in [SADDLE, SADDLE + 52.0] {
-            let wide: f32 = if x == SADDLE { 13.0 } else { 17.0 }
-            c.fill(panel.rect(x - wide * 0.5 + 3.0, MIDDLE - 60.0, wide, 130.0), 7.0, panel.hex(0).fade(0.45))
-            for s in [-1.0f32, 1.0] { c.disc(at(x, MIDDLE + s * 60.0), 9.0, dark); c.disc(at(x - 0.6, MIDDLE + s * 60.0 - 0.8), 7.8, metal); c.line(at(x - 5.0, MIDDLE + s * 60.0), at(x + 5.0, MIDDLE + s * 60.0), 1.8, dark) }
-            c.fill(panel.rect(x - wide * 0.5, MIDDLE - 63.0, wide, 126.0), 6.0, dark)
-            c.fill(panel.rect(x - wide * 0.5, MIDDLE - 63.0, wide - 2.0, 125.0), 6.0, metal)
-            c.fill(panel.rect(x - wide * 0.5 + 1.5, MIDDLE - 58.0, 2.4, 116.0), 1.0, panel.hex(0xFF_FFFF).fade(0.75))
+        for x in [l.saddle, l.saddle + 40.0] {
+            let wide: f32 = if x == l.saddle { 13.0 } else { 17.0 }
+            c.fill(panel.rect(x - wide * 0.5 + 3.0, MIDDLE - tall, wide, tall * 2.0 + 8.0), 7.0, panel.hex(0).fade(0.45))
+            for s in [-1.0f32, 1.0] { c.disc(at(x, MIDDLE + s * tall), 9.0, dark); c.disc(at(x - 0.6, MIDDLE + s * tall - 0.8), 7.8, metal); c.line(at(x - 5.0, MIDDLE + s * tall), at(x + 5.0, MIDDLE + s * tall), 1.8, dark) }
+            c.fill(panel.rect(x - wide * 0.5, MIDDLE - tall - 2.0, wide, tall * 2.0 + 4.0), 6.0, dark)
+            c.fill(panel.rect(x - wide * 0.5, MIDDLE - tall - 2.0, wide - 2.0, tall * 2.0 + 3.0), 6.0, metal)
+            c.fill(panel.rect(x - wide * 0.5 + 1.5, MIDDLE - tall, 2.4, tall * 2.0), 1.0, panel.hex(0xFF_FFFF).fade(0.75))
         }
-        for i in 0..STRINGS { let y = string_y(i, SADDLE); c.fill(panel.rect(SADDLE - 5.0, y - 5.0, 10.0, 10.0), 2.0, dark); c.fill(panel.rect(SADDLE - 4.6, y - 4.6, 7.6, 8.0), 2.0, metal.mix(panel.hex(0xFF_FFFF), 0.25)) }
+        for i in 0..l.count { let y = l.string_y(i, l.saddle); c.fill(panel.rect(l.saddle - 5.0, y - 5.0, 10.0, 10.0), 2.0, dark); c.fill(panel.rect(l.saddle - 4.6, y - 4.6, 7.6, 8.0), 2.0, metal.mix(panel.hex(0xFF_FFFF), 0.25)) }
         return
     }
     // A plate with six saddles that slide on screws.
-    let r = if g == .Undertaker { panel.rect(792.0, MIDDLE - 66.0, 156.0, 132.0) } else { panel.rect(SADDLE - 9.0, MIDDLE - 60.0, 62.0, 120.0) }
+    let r = if g == .Undertaker { panel.rect(l.saddle - 70.0, MIDDLE - tall - 4.0, 118.0, tall * 2.0 + 8.0) } else { panel.rect(l.saddle - 7.0, MIDDLE - tall, 47.0, tall * 2.0) }
     c.fill(panel.rect(r.x + 2.5, r.y + 4.5, r.width, r.height), 4.0, panel.hex(0).fade(0.45))
     c.fill(r, 4.0, dark)
     c.fill(panel.rect(r.x, r.y, r.width - 1.5, r.height - 2.0), 4.0, metal)
     shade(mut c, panel.rect(r.x + 1.0, r.y + 1.0, r.width - 3.0, r.height * 0.5), panel.hex(0xFF_FFFF), if g == .Reaper { 0.12 } else { 0.42 }, true)
     shade(mut c, panel.rect(r.x + 1.0, r.y + r.height * 0.55, r.width - 3.0, r.height * 0.43), panel.hex(0x18_1420), 0.42, false)
-    if g == .Undertaker { for p in [(800.0f32, -58.0f32), (800.0, 58.0), (940.0, -58.0), (940.0, 58.0)] { screw(mut c, p.0, MIDDLE + p.1, 3.0, 0.1 + p.0 * 0.001) } }
-    for i in 0..STRINGS {
-        let y = string_y(i, SADDLE)
-        c.line(at(SADDLE + 6.0, y), at(SADDLE + 42.0, y), 2.4, dark)
-        c.line(at(SADDLE + 6.0, y - 0.6), at(SADDLE + 42.0, y - 0.6), 0.9, metal.mix(panel.hex(0xFF_FFFF), 0.5))
-        c.fill(panel.rect(SADDLE - 5.0, y - 7.0, 24.0, 15.0), 2.0, panel.hex(0).fade(0.4))
-        c.fill(panel.rect(SADDLE - 6.0, y - 7.6, 23.0, 14.6), 2.0, dark)
-        c.fill(panel.rect(SADDLE - 6.0, y - 7.6, 22.0, 13.4), 2.0, metal.mix(panel.hex(0xFF_FFFF), if g == .Reaper { 0.10 } else { 0.30 }))
-        c.disc(at(SADDLE + 11.0, y - 3.8), 1.4, dark)
-        c.disc(at(SADDLE + 11.0, y + 2.8), 1.4, dark)
+    for i in 0..l.count {
+        let y = l.string_y(i, l.saddle)
+        c.line(at(l.saddle + 6.0, y), at(l.saddle + 34.0, y), 2.4, dark)
+        c.line(at(l.saddle + 6.0, y - 0.6), at(l.saddle + 34.0, y - 0.6), 0.9, metal.mix(panel.hex(0xFF_FFFF), 0.5))
+        c.fill(panel.rect(l.saddle - 5.0, y - 5.4, 19.0, 11.6), 2.0, panel.hex(0).fade(0.4))
+        c.fill(panel.rect(l.saddle - 6.0, y - 5.8, 18.0, 11.2), 2.0, dark)
+        c.fill(panel.rect(l.saddle - 6.0, y - 5.8, 17.0, 10.2), 2.0, metal.mix(panel.hex(0xFF_FFFF), if g == .Reaper { 0.10 } else { 0.30 }))
+        c.disc(at(l.saddle + 11.0, y - 3.8), 1.4, dark)
+        c.disc(at(l.saddle + 11.0, y + 2.8), 1.4, dark)
     }
 }
 
@@ -468,7 +590,7 @@ priv fn footswitch(mut c: panel.Canvas, x: f32, y: f32) {
 pub const PEDALS: [u32; 4] = [0x2C_4A6E, 0x3C_6A3A, 0x54_357A, 0xA0_6A1E]
 /// Where the knobs of the pedals are: which pedal, and where on it.
 pub fn pedal_knob(n: u64) -> panel.Point {
-    let places: [(u64, f32, f32); 8] = [(0, 0.5, 52.0), (1, 0.22, 76.0), (1, 0.5, 76.0), (1, 0.78, 76.0), (2, 0.5, 52.0), (3, 0.28, 48.0), (3, 0.72, 48.0), (3, 0.5, 92.0)]
+    let places: [(u64, f32, f32); 9] = [(0, 0.5, 52.0), (1, 0.22, 76.0), (1, 0.5, 76.0), (1, 0.78, 76.0), (2, 0.5, 52.0), (3, 0.28, 48.0), (3, 0.72, 48.0), (3, 0.5, 92.0), (0, 0.5, 106.0)]
     let (p, x, y) = places[n]
     let r = pedal(p)
     at(r.x + r.width * x, r.y + y)
@@ -505,12 +627,12 @@ priv fn paint_pedals(mut c: panel.Canvas) {
         let s = switch_of(i)
         footswitch(mut c, s.x, s.y)
     }
-    for i in 0..8 { let p = pedal_knob(i); marks(mut c, p, 17.5, panel.hex(0xF8_EEDC).fade(0.6), false) }
+    for i in 0..9 { let p = pedal_knob(i); marks(mut c, p, 17.5, panel.hex(0xF8_EEDC).fade(0.6), false) }
 }
 
 /// How an amp is dressed: vinyl, grille, plate, the ink on it, and its knobs.
 @derive(Copy)
-pub struct Dress { vinyl: u32, piping: u32, plate: u32, pub ink: u32, pub knob: u32, glow: u32 }
+pub struct Dress { pub vinyl: u32, pub piping: u32, pub plate: u32, pub ink: u32, pub knob: u32, pub glow: u32 }
 pub fn Amp.dress(a: Amp) -> Dress {
     match a {
         .Off => Dress { vinyl: 0x24_2224, piping: 0x4A_4648, plate: 0x3A_383A, ink: 0xA8_A09A, knob: 0x1A_181A, glow: 0x00_0000 }
@@ -611,6 +733,7 @@ pub fn Cab.cones(c: Cab) -> (Vec<panel.Point>, f32) {
         .One => ([m], 50.0)
         .Two => ([at(m.x - 45.0, m.y), at(m.x + 45.0, m.y)], 42.0)
         .Four => ([at(m.x - 45.0, m.y - 28.0), at(m.x + 45.0, m.y - 28.0), at(m.x - 45.0, m.y + 28.0), at(m.x + 45.0, m.y + 28.0)], 26.0)
+        .Eight => ([at(m.x - 66.0 + 44.0 * (i % 4).to_f32(), m.y - 25.0 + 50.0 * (i / 4).to_f32()) for i in 0..8], 21.0)
         .Off => ([], 1.0)
     }
 }

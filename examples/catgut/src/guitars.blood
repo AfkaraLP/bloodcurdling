@@ -1,12 +1,17 @@
-/// Six electric guitars in numbers: what they are strung with, where their pickups sit, and how much of a note
-/// their wood swallows.
+/// Eight electric guitars, two basses, a steel-string and a ukulele in numbers: what they are strung with, where their pickups sit,
+/// and how much of a note their wood swallows.
 namespace catgut
 
 pub const STRINGS: u64 = 6
 
 /// Named after what they do to people.
 @derive(Copy, Eq, vst.Choice)
-pub enum Guitar { Banshee, Undertaker, Butcher, Wraith, Reaper, Hydra }
+pub enum Guitar { Banshee, Undertaker, Butcher, Wraith, Reaper, Hydra, Gallows, Behemoth, Mourner, Imp, Galvanist, Tormentor }
+@derive(Copy, Eq)
+pub enum Kind { Electric, Bass, Acoustic, Ukulele }
+pub fn Guitar.kind(g: Guitar) -> Kind { match g { .Gallows | .Behemoth => .Bass, .Mourner => .Acoustic, .Imp => .Ukulele, _ => .Electric } }
+/// Whether it's heard through wood and air rather than magnets.
+pub fn Kind.is_hollow(k: Kind) -> bool { k == .Acoustic || k == .Ukulele }
 /// The switch. On a guitar with two pickups, the places in between are both of them, one louder than the other.
 @derive(Copy, Eq, vst.Choice)
 pub enum Pickup { Neck, @vst.Choice(name: "Neck + Mid") NeckMiddle, Middle, @vst.Choice(name: "Mid + Bridge") MiddleBridge, Bridge }
@@ -31,6 +36,26 @@ pub fn Tuning.keys(t: Tuning) -> [i32; 6] {
         .Baritone => [35, 40, 45, 50, 54, 59]
     }
 }
+
+/// The key of a string that isn't there.
+pub const ABSENT: i32 = 999
+/// The open strings of this very instrument. A bass is an octave below the low strings of a guitar, and the first string of a ukulele is
+/// higher than the two after it.
+pub fn Guitar.keys(g: Guitar, t: Tuning) -> [i32; 6] {
+    let k = t.keys()
+    match g {
+        .Gallows => [k[0] - 12, k[1] - 12, k[2] - 12, k[3] - 12, ABSENT, ABSENT]
+        .Behemoth => [std.num.max(k[1] - 22, 21), k[0] - 12, k[1] - 12, k[2] - 12, k[3] - 12, ABSENT]
+        .Imp => [k[5] + 3, k[5] - 4, k[5], k[5] + 5, ABSENT, ABSENT]
+        // The lower six of nine: C#1, F#1, B1, E2, A2 and D3.
+        .Tormentor => [std.num.max(k[0] - 15, 21), k[1] - 15, k[2] - 15, k[3] - 15, k[4] - 14, k[5] - 14]
+        _ => k
+    }
+}
+/// How many strings there are, and the lowest and highest open one.
+pub fn count_of(keys: [i32; 6]) -> u64 { let n: u64 = 0; for k in keys { if k != ABSENT { n += 1 } }; n }
+pub fn lowest(keys: [i32; 6]) -> i32 { let k = ABSENT; for x in keys { k = std.num.min(k, x) }; k }
+pub fn highest(keys: [i32; 6]) -> i32 { let k: i32 = 0; for x in keys { if x != ABSENT { k = std.num.max(k, x) } }; k }
 
 /// A coil under the strings, or two of them side by side that cancel hum and some of the highs with it.
 @derive(Copy)
@@ -62,6 +87,12 @@ pub struct Build {
     pub howls: f32
     /// Whether every string has a thin twin beside it.
     pub is_double: bool
+    pub kind: Kind = .Electric
+    pub gauges: [Gauge; 6] = TEN
+    /// How many millimetres of string one magnet hears at once.
+    pub aperture: f32 = 7.5
+    /// How much hum its coils pick up at each place of the switch. Two that are wound against each other cancel most of it.
+    pub hums: [f32; 5] = [1.0, 0.14, 1.0, 0.14, 1.0]
 }
 priv fn single(from_bridge: f32, slant: f32, hz: f32, q: f32, level: f32) -> Coil { Coil { from_bridge, slant, hz, q, level } }
 priv fn double(from_bridge: f32, hz: f32, q: f32, level: f32) -> Coil { Coil { from_bridge, apart: 18.5, hz, q, level } }
@@ -78,60 +109,154 @@ pub fn Guitar.about(g: Guitar) -> (str, str) {
         .Wraith => ("WRAITH", "humbuckers in a body half full of air")
         .Reaper => ("REAPER", "hot humbuckers for low tunings")
         .Hydra => ("HYDRA", "twelve strings and two bright coils")
+        .Gallows => ("GALLOWS", "four thick strings, a split coil and a single")
+        .Behemoth => ("BEHEMOTH", "five strings and two hot humbuckers")
+        .Mourner => ("MOURNER", "spruce, rosewood and bronze")
+        .Imp => ("IMP", "a small box with four strings of nylon")
+        .Galvanist => ("GALVANIST", "thin mahogany with two horns, and light strings")
+        .Tormentor => ("TORMENTOR", "the low six of nine strings")
     }
 }
 pub fn Guitar.build(g: Guitar) -> Build {
     match g {
         .Banshee => Build {
             scale: 648.0, frets: 22
-            pickups: [single(162.0, 0.0, 4300.0, 2.2, 1.0), single(98.0, 0.0, 4400.0, 2.3, 1.08), single(48.0, 9.0, 4100.0, 2.1, 1.35)], blend: FIVE
-            sustain: 13.0, give: 0.0011, body: [118.0, 196.0, 262.0, 371.0, 498.0, 702.0, 1010.0, 1490.0], howls: 0.5, is_double: false
+            pickups: [single(162.0, 0.0, 3000.0, 1.6, 1.0), single(98.0, 0.0, 3100.0, 1.6, 1.08), single(48.0, 9.0, 2700.0, 1.5, 1.35)], blend: FIVE
+            sustain: 30.0, give: 0.0004, body: [118.0, 196.0, 262.0, 371.0, 498.0, 702.0, 1010.0, 1490.0], howls: 0.5, is_double: false
         }
         .Undertaker => Build {
             scale: 648.0, frets: 22
-            pickups: [single(158.0, 0.0, 3300.0, 1.5, 0.95), single(98.0, 0.0, 4000.0, 2.0, 0.0), single(45.0, 14.0, 3800.0, 2.7, 1.55)], blend: TWO
-            sustain: 12.0, give: 0.0016, body: [104.0, 178.0, 284.0, 402.0, 561.0, 788.0, 1190.0, 1730.0], howls: 0.7, is_double: false
+            pickups: [single(158.0, 0.0, 2500.0, 1.2, 0.95), single(98.0, 0.0, 3000.0, 1.6, 0.0), single(45.0, 14.0, 2750.0, 1.9, 1.55)], blend: TWO
+            sustain: 24.0, give: 0.0008, body: [104.0, 178.0, 284.0, 402.0, 561.0, 788.0, 1190.0, 1730.0], howls: 0.7, is_double: false, hums: [1.0, 0.7, 0.14, 0.7, 1.0]
         }
         .Butcher => Build {
             scale: 628.0, frets: 22
             pickups: [double(152.0, 2700.0, 1.5, 0.95), double(98.0, 2700.0, 1.5, 0.0), double(45.0, 2900.0, 1.6, 1.5)], blend: TWO
-            sustain: 17.0, give: 0.0007, body: [92.0, 165.0, 238.0, 330.0, 455.0, 640.0, 920.0, 1330.0], howls: 0.6, is_double: false
+            sustain: 30.0, give: 0.0004, body: [92.0, 165.0, 238.0, 330.0, 455.0, 640.0, 920.0, 1330.0], howls: 0.6, is_double: false, hums: [0.08; 5]
         }
         .Wraith => Build {
             scale: 628.0, frets: 22
             pickups: [double(154.0, 3000.0, 1.4, 0.9), double(98.0, 3000.0, 1.4, 0.0), double(46.0, 3200.0, 1.5, 1.35)], blend: TWO
-            sustain: 9.0, give: 0.0052, body: [112.0, 187.0, 241.0, 346.0, 437.0, 590.0, 845.0, 1240.0], howls: 1.6, is_double: false
+            sustain: 14.0, give: 0.0030, body: [112.0, 187.0, 241.0, 346.0, 437.0, 590.0, 845.0, 1240.0], howls: 1.6, is_double: false, hums: [0.08; 5]
         }
         .Reaper => Build {
             scale: 660.0, frets: 24
-            pickups: [double(150.0, 3600.0, 1.0, 1.5), double(98.0, 3600.0, 1.0, 0.0), double(41.0, 3900.0, 1.05, 2.5)], blend: TWO
-            sustain: 16.0, give: 0.0006, body: [88.0, 158.0, 251.0, 366.0, 520.0, 733.0, 1080.0, 1610.0], howls: 0.8, is_double: false
+            pickups: [double(150.0, 3100.0, 1.0, 1.5), double(98.0, 3100.0, 1.0, 0.0), double(41.0, 3300.0, 1.05, 2.5)], blend: TWO
+            sustain: 28.0, give: 0.0004, body: [88.0, 158.0, 251.0, 366.0, 520.0, 733.0, 1080.0, 1610.0], howls: 0.8, is_double: false, hums: [0.03; 5]
         }
         .Hydra => Build {
             scale: 628.0, frets: 21
-            pickups: [single(150.0, 0.0, 4800.0, 1.8, 0.7), single(98.0, 0.0, 4800.0, 1.8, 0.0), single(50.0, 0.0, 5200.0, 1.9, 1.1)], blend: TWO
-            sustain: 9.0, give: 0.0026, body: [109.0, 192.0, 270.0, 388.0, 510.0, 690.0, 980.0, 1420.0], howls: 1.0, is_double: true
+            pickups: [single(150.0, 0.0, 3400.0, 1.5, 0.7), single(98.0, 0.0, 3400.0, 1.5, 0.0), single(50.0, 0.0, 3700.0, 1.6, 1.1)], blend: TWO
+            sustain: 15.0, give: 0.0016, body: [109.0, 192.0, 270.0, 388.0, 510.0, 690.0, 980.0, 1420.0], howls: 1.0, is_double: true
+        }
+        // A bass with one split coil in the middle, and a thin one by the bridge.
+        .Gallows => Build {
+            scale: 864.0, frets: 20
+            pickups: [single(119.0, 0.0, 2300.0, 1.1, 1.05), single(110.0, 0.0, 2300.0, 1.1, 0.0), single(58.0, 0.0, 2900.0, 1.3, 1.15)], blend: TWO
+            sustain: 16.0, give: 0.0010, body: [62.0, 118.0, 171.0, 246.0, 352.0, 498.0, 730.0, 1060.0], howls: 0.5, is_double: false
+            kind: .Bass, gauges: ROPES, aperture: 13.0, hums: [0.10, 0.4, 0.5, 0.7, 1.0]
+        }
+        .Behemoth => Build {
+            scale: 864.0, frets: 24
+            pickups: [Coil { from_bridge: 142.0, apart: 24.0, hz: 4200.0, q: 0.9, level: 1.35 }, double(110.0, 4200.0, 0.9, 0.0), Coil { from_bridge: 62.0, apart: 24.0, hz: 4700.0, q: 0.95, level: 1.8 }], blend: TWO
+            sustain: 18.0, give: 0.0006, body: [55.0, 104.0, 163.0, 239.0, 341.0, 512.0, 760.0, 1120.0], howls: 0.4, is_double: false
+            kind: .Bass, gauges: CABLES, aperture: 12.0, hums: [0.03; 5]
+        }
+        // These two have no magnets. What stands in their place is how the tone knob takes the highs away.
+        .Mourner => Build {
+            scale: 648.0, frets: 20
+            pickups: [single(150.0, 0.0, 14_000.0, 0.7, 1.0), single(98.0, 0.0, 14_000.0, 0.7, 1.0), single(48.0, 0.0, 14_000.0, 0.7, 1.0)], blend: FIVE
+            sustain: 16.0, give: 0.0010, body: [101.0, 193.0, 236.0, 331.0, 442.0, 610.0, 884.0, 1290.0], howls: 1.8, is_double: false
+            kind: .Acoustic, gauges: BRONZE, hums: [0.0; 5]
+        }
+        .Imp => Build {
+            scale: 380.0, frets: 17
+            pickups: [single(90.0, 0.0, 14_000.0, 0.7, 1.0), single(60.0, 0.0, 14_000.0, 0.7, 1.0), single(30.0, 0.0, 14_000.0, 0.7, 1.0)], blend: FIVE
+            sustain: 5.5, give: 0.0024, body: [218.0, 384.0, 505.0, 640.0, 812.0, 1080.0, 1490.0, 2100.0], howls: 1.2, is_double: false
+            kind: .Ukulele, gauges: NYLON, hums: [0.0; 5]
+        }
+        // Weaker magnets than the Butcher's and fewer turns of wire, so it's brighter and stays clear when the amp doesn't.
+        .Galvanist => Build {
+            scale: 628.0, frets: 22
+            pickups: [double(150.0, 3300.0, 1.7, 0.85), double(98.0, 3300.0, 1.7, 0.0), double(43.0, 3500.0, 1.8, 1.32)], blend: TWO
+            sustain: 25.0, give: 0.0007, body: [104.0, 182.0, 259.0, 352.0, 478.0, 671.0, 960.0, 1410.0], howls: 0.9, is_double: false, gauges: NINE, hums: [0.08; 5]
+        }
+        .Tormentor => Build {
+            scale: 711.0, frets: 24
+            pickups: [double(156.0, 3300.0, 0.95, 1.4), double(98.0, 3300.0, 0.95, 0.0), double(40.0, 3500.0, 1.0, 2.4)], blend: TWO
+            sustain: 28.0, give: 0.0003, body: [81.0, 149.0, 233.0, 347.0, 496.0, 712.0, 1050.0, 1570.0], howls: 0.7, is_double: false, gauges: CHAINS, hums: [0.03; 5]
         }
     }
 }
 /// How far from the bridge a pickup is under each string.
 pub fn Coil.under(c: Coil, string: u64) -> f32 { c.from_bridge - c.slant * string.to_f32() / 5.0 }
 
-/// What a set of 10-46 is like, from the lowest string. `stiff` is how far a string's overtones are sharp at the
-/// open one, `pull` how hard its waves tug at the bridge, `wound` how many millimetres apart its windings are.
-@derive(Copy)
-pub struct Gauge { stiff: f32, pull: f32, wound: f32, sustain: f32, level: f32 }
-pub fn gauge(string: u64) -> Gauge {
-    let all: [Gauge; 6] = [
-        Gauge { stiff: 6.0e-5, pull: 1.00, wound: 0.46, sustain: 1.00, level: 0.92 }
-        Gauge { stiff: 5.0e-5, pull: 0.82, wound: 0.38, sustain: 0.92, level: 0.94 }
-        Gauge { stiff: 3.5e-5, pull: 0.60, wound: 0.30, sustain: 0.82, level: 0.96 }
-        Gauge { stiff: 6.5e-5, pull: 0.42, wound: 0.0, sustain: 0.66, level: 1.10 }
-        Gauge { stiff: 3.0e-5, pull: 0.31, wound: 0.0, sustain: 0.56, level: 0.95 }
-        Gauge { stiff: 1.5e-5, pull: 0.24, wound: 0.0, sustain: 0.48, level: 0.92 }
-    ]
-    all[string]
+/// Millimetres from the bridge to where the pick is. Whoever plays an acoustic one does so over its hole.
+pub fn Build.picked_at(b: Build, place: f32) -> f32 {
+    match b.kind { .Electric => 12.0 + 150.0 * place, .Bass => 60.0 + 230.0 * place, .Acoustic => 40.0 + 190.0 * place, .Ukulele => 35.0 + 140.0 * place }
 }
+
+/// One string. `stiff` is how far its overtones are sharp at the open one, `pull` how hard its waves tug at the bridge, `wound` how many
+/// millimetres apart its windings are, and `dull` how much faster it loses its highs than one of steel, and `rolls` how much
+/// longer it takes to roll off a pick or a finger.
+@derive(Copy)
+pub struct Gauge { pub stiff: f32, pub pull: f32, pub wound: f32, pub sustain: f32, pub level: f32, pub dull: f32 = 1.0, pub rolls: f32 = 1.0 }
+priv const NO: Gauge = Gauge { stiff: 1.0e-5, pull: 0.0, wound: 0.0, sustain: 0.5, level: 0.0 }
+/// A set of 10-46, from the lowest.
+priv const TEN: [Gauge; 6] = [
+    Gauge { stiff: 6.0e-5, pull: 1.00, wound: 0.46, sustain: 1.00, level: 0.92 }
+    Gauge { stiff: 5.0e-5, pull: 0.82, wound: 0.38, sustain: 0.92, level: 0.94 }
+    Gauge { stiff: 3.5e-5, pull: 0.60, wound: 0.30, sustain: 0.82, level: 0.96 }
+    Gauge { stiff: 6.5e-5, pull: 0.42, wound: 0.0, sustain: 0.66, level: 1.10, dull: 0.6 }
+    Gauge { stiff: 3.0e-5, pull: 0.31, wound: 0.0, sustain: 0.56, level: 0.95, dull: 0.5 }
+    Gauge { stiff: 1.5e-5, pull: 0.24, wound: 0.0, sustain: 0.48, level: 0.92, dull: 0.45 }
+]
+/// 9-42, which give way sooner and ring thinner.
+priv const NINE: [Gauge; 6] = [
+    Gauge { stiff: 4.8e-5, pull: 0.84, wound: 0.42, sustain: 0.96, level: 0.90 }
+    Gauge { stiff: 4.0e-5, pull: 0.70, wound: 0.34, sustain: 0.90, level: 0.92 }
+    Gauge { stiff: 2.8e-5, pull: 0.51, wound: 0.28, sustain: 0.80, level: 0.95 }
+    Gauge { stiff: 5.4e-5, pull: 0.37, wound: 0.0, sustain: 0.64, level: 1.08, dull: 0.6 }
+    Gauge { stiff: 2.4e-5, pull: 0.27, wound: 0.0, sustain: 0.54, level: 0.93, dull: 0.5 }
+    Gauge { stiff: 1.2e-5, pull: 0.20, wound: 0.0, sustain: 0.46, level: 0.90, dull: 0.45 }
+]
+/// 105 down to 26, all of them wound, for a long neck an octave and a third below a guitar's.
+priv const CHAINS: [Gauge; 6] = [
+    Gauge { stiff: 1.7e-4, pull: 1.70, wound: 0.62, sustain: 1.00, level: 0.98 }
+    Gauge { stiff: 1.3e-4, pull: 1.36, wound: 0.54, sustain: 0.96, level: 0.98 }
+    Gauge { stiff: 1.0e-4, pull: 1.10, wound: 0.46, sustain: 0.92, level: 0.98 }
+    Gauge { stiff: 8.0e-5, pull: 0.90, wound: 0.40, sustain: 0.88, level: 0.97 }
+    Gauge { stiff: 6.0e-5, pull: 0.74, wound: 0.34, sustain: 0.82, level: 0.97 }
+    Gauge { stiff: 4.2e-5, pull: 0.58, wound: 0.28, sustain: 0.76, level: 0.97 }
+]
+/// 12-53 in bronze, with a wound third. There are no magnets to hear them, so `level` is what a pick gets out of each at the bridge: about as much
+/// from a thin one as from a thick one, as it moves that much faster. Measured string by string (GuitarSet).
+priv const BRONZE: [Gauge; 6] = [
+    Gauge { stiff: 9.5e-5, pull: 1.25, wound: 0.52, sustain: 1.00, level: 0.68, dull: 1.50, rolls: 2.8 }
+    Gauge { stiff: 7.5e-5, pull: 1.04, wound: 0.42, sustain: 0.95, level: 0.52, dull: 1.00, rolls: 3.6 }
+    Gauge { stiff: 5.5e-5, pull: 0.80, wound: 0.32, sustain: 0.88, level: 1.22, dull: 0.75, rolls: 3.6 }
+    Gauge { stiff: 3.8e-5, pull: 0.60, wound: 0.24, sustain: 0.78, level: 1.00, dull: 0.65, rolls: 2.0 }
+    Gauge { stiff: 5.0e-5, pull: 0.46, wound: 0.0, sustain: 0.60, level: 1.72, dull: 0.80, rolls: 0.8 }
+    Gauge { stiff: 2.6e-5, pull: 0.36, wound: 0.0, sustain: 0.52, level: 2.32, dull: 0.90, rolls: 0.3 }
+]
+/// 45-105 for a bass, and with a 130 below.
+/// How stiff they are was measured on the low strings of two real ones (FreePats, CC0).
+priv const ROPES: [Gauge; 6] = [
+    Gauge { stiff: 8.5e-5, pull: 1.60, wound: 0.62, sustain: 1.00, level: 0.95, dull: 2.8, rolls: 1.9 }
+    Gauge { stiff: 5.5e-5, pull: 1.28, wound: 0.54, sustain: 0.94, level: 0.98, dull: 2.6, rolls: 1.9 }
+    Gauge { stiff: 5.0e-5, pull: 0.98, wound: 0.46, sustain: 0.86, level: 1.00, dull: 2.4, rolls: 1.9 }
+    Gauge { stiff: 4.5e-5, pull: 0.74, wound: 0.38, sustain: 0.78, level: 1.04, dull: 2.2, rolls: 1.9 }
+    NO, NO
+]
+priv const CABLES: [Gauge; 6] = [Gauge { stiff: 1.2e-4, pull: 1.95, wound: 0.70, sustain: 0.95, level: 0.95, dull: 3.0, rolls: 1.9 }, ROPES[0], ROPES[1], ROPES[2], ROPES[3], NO]
+/// Nylon is thick and light. It bends easily and swallows its highs.
+priv const NYLON: [Gauge; 6] = [
+    Gauge { stiff: 1.8e-5, pull: 0.44, wound: 0.0, sustain: 0.84, level: 0.95, dull: 2.2 }
+    Gauge { stiff: 4.2e-5, pull: 0.66, wound: 0.0, sustain: 1.00, level: 1.00, dull: 2.5 }
+    Gauge { stiff: 2.8e-5, pull: 0.54, wound: 0.0, sustain: 0.92, level: 0.98, dull: 2.3 }
+    Gauge { stiff: 1.6e-5, pull: 0.42, wound: 0.0, sustain: 0.80, level: 0.95, dull: 2.0 }
+    NO, NO
+]
 /// The twin of a string on a guitar with twelve: how many semitones above, and its own numbers.
 pub fn twin(string: u64) -> (f32, Gauge) {
     let plain = Gauge { stiff: 2.2e-5, pull: 0.22, wound: 0.0, sustain: 0.44, level: 0.62 }

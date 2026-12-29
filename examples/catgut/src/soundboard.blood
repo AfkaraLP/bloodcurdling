@@ -1,0 +1,82 @@
+/// What an acoustic guitar has instead of pickups: a thin plate of spruce over a box of air, and two microphones in front of it.
+namespace catgut
+
+priv const NEAR_HZ: f32 = 9000.0
+priv const STRINGS_NEAR: f32 = 0.15
+priv const HANDS_NEAR: f32 = 0.5
+/// In eights.
+priv const PLATES: u64 = 21
+/// Each place where the wood rings is an arrow that turns at its own pitch and shrinks as fast as the wood is damped (see [[WOOD]]). Every string
+/// pushes it from where it stands on the bridge, so a chord isn't one sound through one filter, but six through six.
+pub struct Soundboard {
+    /// How far each arrow turns and shrinks in a frame, and where it points.
+    turn: [simd<f32, 8>; 21], tilt: [simd<f32, 8>; 21]
+    x: [simd<f32, 8>; 21], y: [simd<f32, 8>; 21]
+    /// What each string does to it.
+    push: [[simd<f32, 8>; 6]; 21], pull: [[simd<f32, 8>; 6]; 21]
+    /// The second microphone is a hand's width away. It hears the low ones the same, and the higher they are the later or sooner.
+    far_x: [simd<f32, 8>; 21], far_y: [simd<f32, 8>; 21]
+    /// What gets to them without any wood: the very top of the strings and of the pick.
+    near: [dsp.Gentle; 2]
+}
+pub fn Soundboard.new(build: Build, rate: f32) -> Soundboard {
+    let zero = dsp.wide.all(0.0)
+    let b = Soundboard { turn: [zero; 21], tilt: [zero; 21], x: [zero; 21], y: [zero; 21], push: [[zero; 6]; 21], pull: [[zero; 6]; 21], far_x: [zero; 21], far_y: [zero; 21], near: [dsp.Gentle.new(NEAR_HZ, rate); 2] }
+    // A ukulele's box is the same thing at half the size, and rings an octave higher.
+    let (size, count): (f32, u64) = if build.kind == .Ukulele { (1.98, 4) } else { (1.0, 6) }
+    let luck = dsp.Noise.new(1894)
+    for i in 0..RINGS {
+        let (w, g, lane) = (WOOD[i], i / 8, i % 8)
+        let hz = w[0] * size
+        // Little enough that nothing is lost when both are added up.
+        let apart = 0.10 * (hz / 900.0).min(1.0) * luck.next()
+        let louder = 1.0 + 0.45 * (hz / 900.0).min(1.0) * luck.next()
+        if hz > rate * 0.45 { continue }
+        let keeps = (-w[1] * size / rate).exp()
+        let (sine, cosine) = (std.f32.TAU * hz / rate).sin_cos()
+        dsp.wide.put(mut b.turn[g], lane, keeps * cosine)
+        dsp.wide.put(mut b.tilt[g], lane, keeps * sine)
+        let (sine, cosine) = (std.f32.TAU * apart).sin_cos()
+        dsp.wide.put(mut b.far_x[g], lane, cosine * louder)
+        dsp.wide.put(mut b.far_y[g], lane, -sine * louder)
+        for n in 0..count {
+            // It was measured at 48 kHz.
+            let k = 48000.0 / rate * size * evens(hz, size > 1.0)
+            let from = 2 + 2 * (if count == 4 { n + 1 } else { n })
+            dsp.wide.put(mut b.push[g][n], lane, w[from] * k)
+            dsp.wide.put(mut b.pull[g][n], lane, w[from + 1] * k)
+        }
+    }
+    b
+}
+/// What was still missing when the strings of this guitar and the real ones had played the same: two players, two songs, the same few decibels.
+priv fn evens(hz: f32, is_small: bool) -> f32 {
+    // The small one against notes of a real ukulele (FreePats, CC0).
+    if is_small { return dsp.gain(bump(hz, 1700.0, 0.65, 14.0) + bump(hz, 4000.0, 0.9, 11.0)) }
+    dsp.gain(bump(hz, 720.0, 0.65, 6.0) + bump(hz, 2500.0, 0.75, 2.0) + bump(hz, 5000.0, 0.4, 0.5) + bump(hz, 7400.0, 0.35, 4.5) + bump(hz, 12000.0, 0.7, 6.0))
+}
+/// So many decibels around a pitch, and `wide` octaves away hardly a third of them.
+priv fn bump(hz: f32, at: f32, wide: f32, db: f32) -> f32 {
+    let x = dsp.log2(hz / at) / wide
+    db * (0.0 - x * x).exp()
+}
+/// What the strings do to the top, as the two microphones hear it.
+@inline
+pub fn Soundboard.next(mut b: Soundboard, forces: [f32; 6], air: (f32, f32)) -> (f32, f32) {
+    let (l, r) = (dsp.wide.all(0.0), dsp.wide.all(0.0))
+    for g in 0..PLATES {
+        let x = b.x[g] * b.turn[g] - b.y[g] * b.tilt[g]
+        let y = b.x[g] * b.tilt[g] + b.y[g] * b.turn[g]
+        for n in 0..STRINGS {
+            x += b.push[g][n] * forces[n]
+            y += b.pull[g][n] * forces[n]
+        }
+        b.x[g] = x
+        b.y[g] = y
+        l += x
+        r += x * b.far_x[g] + y * b.far_y[g]
+    }
+    let strings: f32 = 0.0
+    for f in forces { strings += f }
+    (dsp.wide.sum(l) + b.near[0].high(strings * STRINGS_NEAR + air.0 * HANDS_NEAR), dsp.wide.sum(r) + b.near[1].high(strings * STRINGS_NEAR + air.1 * HANDS_NEAR))
+}

@@ -1,6 +1,6 @@
-/// Catgut: an electric guitar with somebody who plays it, and everything it's plugged into.
+/// Catgut: guitars, basses and a ukulele with somebody who plays them, and everything they're plugged into.
 ///
-/// keys -> two hands (hands.blood) -> six strings and the pickups under them (strings.blood, guitars.blood)
+/// keys -> two hands (hands.blood) -> strings and the pickups under them (strings.blood, guitars.blood) or a wooden top (soundboard.blood)
 /// -> pedals and an amp (amp.blood) -> speakers and a microphone (cabinet.blood) -> echo and a room (room.blood).
 /// The window is in face.blood, and what of it never moves in scene.blood.
 namespace catgut
@@ -32,7 +32,7 @@ pub struct Params {
     touch: Touch = .Open
     @vst.Params(name: "Strum")
     order: Order = .Alternate
-    @vst.Params(default: "45 ms", name: "Strum Time")
+    @vst.Params(default: "24 ms", name: "Strum Time")
     spread: Spread
     /// How long to wait for the rest of a chord. Notes that come at the very same time need none.
     @vst.Params(default: "8 ms", name: "Chord Window")
@@ -40,7 +40,7 @@ pub struct Params {
     /// From the flesh of a thumb to the edge of a pick.
     @vst.Params(default: "75 %")
     pick: Percent
-    @vst.Params(default: "35 %", name: "Pick Position")
+    @vst.Params(default: "60 %", name: "Pick Position")
     place: Percent
     @vst.Params(default: "50 %", name: "Palm")
     mute: Percent
@@ -108,6 +108,15 @@ pub struct Params {
     big: Percent
     @vst.Params(default: "0 dB")
     level: Level
+    /// What is heard of the frets: the string that meets one, and lifts off it again.
+    @vst.Params(default: "50 %", name: "Fret Noise")
+    frets: Percent
+    /// The mains, as the pickups hear them for as long as the hands are on the strings.
+    @vst.Params(default: "12 %", name: "Pickup Hum")
+    hum: Percent
+    /// Closes the cable as soon as the strings are quieter than this, however loud the amp makes what's left of them.
+    @vst.Params(default: "0 %")
+    gate: Percent
 }
 
 /// `Step` is the one that sounds now, counted from 1. The frets are counted from 1 too, with 1 for the open string and 0 for one that's silent.
@@ -159,6 +168,9 @@ pub struct Catgut {
     hush: dsp.Smooth
     hands: Hands
     strings: Strings
+    board: Soundboard
+    /// Where the mains are in their swing, how much of them is let through, and the hiss that comes along.
+    mains: f32, awake: f32, hiss: dsp.Noise
     clock: dsp.Every
     rig: Rig
     cabs: [dsp.Convolver; 2]
@@ -185,10 +197,34 @@ priv fn Catgut.string_up(mut plugin: Catgut) {
     let p = plugin.params
     plugin.strung = wanted(p)
     plugin.build = p.guitar.build()
-    plugin.keys = p.tuning.keys()
+    plugin.keys = p.guitar.keys(p.tuning)
     plugin.strings.string_up(plugin.build, plugin.keys, p.wear)
     plugin.strings.listen(plugin.build, vst.Choice.index(p.pickup), true)
+    plugin.board = Soundboard.new(plugin.build, plugin.strings.rate)
     plugin.hands.let_go()
+}
+/// How much of the microphones is in the sound of a guitar without magnets, for each place of the switch. The rest is a strip of crystal
+/// under the bridge.
+/// Makes it as loud as the ones with magnets.
+priv const WOOD_LEVEL: f32 = 0.36
+priv const MICROPHONES: [f32; 5] = [0.0, 0.35, 0.62, 0.86, 1.0]
+/// What the wood does, in the middle and at the sides.
+@inline
+priv fn Catgut.wood(mut plugin: Catgut, force: f32, pickup: u64) -> (f32, f32) {
+    let (l, r) = plugin.board.next(plugin.strings.forces, plugin.strings.air)
+    let k = MICROPHONES[pickup]
+    (dsp.mix(force * 0.19, (l + r) * WOOD_LEVEL * 0.5, k), (l - r) * WOOD_LEVEL * 0.5 * k)
+}
+/// The mains and what else gets into a coil.
+@inline
+priv fn Catgut.hums(mut plugin: Catgut, rate: f32, amount: f32) -> f32 {
+    plugin.awake += ((if plugin.hands.holds() && !plugin.strings.sleeps { 1.0f32 } else { 0.0 }) - plugin.awake) * (14.0 / rate).min(1.0)
+    let loud = plugin.awake * amount
+    if loud < 0.000_01 { return 0.0 }
+    plugin.mains = (plugin.mains + 50.0 / rate).fract()
+    let t = plugin.mains
+    // Hardly a sine: dimmers and transformers leave their overtones in it.
+    (0.5 * dsp.sine(t) + 0.34 * dsp.sine((t * 3.0).fract()) + 0.22 * dsp.sine((t * 5.0 + 0.2).fract()) + 0.16 * dsp.sine((t * 9.0 + 0.4).fract()) + 0.10 * dsp.sine((t * 13.0).fract()) + 0.30 * plugin.hiss.next()) * loud
 }
 
 impl vst.Plugin<Params> for Catgut {
@@ -197,12 +233,13 @@ impl vst.Plugin<Params> for Catgut {
     }
     fn kept_at_first(index: u64) -> f32 { tab(campfire())[index] }
 
+    /// All of them play what comes in and nothing else. Those with a pattern of their own have it ready for whoever turns it on.
     fn presets() -> Vec<vst.Preset> {
         [
-            vst.Preset { name: "Around the Fire", set: ["Pattern=on", "Voicing=Chord Shapes", "Room=22 %", "Level=-1 dB"] }
+            vst.Preset { name: "Around the Fire", set: ["Human=40 %", "Room=22 %", "Level=1 dB"] }
             vst.Preset {
                 name: "Cut Throat Funk"
-                set: ["Pickup=Neck + Mid", "Pattern=on", "Pattern Rate=1/16", "Voicing=Chord Shapes", "Strum Time=14 ms", "Squeeze=45 %", "Gain=4", "Bass=4", "Treble=6.5", "Pick=85 %", "Room=12 %", "Level=5 dB"]
+                set: ["Pickup=Neck + Mid", "Pattern Rate=1/16", "Strum Time=14 ms", "Squeeze=45 %", "Gain=4", "Bass=4", "Treble=6.5", "Pick=85 %", "Room=12 %", "Level=9 dB"]
                 keeps: tab([
                     "D.XUX.DUX.D.XUXU"
                     "9.576.985.9.5758"
@@ -215,7 +252,7 @@ impl vst.Plugin<Params> for Catgut {
             }
             vst.Preset {
                 name: "Fingers to the Bone"
-                set: ["Guitar=Undertaker", "Pickup=Neck", "Pattern=on", "Voicing=Chord Shapes", "Pick=8 %", "Pick Position=60 %", "Strum Time=8 ms", "Let Ring=on", "Gain=4", "Treble=6", "Echo=10 %", "Room=28 %", "Level=2 dB"]
+                set: ["Guitar=Undertaker", "Pickup=Neck", "Pick=8 %", "Pick Position=60 %", "Strum Time=8 ms", "Let Ring=on", "Gain=4", "Treble=6", "Echo=10 %", "Room=28 %", "Level=8 dB"]
                 keeps: tab([
                     "................"
                     "7.....6...7....."
@@ -226,15 +263,15 @@ impl vst.Plugin<Params> for Catgut {
                     "8.......8......."
                 ])
             }
-            vst.Preset { name: "Twelve Heads", set: ["Guitar=Hydra", "Pickup=Bridge", "Voicing=Chord Shapes", "Amp=Chime", "Gain=3.5", "Treble=6", "Squeeze=50 %", "Chorus=18 %", "Cabinet=2x12", "Room=25 %", "Strum Time=60 ms", "Level=3 dB"] }
-            vst.Preset { name: "Smoke and Velvet", set: ["Guitar=Wraith", "Pickup=Neck", "Tone=4", "Pick=40 %", "Pick Position=75 %", "Strum Time=28 ms", "Gain=3.5", "Bass=5.5", "Treble=4", "Presence=2", "Vibrato=25 %", "Room=24 %", "Level=6 dB"] }
-            vst.Preset { name: "Drowned Surfer", set: ["Pickup=Bridge", "Pick=95 %", "Pick Position=20 %", "Gain=4.5", "Treble=7", "Echo=18 %", "Echo Time=1/16 D", "Echo Repeats=20 %", "Room=55 %", "Room Size=70 %", "Vibrato=30 %"] }
-            vst.Preset { name: "Three Chords", set: ["Guitar=Butcher", "Pickup=Bridge", "Strum=Down", "Strum Time=16 ms", "Amp=Stack", "Gain=6", "Bass=4.5", "Middle=6.5", "Treble=5.5", "Cabinet=4x12", "Room=12 %"] }
-            vst.Preset { name: "Weeping Widow", set: ["Guitar=Butcher", "Pickup=Neck", "Amp=Stack", "Gain=7.5", "Middle=7", "Treble=5", "Pedal=Overdrive", "Drive=3", "Drive Tone=5", "Drive Level=3 dB", "Cabinet=4x12", "Vibrato=50 %", "Echo=22 %", "Room=26 %", "Feedback=30 %", "Bend Range=2 st", "Level=-2 dB"] }
-            vst.Preset { name: "Slaughterhouse", set: ["Guitar=Reaper", "Pickup=Bridge", "Tuning=Drop C", "Touch=Palm Mute", "Palm=38 %", "Strum=Down", "Strum Time=8 ms", "Pick=95 %", "Pick Position=25 %", "Pedal=Overdrive", "Drive=1", "Drive Tone=8", "Drive Level=6 dB", "Amp=Slaughter", "Gain=6.5", "Bass=1.5", "Middle=5", "Treble=6.5", "Presence=6", "Cabinet=4x12", "Mic Position=20 %", "Room=6 %", "Level=-2 dB"] }
+            vst.Preset { name: "Twelve Heads", set: ["Guitar=Hydra", "Pickup=Bridge", "Amp=Chime", "Gain=3.5", "Treble=6", "Squeeze=50 %", "Chorus=18 %", "Cabinet=2x12", "Room=25 %", "Strum Time=60 ms", "Level=3 dB"] }
+            vst.Preset { name: "Smoke and Velvet", set: ["Guitar=Wraith", "Pickup=Neck", "Tone=4", "Pick=40 %", "Pick Position=75 %", "Strum Time=28 ms", "Gain=3.5", "Bass=5.5", "Treble=4", "Presence=2", "Vibrato=25 %", "Room=24 %", "Level=11 dB"] }
+            vst.Preset { name: "Drowned Surfer", set: ["Pickup=Bridge", "Pick=95 %", "Pick Position=20 %", "Gain=4.5", "Treble=7", "Echo=18 %", "Echo Time=1/16 D", "Echo Repeats=20 %", "Room=55 %", "Room Size=70 %", "Vibrato=30 %", "Level=2 dB"] }
+            vst.Preset { name: "Three Chords", set: ["Guitar=Butcher", "Pickup=Bridge", "Strum=Down", "Strum Time=16 ms", "Amp=Stack", "Gain=6", "Bass=4.5", "Middle=6.5", "Treble=5.5", "Cabinet=4x12", "Room=12 %", "Level=2.5 dB"] }
+            vst.Preset { name: "Weeping Widow", set: ["Guitar=Butcher", "Pickup=Neck", "Amp=Stack", "Gain=7.5", "Middle=7", "Treble=5", "Pedal=Overdrive", "Drive=3", "Drive Tone=5", "Drive Level=3 dB", "Cabinet=4x12", "Vibrato=50 %", "Echo=22 %", "Room=26 %", "Feedback=30 %", "Bend Range=2 st", "Level=1 dB"] }
+            vst.Preset { name: "Slaughterhouse", set: ["Guitar=Reaper", "Pickup=Bridge", "Tuning=Drop C", "Touch=Palm Mute", "Palm=66 %", "Strum=Down", "Strum Time=8 ms", "Pick=95 %", "Pick Position=25 %", "Pedal=Overdrive", "Drive=1", "Drive Tone=8", "Drive Level=6 dB", "Amp=Slaughter", "Gain=6.5", "Bass=1.5", "Middle=5", "Treble=6.5", "Presence=6", "Cabinet=4x12", "Mic Position=20 %", "Room=6 %", "Level=0 dB", "Gate=64 %"] }
             vst.Preset {
                 name: "Gallop to Hell"
-                set: ["Guitar=Reaper", "Pickup=Bridge", "Touch=Palm Mute", "Palm=48 %", "Pedal=Overdrive", "Drive=1", "Drive Tone=7.5", "Drive Level=6 dB", "Pattern=on", "Pattern Rate=1/16", "Strum Time=6 ms", "Pick=95 %", "Pick Position=25 %", "Amp=Slaughter", "Gain=6", "Bass=3", "Middle=5", "Treble=6", "Presence=6", "Cabinet=4x12", "Mic Position=20 %", "Room=8 %", "Level=-3 dB"]
+                set: ["Guitar=Reaper", "Pickup=Bridge", "Touch=Palm Mute", "Palm=66 %", "Pedal=Overdrive", "Drive=1", "Drive Tone=7.5", "Drive Level=6 dB", "Pattern Rate=1/16", "Strum Time=6 ms", "Pick=95 %", "Pick Position=25 %", "Amp=Slaughter", "Gain=6", "Bass=3", "Middle=5", "Treble=6", "Presence=6", "Cabinet=4x12", "Mic Position=20 %", "Room=8 %", "Level=1 dB", "Gate=64 %"]
                 keeps: tab([
                     "D.DUD.DUD.DUDUDU"
                     "................"
@@ -247,7 +284,7 @@ impl vst.Plugin<Params> for Catgut {
             }
             vst.Preset {
                 name: "Blizzard"
-                set: ["Guitar=Reaper", "Pickup=Bridge", "Pattern=on", "Pattern Rate=1/16", "Strum Time=10 ms", "Pick=100 %", "Amp=Slaughter", "Gain=5.5", "Bass=3", "Treble=6.5", "Cabinet=4x12", "Room=45 %", "Room Size=90 %"]
+                set: ["Guitar=Reaper", "Pickup=Bridge", "Pattern Rate=1/16", "Strum Time=10 ms", "Pick=100 %", "Amp=Slaughter", "Gain=5.5", "Bass=3", "Treble=6.5", "Cabinet=4x12", "Room=45 %", "Room Size=90 %", "Level=1 dB"]
                 keeps: tab([
                     "DUDUDUDUDUDUDUDU"
                     "9797979797979797"
@@ -258,10 +295,44 @@ impl vst.Plugin<Params> for Catgut {
                     "8686868686868686"
                 ])
             }
-            vst.Preset { name: "Moth-Eaten Fuzz", set: ["Guitar=Undertaker", "Pickup=Neck + Mid", "Tuning=D Standard", "String Wear=60 %", "Pedal=Fuzz", "Drive=7", "Drive Tone=4", "Amp=Stack", "Gain=4.5", "Bass=6", "Treble=4.5", "Cabinet=4x12", "Room=20 %", "Level=-3 dB"] }
-            vst.Preset { name: "Bells for the Dead", set: ["Guitar=Wraith", "Pickup=Mid + Bridge", "Touch=Harmonic", "Let Ring=on", "Strum Time=120 ms", "Gain=3", "Squeeze=40 %", "Chorus=30 %", "Echo=38 %", "Echo Time=1/4 D", "Echo Repeats=55 %", "Room=60 %", "Room Size=95 %", "Level=8 dB"] }
-            vst.Preset { name: "Howling at the Amp", set: ["Guitar=Wraith", "Pickup=Bridge", "Amp=Stack", "Gain=9", "Pedal=Overdrive", "Drive=6", "Cabinet=4x12", "Feedback=85 %", "Vibrato=40 %", "Room=25 %", "Level=-1 dB"] }
-            vst.Preset { name: "Straight Into the Desk", set: ["Pickup=Neck", "Amp=Off", "Cabinet=Off", "Squeeze=30 %", "Room=8 %", "Level=7 dB"] }
+            vst.Preset { name: "Moth-Eaten Fuzz", set: ["Guitar=Undertaker", "Pickup=Neck + Mid", "Tuning=D Standard", "String Wear=60 %", "Pedal=Fuzz", "Drive=7", "Drive Tone=4", "Amp=Stack", "Gain=4.5", "Bass=6", "Treble=4.5", "Cabinet=4x12", "Room=20 %", "Level=3 dB"] }
+            vst.Preset { name: "Bells for the Dead", set: ["Guitar=Wraith", "Pickup=Mid + Bridge", "Touch=Harmonic", "Let Ring=on", "Strum Time=120 ms", "Gain=3", "Squeeze=40 %", "Chorus=30 %", "Echo=38 %", "Echo Time=1/4 D", "Echo Repeats=55 %", "Room=60 %", "Room Size=95 %", "Level=12 dB"] }
+            vst.Preset { name: "Howling at the Amp", set: ["Guitar=Wraith", "Pickup=Bridge", "Amp=Stack", "Gain=9", "Pedal=Overdrive", "Drive=6", "Cabinet=4x12", "Feedback=85 %", "Vibrato=40 %", "Room=25 %", "Level=1.5 dB"] }
+            vst.Preset { name: "Rope Walk", set: ["Guitar=Gallows", "Pickup=Neck", "Cabinet=8x10", "Pick=20 %", "Pick Position=30 %", "Squeeze=35 %", "Gain=4", "Bass=6", "Middle=7", "Treble=6.5", "Presence=4", "Fret Buzz=15 %", "Tone=9", "Room=6 %", "Level=5 dB"] }
+            vst.Preset { name: "Thumbscrews", set: ["Guitar=Gallows", "Pickup=Mid + Bridge", "Touch=Slap", "Cabinet=8x10", "Pick=30 %", "Squeeze=55 %", "Gain=3.5", "Bass=6.5", "Middle=3.5", "Treble=7.5", "Presence=5", "Fret Buzz=40 %", "Fret Noise=40 %", "Room=8 %", "Level=6 dB"] }
+            vst.Preset { name: "Under the Floorboards", set: ["Guitar=Behemoth", "Pickup=Bridge", "Pick=90 %", "Pick Position=25 %", "Strum=Down", "Pedal=Overdrive", "Drive=3", "Drive Tone=7", "Amp=Stack", "Gain=5", "Bass=7", "Middle=5.5", "Treble=6", "Cabinet=8x10", "Fret Buzz=55 %", "Room=5 %", "Level=2 dB"] }
+            vst.Preset { name: "Graveside Service", set: ["Guitar=Mourner", "Pickup=Bridge", "Amp=Off", "Cabinet=Off", "Strum Time=27 ms", "Pick=95 %", "Pick Position=65 %", "Human=40 %", "Room=20 %", "Level=2 dB"] }
+            vst.Preset {
+                name: "Knitting for the Dead"
+                set: ["Guitar=Mourner", "Pickup=Bridge", "Amp=Off", "Cabinet=Off", "Pattern Rate=1/16", "Pick=62 %", "Pick Position=55 %", "Strum Time=8 ms", "Let Ring=on", "Finger Noise=60 %", "Room=26 %", "Room Size=50 %", "Level=1 dB"]
+                keeps: tab([
+                    "................"
+                    "......6.......7."
+                    "..6.......6....."
+                    "....5...5...5..."
+                    "7.......7......."
+                    "8.......7......."
+                    "8..............."
+                ])
+            }
+            vst.Preset {
+                name: "Drowned in Paradise"
+                set: ["Guitar=Imp", "Pickup=Bridge", "Amp=Off", "Cabinet=Off", "Strum Time=24 ms", "Pick=45 %", "Human=40 %", "Room=22 %", "Level=1 dB"]
+                keeps: tab([
+                    "D.DU.UDUD.DU.UDU"
+                    "................"
+                    "................"
+                    "8.86.6768.86.676"
+                    "8.86.6768.86.676"
+                    "8.75.5658.75.565"
+                    "8.75.5658.75.565"
+                ])
+            }
+            vst.Preset { name: "Short Trousers", set: ["Guitar=Galvanist", "Pickup=Bridge", "Strum Time=9 ms", "Pick=92 %", "Pick Position=28 %", "Squeeze=22 %", "Amp=Stack", "Gain=5", "Bass=5", "Middle=6", "Treble=5", "Presence=0", "Master=5", "Cabinet=4x12", "Mic Position=22 %", "Mic Distance=25 %", "Human=35 %", "Room=14 %", "Room Size=30 %", "Level=3 dB"] }
+            vst.Preset { name: "Low Voltage Solo", set: ["Guitar=Galvanist", "Pickup=Bridge", "Pick=95 %", "Pick Position=30 %", "Squeeze=45 %", "Pedal=Overdrive", "Drive=1.5", "Drive Tone=7", "Drive Level=4 dB", "Amp=Stack", "Gain=6", "Bass=5", "Middle=6.5", "Treble=5", "Presence=1", "Master=5", "Cabinet=4x12", "Mic Position=22 %", "Vibrato=60 %", "Room=20 %", "Level=2 dB"] }
+            vst.Preset { name: "Knee-Deep in the Dead", set: ["Guitar=Tormentor", "Pickup=Bridge", "Palm=70 %", "Strum=Down", "Strum Time=5 ms", "Pick=100 %", "Pick Position=18 %", "Gate=70 %", "Pedal=Overdrive", "Drive=1", "Drive Tone=8.5", "Drive Level=7 dB", "Amp=Slaughter", "Gain=6", "Bass=1", "Middle=6.5", "Treble=6.5", "Presence=6.5", "Master=5", "Cabinet=4x12", "Mic Position=18 %", "Mic Distance=8 %", "Fret Buzz=25 %", "Room=4 %", "Level=2.5 dB"] }
+            vst.Preset { name: "The Only Tool They Fear", set: ["Guitar=Tormentor", "Pickup=Bridge", "Palm=70 %", "Strum=Down", "Strum Time=5 ms", "Pick=100 %", "Pick Position=20 %", "Gate=72 %", "Pedal=Chainsaw", "Drive=6", "Drive Tone=6", "Amp=Slaughter", "Gain=3.5", "Bass=4", "Middle=5", "Treble=6", "Presence=5", "Master=5", "Cabinet=4x12", "Mic Position=22 %", "Mic Distance=8 %", "Room=5 %", "Level=1.5 dB"] }
+            vst.Preset { name: "Straight Into the Desk", set: ["Pickup=Neck", "Amp=Off", "Cabinet=Off", "Squeeze=30 %", "Room=8 %", "Level=6 dB"] }
         ]
     }
 
@@ -269,8 +340,8 @@ impl vst.Plugin<Params> for Catgut {
         // Its strings need some samples on each of their waves. Only tests ask for less, and get it out of tune.
         let rate = setup.rate.max(4000.0)
         let plugin = Catgut {
-            params, build: params.guitar.build(), keys: params.tuning.keys(), strung: wanted(params), wired: (params.amp, params.pedal), hush: dsp.Smooth.new(rate, 0.004, 1.0)
-            hands: Hands.new(rate), strings: Strings.new(rate), clock: dsp.Every.new()
+            params, build: params.guitar.build(), keys: params.guitar.keys(params.tuning), strung: wanted(params), wired: (params.amp, params.pedal), hush: dsp.Smooth.new(rate, 0.004, 1.0)
+            hands: Hands.new(rate), strings: Strings.new(rate), board: Soundboard.new(params.guitar.build(), rate), mains: 0.0, awake: 0.0, hiss: dsp.Noise.new(50), clock: dsp.Every.new()
             rig: Rig.new(params, rate), cabs: [dsp.Convolver.new(rate, LONGEST, 0), dsp.Convolver.new(rate, LONGEST, 1)], asked: microphone(params), is_waiting: false
             chorus: Chorus.new(rate), echo: Echo.new(rate, 0.375), room: Room.new(rate, params.big)
             wet: [dsp.Smooth.new(rate, 0.02, params.chorus), dsp.Smooth.new(rate, 0.02, params.echo), dsp.Smooth.new(rate, 0.02, params.room), dsp.Smooth.new(rate, 0.02, params.feedback)]
@@ -305,14 +376,17 @@ impl vst.Plugin<Params> for Catgut {
     fn event(mut plugin: Self, mut io: vst.Block, event: vst.Event) {
         let p = plugin.params
         match event {
-            .NoteOn { note, velocity, channel, .. } => {
-                if note >= NOTES { plugin.hands.press(note, velocity, channel, p) }
-                else if note >= AGAIN { plugin.hands.again(note == AGAIN + 2, note == AGAIN + 1, velocity, p) }
-                else if note >= SWITCHES { plugin.hands.switch = .Some(touch_of(note - SWITCHES)) }
+            .NoteOn { note, velocity, channel, .. } => match job_of(plugin.keys, note) {
+                .Note => plugin.hands.press(note, velocity, channel, p)
+                .Touch(t) => { plugin.hands.switch = .Some(t); plugin.hands.switched = note }
+                .Again { up, dead } => plugin.hands.again(up, dead, velocity, p)
+                .Nothing => {}
             }
             .NoteOff { note, channel, .. } => {
-                if note >= NOTES { plugin.hands.release(note, channel, p) }
-                else if note >= SWITCHES && note < AGAIN { if plugin.hands.switch is .Some(t) { if t == touch_of(note - SWITCHES) { plugin.hands.switch = .None } } }
+                // It may have been pressed as a note of another guitar.
+                plugin.hands.release(note, channel, p)
+                // And what this key was on that guitar has to end with it as well, or a palm would stay for good.
+                if plugin.hands.switched == note { plugin.hands.switch = .None }
             }
             .NoteBend { note, semitones, channel, .. } => plugin.hands.bend_key(note, channel, semitones)
             .Bend { amount } => { plugin.hands.bend = amount }
@@ -372,13 +446,17 @@ impl vst.Plugin<Params> for Catgut {
             // Whoever takes the hands off holds the strings still.
             let howl = plugin.wet[3].next(if plugin.hands.holds() { p.feedback } else { 0.0 })
             let air: f32 = if howl > 0.0 { plugin.push.next(plugin.air.ago(plugin.air_way(io.rate()))) * howl * howl * plugin.build.howls * 0.10 } else { 0.0 }
-            let y: f32 = if plugin.strings.sleeps { 0.0 } else { plugin.strings.next(air) * 0.30 }
-            let y = plugin.rig.next(y, p.squeeze) * plugin.hush.value()
+            let pickup = vst.Choice.index(p.pickup)
+            let (y, side): (f32, f32) = if plugin.strings.sleeps { (0.0, 0.0) } else if plugin.strings.is_hollow { plugin.wood(plugin.strings.next(air), pickup) } else { (plugin.strings.next(air) * 0.30, 0.0) }
+            if p.hum > 0.0 { y += plugin.hums(io.rate(), p.hum * p.hum * 0.05 * plugin.build.hums[pickup]) }
+            let y = plugin.rig.next(y, p.squeeze, p.gate) * plugin.hush.value()
+            // Whatever goes through a cable is in the middle.
+            let side = if p.amp == .Off && p.pedal == .Off { side * plugin.hush.value() } else { 0.0 }
             plugin.air.push(y)
             effort = effort.max(plugin.rig.effort())
             let l = plugin.cabs[0].next(y, io.sound(0).channel(0), io.sound_before(0).channel(0))
             let r = if stereo { plugin.cabs[1].next(y, io.sound(0).channel(1), io.sound_before(0).channel(1)) } else { l }
-            let out = plugin.chorus.next((l, r), plugin.wet[0].next(p.chorus))
+            let out = plugin.chorus.next((l + side, r - side), plugin.wet[0].next(p.chorus))
             out = plugin.echo.next(out, beat, p.repeats, plugin.wet[1].next(p.echo))
             out = plugin.room.next(out, plugin.wet[2].next(p.room))
             let loud = plugin.level.next(level) * 0.5
@@ -405,6 +483,3 @@ impl vst.Plugin<Params> for Catgut {
 /// A metre and a half of air.
 @inline
 priv fn Catgut.air_way(plugin: Catgut, rate: f32) -> u64 { (0.0044 * rate).to_u64() }
-pub fn touch_of(n: u8) -> Touch {
-    match n { 0 => .Open, 1 => .PalmMute, 2 => .Dead, 3 => .Harmonic, 4 => .Pinch, 5 => .Hammer, _ => .Slide }
-}

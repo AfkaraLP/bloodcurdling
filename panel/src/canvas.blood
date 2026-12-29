@@ -97,6 +97,7 @@ pub struct Canvas {
     /// Shapes go here instead of into `pixels` if it's `noted`.
     priv tape: Tape
     priv noted: bool
+    priv relief: Relief
     /// Whether the processor may work out programs. It takes seconds for some, so in a window it doesn't.
     by_hand: bool
     /// What was wrong with a program.
@@ -110,7 +111,7 @@ pub fn Canvas.new(width: u64, height: u64, size: Size) -> Canvas {
         pixels: Vec.filled(width * height, 0), width, height, scale
         left: (width.to_f32() - size.width.to_f32() * scale) / 2.0
         top: (height.to_f32() - size.height.to_f32() * scale) / 2.0
-        open: Span { x0: 0, x1: width, y0: 0, y1: height }, tape: Tape.blank(), noted: false, by_hand: false, complaint: ""
+        open: Span { x0: 0, x1: width, y0: 0, y1: height }, tape: Tape.blank(), noted: false, relief: .Flat, by_hand: false, complaint: ""
     }
 }
 /// The same, for something else to paint: it only notes what is drawn, on its [[Canvas.tape]].
@@ -137,7 +138,7 @@ pub fn Canvas.tape(c: Canvas) -> view Tape from { c } { c.tape }
 /// Adds a shape to the tape. Returns false if there is none, and pixels are to be painted.
 priv fn Canvas.note(mut c: Canvas, kind: Kind, s: Span, color: Color, a: Four, b: Four) -> bool {
     if !c.noted { return false }
-    if !s.is_empty() && color.alpha > 0.0 { c.tape.add(Shape { within: s.four(), ink: four_of(color), a, b, kind: kind.code() }) }
+    if !s.is_empty() && color.alpha > 0.0 { c.tape.add(Shape { within: s.four(), ink: four_of(color), a, b, kind: kind.code(), relief: if kind == .Box { c.relief.code() } else { 0 } }) }
     true
 }
 /// Takes over the whole picture of another canvas of the same size: for a background that is a lot to draw, kept in the
@@ -273,14 +274,26 @@ priv fn Canvas.ink(mut c: Canvas, s: Span, color: Color, inside: (f32, f32) -> f
     }
 }
 
+/// From here on, letters and what [[Canvas.fill]] makes are cut into what's below them, or stand out of it, until this is called
+/// again. A graphics card works out the light on every edge. The processor only draws one edge lighter or darker, and leaves boxes flat.
+///
+/// ```blood
+/// c.relief(.Cut)
+/// c.text(at, 9.0, ink, "GAIN")
+/// c.relief(.Flat)
+/// ```
+pub fn Canvas.relief(mut c: Canvas, r: Relief) { c.relief = r }
+
 /// A filled rectangle with corners of `radius`.
 pub fn Canvas.fill(mut c: Canvas, r: Rect, radius: f32, color: Color) {
     let k = c.scale
     let (hw, hh) = (r.width * k / 2.0, r.height * k / 2.0)
     let (cx, cy) = (c.left + r.x * k + hw, c.top + r.y * k + hh)
     let round = (radius * k).min(hw).min(hh)
-    let s = c.span(cx - hw, cy - hh, cx + hw, cy + hh)
-    if c.note(.Box, s, color, Four { x: cx, y: cy, z: hw, w: hh }, Four { x: round }) { return }
+    // The lower lip of something that is cut in catches the light outside of it.
+    let lip = if c.noted && c.relief == .Cut { 1.5 * k } else { 0.0 }
+    let s = c.span(cx - hw - lip, cy - hh - lip, cx + hw + lip, cy + hh + lip)
+    if c.note(.Box, s, color, Four { x: cx, y: cy, z: hw, w: hh }, Four { x: round, z: k }) { return }
     // The middle has no edges to smooth, and is most of it: in each row, the pixels that are clear
     // of the sides, and of the round corners where there are any.
     let ink = Ink.of(color)
@@ -654,6 +667,13 @@ priv fn blended(a: u32, b: u32, part: u32) -> u32 {
     let green = (a & 0xFF00).wrapping_mul(keep).wrapping_add((b & 0xFF00).wrapping_mul(part)) >> 8
     (sides & 0xFF_00FF) | (green & 0xFF00)
 }
+/// Says that what was drawn so far changes less often than what comes next. A graphics card then keeps a picture of it, and as long
+/// as it's the same, only the rest is drawn. There can be four, such as after the scene, after the controls and after whatever is
+/// moved now and then. Where the processor draws it does nothing.
+pub fn Canvas.rest(mut c: Canvas) {
+    let n = c.tape.turns.len()
+    if c.noted && c.tape.rests.len() < 4 && n > c.tape.rested() { c.tape.rests.push(n) }
+}
 /// Has a program paint `r` on a canvas that is noting: what [[gpu.paint]] is made of. `source` is the program, and `numbers`
 /// are what it's given.
 pub fn Canvas.program(mut c: Canvas, r: Rect, source: str, numbers: [f32], time: f32, mouse: Point) requires numbers.len() % 4 == 0 {
@@ -661,9 +681,21 @@ pub fn Canvas.program(mut c: Canvas, r: Rect, source: str, numbers: [f32], time:
     let s = c.span_of(r)
     if w == 0 || h == 0 || s.is_empty() || !c.noted { return }
     let (x0, y0) = ((c.left + r.x * c.scale).round(), (c.top + r.y * c.scale).round())
-    c.tape.programs.push(Painted { source: source.clone(), within: s.four(), over: rect(x0, y0, w.to_f32(), h.to_f32()), time, scale: c.scale, mouse, first: c.tape.numbers.len(), count: numbers.len() })
-    for x in numbers { c.tape.numbers.push(x) }
-    c.tape.turns.push(.Program { program: c.tape.programs.len() - 1 })
+    c.tape.paint(source, numbers, Painted { source: 0, within: s.four(), over: rect(x0, y0, w.to_f32(), h.to_f32()), along: Point { x: 1.0, y: 0.0 }, time, scale: c.scale, mouse, first: 0, count: 0 })
+}
+/// The same for a strip from `from` to `to`, `wide` across: its left edge is at `from`, whichever way it points.
+pub fn Canvas.program_along(mut c: Canvas, from: Point, to: Point, wide: f32, source: str, numbers: [f32], time: f32) requires numbers.len() % 4 == 0 {
+    let (dx, dy) = (to.x - from.x, to.y - from.y)
+    let long = (dx * dx + dy * dy).sqrt()
+    if !c.noted || long <= 0.0 || wide <= 0.0 { return }
+    let along = Point { x: dx / long, y: dy / long }
+    // Half of its width to the left of the way it goes.
+    let corner = Point { x: from.x + along.y * wide * 0.5, y: from.y - along.x * wide * 0.5 }
+    let half = wide * 0.5
+    let s = c.span_of(rect(from.x.min(to.x) - half, from.y.min(to.y) - half, dx.abs() + wide, dy.abs() + wide))
+    if s.is_empty() { return }
+    let over = rect(c.left + corner.x * c.scale, c.top + corner.y * c.scale, long * c.scale, wide * c.scale)
+    c.tape.paint(source, numbers, Painted { source: 0, within: s.four(), over, along, time, scale: c.scale, mouse: Point { x: 0.5, y: 0.5 }, first: 0, count: 0 })
 }
 /// The same on one that has pixels, from what the program came to: [[Canvas.pixels_in]] of `0xAARRGGBB`.
 pub fn Canvas.lay_over(mut c: Canvas, r: Rect, pixels: [u32]) {
@@ -716,6 +748,15 @@ pub fn text_width(text: str, size: f32) -> f32 {
 
 /// Writes `text` with its left end and baseline at `at`.
 pub fn Canvas.text(mut c: Canvas, at: Point, size: f32, color: Color, text: str) {
+    if !c.noted && (c.relief == .Cut || c.relief == .Raised) {
+        let edge = if c.relief == .Cut { hex(0xFF_FFFF).fade(0.16 * color.alpha) } else { hex(0).fade(0.6 * color.alpha) }
+        let how = c.relief
+        c.relief = .Flat
+        c.text(Point { x: at.x + 0.2, y: at.y + 0.8 }, size, edge, text)
+        c.text(at, size, color, text)
+        c.relief = how
+        return
+    }
     let k = c.scale
     let em = size * k
     // Pixels of the field to one pixel here.
@@ -731,7 +772,7 @@ pub fn Canvas.text(mut c: Canvas, at: Point, size: f32, color: Color, text: str)
             let left = pen + g.left * em - FONT_PAD / step
             let s = c.span(left, top, left + g.cols.to_f32() / step, bottom)
             if c.noted {
-                if !s.is_empty() && color.alpha > 0.0 { c.tape.add(Shape { within: s.four(), ink: four_of(color), a: Four { x: left, y: top, z: step, w: reach }, b: Four {}, kind: Kind.Letter.code(), first: g.at.to_u32(), count: g.cols.to_u32() }) }
+                if !s.is_empty() && color.alpha > 0.0 { c.tape.add(Shape { within: s.four(), ink: four_of(color), a: Four { x: left, y: top, z: step, w: reach }, b: Four { x: size, z: k }, kind: Kind.Letter.code(), first: g.at.to_u32(), count: g.cols.to_u32(), relief: c.relief.code() }) }
                 pen += g.advance * em
                 continue
             }
@@ -755,7 +796,7 @@ priv fn field_at(g: Glyph, x: f32, y: f32) -> f32 {
 
 /// A copy of the canvas.
 pub fn Canvas.clone_pixels(c: Canvas) -> Canvas {
-    Canvas { pixels: c.pixels.clone(), width: c.width, height: c.height, scale: c.scale, left: c.left, top: c.top, open: c.open, tape: c.tape.clone_of(), noted: c.noted, by_hand: c.by_hand, complaint: "" }
+    Canvas { pixels: c.pixels.clone(), width: c.width, height: c.height, scale: c.scale, left: c.left, top: c.top, open: c.open, tape: c.tape.clone_of(), noted: c.noted, relief: c.relief, by_hand: c.by_hand, complaint: "" }
 }
 
 /// The canvas as a PNG file.

@@ -77,6 +77,15 @@ pub fn paint<L: Look>(mut ui: panel.Ui, r: panel.Rect, look: L) {
     if w == 0 || h == 0 { return }
     try { ui.canvas.lay_over(r, by_hand(source, numbers, time, scale, mouse, w, h)?) } catch { e => ui.canvas.complaint = e.text() }
 }
+/// Has a [[Look]] paint a strip from `from` to `to`, `wide` across, whichever way that points: a string, a cable, a needle. Its
+/// `uv` and `px` go along the strip, and across it from its left side to its right. Only a graphics card can.
+pub fn paint_along<L: Look>(mut ui: panel.Ui, from: panel.Point, to: panel.Point, wide: f32, look: L) {
+    if !ui.canvas.is_noting() { return }
+    let source = Look.wgsl<L>()
+    if source.contains("frame.time") { ui.animate() }
+    let (numbers, time) = (Look.numbers(look), ui.time())
+    ui.canvas.program_along(from, to, wide, source, numbers, time)
+}
 /// Whether [[paint]] does something. It doesn't in the window of a computer without a graphics card, and there a panel can
 /// draw something else instead.
 pub fn paints(ui: panel.Ui) -> bool { ui.canvas.is_noting() || ui.canvas.is_by_hand() }

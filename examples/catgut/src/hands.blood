@@ -8,6 +8,8 @@ pub enum Touch {
     Open, @vst.Choice(name: "Palm Mute") PalmMute, Dead, Harmonic, Pinch
     /// These two only do something while another note is held: a finger comes down on the same string, or slides along it.
     Hammer, Slide
+    /// A thumb on the low strings, and a finger that tears at the two highest.
+    Slap
 }
 @derive(Copy, Eq, vst.Choice)
 pub enum Order { Down, Up, Alternate, Together }
@@ -17,20 +19,35 @@ pub enum Voicing {
     @vst.Choice(name: "As Played") AsPlayed
     /// The chord they make, as a guitarist would hold it.
     @vst.Choice(name: "Chord Shapes") Shapes
+    /// Every string on a MIDI channel of its own, 1 for the thinnest, as MIDI guitars and tablature programs send them.
+    @vst.Choice(name: "Channels") Channels
 }
 
-/// The first of the keys that choose a [[Touch]].
-pub const SWITCHES: u8 = 24
-/// Play the chord that's held once more: down, dead and up.
-pub const AGAIN: u8 = 31
-/// Below these a key is no note of any tuning.
-pub const NOTES: u8 = 34
+/// What a key does that isn't a note.
+@derive(Copy, Eq)
+pub enum Job { Note, Touch(Touch), Again { up: bool, dead: bool }, Nothing }
+/// Seven keys choose a [[Touch]] and the one below them slaps, and three more play the chord that's held once more: down, dead and up.
+/// They're an octave lower on anything whose own notes begin where a guitar has these.
+pub fn job_of(keys: [i32; 6], note: u8) -> Job {
+    let (n, first) = (note.to_i32(), if is_low(keys) { 12i32 } else { 24 })
+    if n >= first + 10 || n >= lowest(keys) { return .Note }
+    if n >= first + 7 { return .Again { up: n == first + 9, dead: n == first + 8 } }
+    match n - first { -1 => .Touch(.Slap), 0 => .Touch(.Open), 1 => .Touch(.PalmMute), 2 => .Touch(.Dead), 3 => .Touch(.Harmonic), 4 => .Touch(.Pinch), 5 => .Touch(.Hammer), 6 => .Touch(.Slide), _ => .Nothing }
+}
+pub fn is_low(keys: [i32; 6]) -> bool { lowest(keys) < 34 }
 /// How many keys are listened to at once.
 priv const MOST: u64 = 12
 
 /// What a string is about to do.
 @derive(Copy)
-priv struct Stroke { wait: u64, fret: i32, force: f32, touch: Touch, is_up: bool }
+priv struct Stroke {
+    wait: u64, fret: i32, force: f32, touch: Touch, is_up: bool, part: i32
+    /// Where this swing of the arm gets to the string, in millimetres from where it usually does, and how much softer than usual the pick
+    /// comes off, in octaves.
+    shift: f32 = 0.0, soft: f32 = 0.0
+    /// Whether it's one of several strings. A pick that is on its way to the next one hardly rests on it.
+    is_strum: bool = false
+}
 /// A string, and the finger on it.
 @derive(Copy)
 pub struct Finger {
@@ -51,6 +68,10 @@ pub struct Finger {
     /// On the way to another fret: from where, how long it takes, and how much of that is over.
     from: i32, way: f32, frames: f32
     damp: f32
+    /// How many frames ago its key came up.
+    loose: f32
+    /// How firmly the palm lies on it this time.
+    palm: f32
 }
 /// A key that is down, or that waits for the rest of its chord.
 @derive(Copy)
@@ -70,8 +91,16 @@ pub struct Hands {
     pub pedal: bool, pub wheel: f32, pub bend: f32
     /// The touch whose key is held.
     pub switch: Option<Touch>
+    /// The key that holds it.
+    pub switched: u8 = 0
+    /// For how many frames nobody has held anything.
+    rests: f32 = 0.0
     vibrato: f32
+    /// How far a hand that shakes a string is from an even swing right now, from -1 to 1: where it's going, and where it is.
+    strays: f32 = 0.0, astray: f32 = 0.0
     luck: dsp.Noise
+    /// How far the arm has wandered from where it usually strums, and how the pick leans. Both change slowly.
+    arm: f32, lean: f32
     /// The step of the pattern that is to be played, once the chord that came with it is complete, and the last one that had nothing to play and how many frames ago that was.
     due: Option<Beat>, missed: Beat, missed_for: f32
     /// How hard the chord was played that the pattern goes over.
@@ -80,11 +109,11 @@ pub struct Hands {
 @derive(Copy)
 priv struct Beat { stroke: u64, cells: [f32; 6] }
 pub fn Hands.new(rate: f32) -> Hands {
-    let finger = Finger { key: -1, channel: 0, fret: -1, aim: -1, is_down: false, touch: .Open, plan: .None, age: 1.0e9, bent: 0.0, off: 0.0, from: 0, way: 0.0, frames: 0.0, damp: 0.0 }
+    let finger = Finger { key: -1, channel: 0, fret: -1, aim: -1, is_down: false, touch: .Open, plan: .None, age: 1.0e9, bent: 0.0, off: 0.0, from: 0, way: 0.0, frames: 0.0, damp: 0.0, loose: 0.0, palm: 0.0 }
     let key = Key { note: 0, velocity: 0.0, channel: 0, is_down: false }
     Hands {
         rate, fingers: [finger; 6], keys: [key; 12], count: 0, waiting: [key; 12], waits: 0, left: 0, place: 1, is_up: true, since: 1.0e9
-        pedal: false, wheel: 0.0, bend: 0.0, switch: .None, vibrato: 0.0, luck: dsp.Noise.new(7)
+        pedal: false, wheel: 0.0, bend: 0.0, switch: .None, vibrato: 0.0, luck: dsp.Noise.new(7), arm: 0.0, lean: 0.0
         due: .None, missed: Beat { stroke: 0, cells: [0.0; 6] }, missed_for: 1.0e9, hard: 1.0
     }
 }
@@ -139,15 +168,39 @@ pub fn Hands.bend_key(mut h: Hands, note: u8, channel: u8, semitones: f32) {
 
 // --- The left hand
 
+/// The strings from the lowest to the highest, which is not how they lie on a ukulele.
+pub fn by_pitch(keys: [i32; 6]) -> [u64; 6] {
+    let all: [u64; 6] = [0, 1, 2, 3, 4, 5]
+    for i in 1..STRINGS {
+        let k = i
+        while k > 0 && keys[all[k - 1]] > keys[all[k]] { let x = all[k]; all[k] = all[k - 1]; all[k - 1] = x; k -= 1 }
+    }
+    all
+}
+/// Where a finger that only touches a string leaves one of its overtones: which one, and how many semitones that is above the open string.
+priv const NODES: [(i32, i32); 5] = [(2, 12), (3, 19), (4, 24), (5, 28), (6, 31)]
+/// The notes as harmonics of open strings, if all of them are any: for each string which note it plays, or -1, and which overtone.
+pub fn find_nodes(keys: [i32; 6], notes: [i32]) -> Option<([i32; 6], [i32; 6])> {
+    let (who, parts) = ([-1i32; 6], [0i32; 6])
+    for k in 0..notes.len() {
+        let is_found = false
+        for node in NODES {
+            let (part, up) = node
+            for i in 0..STRINGS { if !is_found && who[i] < 0 && notes[k] - keys[i] == up { who[i] = k.to_i32(); parts[i] = part; is_found = true } }
+        }
+        if !is_found { return .None }
+    }
+    .Some((who, parts))
+}
 /// Finds a string and a fret for each note. `notes` go from low to high, and so do the strings they get. Strings that
 /// are `taken` are only used if nothing else will do. -1 for a string that gets nothing.
 pub fn find_frets(keys: [i32; 6], frets: i32, notes: [i32], place: i32, taken: [bool; 6]) -> [i32; 6] {
-    let (best, least) = ([-1i32; 6], 1.0e9f32)
+    let (best, least, order) = ([-1i32; 6], 1.0e9f32, by_pitch(keys))
     for set in 1..64u32 {
         if set.popcount().to_u64() != notes.len() { continue }
         let (here, cost, n) = ([-1i32; 6], 0.0f32, 0u64)
         let (low, high): (i32, i32) = (99, 0)
-        for i in 0..STRINGS {
+        for i in order {
             if (set >> i.to_u32()) & 1 == 0 { continue }
             let fret = notes[n] - keys[i]
             n += 1
@@ -173,11 +226,13 @@ pub fn find_shape(keys: [i32; 6], notes: [i32]) -> [i32; 6] {
     let (wanted, bass, kinds): (u32, i32, u32) = (0, 999, 0)
     for n in notes { wanted |= 1u32 << (n % 12).to_u32(); if n < bass { bass = n } }
     kinds = wanted.popcount()
+    let count = count_of(keys)
+    if keys[0] > keys[1] { return find_small_shape(keys, wanted) }
     // A chord down where guitars play them.
-    while bass > 55 { bass -= 12 }
+    while bass > keys[0] + 15 { bass -= 12 }
     while bass < keys[0] { bass += 12 }
     let fifth = 1u32 << ((bass + 7) % 12).to_u32()
-    for b in 0..4u64 {
+    for b in 0..std.num.min(count, 4) {
         let root = bass - keys[b]
         if root < 0 || root > 12 { continue }
         for back in 0..4i32 {
@@ -187,7 +242,7 @@ pub fn find_shape(keys: [i32; 6], notes: [i32]) -> [i32; 6] {
             // What each of the higher strings could play from there.
             let (choices, counts) = ([[-1i32; 5]; 6], [1u64; 6])
             let ways: u64 = 1
-            for i in b + 1..STRINGS {
+            for i in b + 1..count {
                 // Two notes make a power chord, and that's over after three strings.
                 if kinds <= 2 && i > b + 2 { continue }
                 if from <= 3 && (wanted >> (keys[i] % 12).to_u32()) & 1 == 1 { choices[i][counts[i]] = 0; counts[i] += 1 }
@@ -199,10 +254,31 @@ pub fn find_shape(keys: [i32; 6], notes: [i32]) -> [i32; 6] {
             for way in 0..ways {
                 let (here, rest) = ([-1i32; 6], way)
                 here[b] = root
-                for i in b + 1..STRINGS { here[i] = choices[i][rest % counts[i]]; rest = rest / counts[i] }
+                for i in b + 1..count { here[i] = choices[i][rest % counts[i]]; rest = rest / counts[i] }
                 let cost = awkward(here, keys, b, wanted, fifth)
                 if cost < least { least = cost; best = here }
             }
+        }
+    }
+    best
+}
+/// On a ukulele all four strings sound, and it doesn't matter which note is the lowest.
+priv fn find_small_shape(keys: [i32; 6], wanted: u32) -> [i32; 6] {
+    let (best, least) = ([-1i32; 6], 1.0e9f32)
+    for from in 1..10i32 {
+        let (choices, counts, ways) = ([[-1i32; 5]; 4], [0u64; 4], 1u64)
+        for i in 0..4 {
+            if from <= 3 && (wanted >> (keys[i] % 12).to_u32()) & 1 == 1 { choices[i][0] = 0; counts[i] = 1 }
+            for fret in from..from + 4 { if counts[i] < 5 && (wanted >> ((keys[i] + fret) % 12).to_u32()) & 1 == 1 { choices[i][counts[i]] = fret; counts[i] += 1 } }
+            // Nothing within reach: this one stays silent.
+            if counts[i] == 0 { counts[i] = 1 }
+            ways *= counts[i]
+        }
+        for way in 0..ways {
+            let (here, rest) = ([-1i32; 6], way)
+            for i in 0..4 { here[i] = choices[i][rest % counts[i]]; rest = rest / counts[i] }
+            let cost = awkward(here, keys, 0, wanted, 0)
+            if cost < least { least = cost; best = here }
         }
     }
     best
@@ -241,18 +317,20 @@ priv fn Hands.move_to(mut h: Hands, mut s: Strings, shape: [i32; 6], b: Build, p
     let place = if low < h.place { low } else if high > h.place + 3 { std.num.max(high - 3, 1) } else { h.place }
     let far = std.num.max(place - h.place, h.place - place)
     if far >= 2 && p.noise > 0.0 {
-        for i in 0..3 {
+        for i in 0..STRINGS {
             let f = h.fingers[i]
-            if f.fret <= 0 || f.age > h.rate * 3.0 || h.luck.next() > 0.35 { continue }
-            h.rub(mut s, i, h.place, place, 0.05 + 0.012 * far.to_f32(), 0.07 * p.noise * (1.0 + 0.5 * h.luck.next()), b)
+            if b.gauges[i].wound <= 0.0 || f.fret <= 0 || f.age > h.rate * 3.0 || h.luck.next() > -0.1 { continue }
+            h.rub(mut s, i, h.place, place, 0.09 + 0.016 * far.to_f32(), 0.035 * p.noise * (1.0 + 0.5 * h.luck.next()), b)
         }
     }
     h.place = place
 }
 /// A finger slides from one fret to another without letting go.
 priv fn Hands.rub(mut h: Hands, mut s: Strings, i: u64, from: i32, to: i32, seconds: f32, level: f32, b: Build) {
-    let wound = gauge(i).wound
+    let wound = b.gauges[i].wound
     let mm = b.scale * (dsp.exp2(-from.to_f32() / 12.0) - dsp.exp2(-to.to_f32() / 12.0)).abs()
+    // Wood is quick to answer up there, where magnets hear little.
+    let level = level * (if b.kind.is_hollow() { 0.30 } else { 1.0 })
     // Plain strings have no ridges, and only hiss.
     if wound > 0.0 { s.squeak(i, mm / seconds * 1.6 / wound, seconds, level) } else { s.squeak(i, 6000.0, seconds, level * 0.25) }
 }
@@ -262,25 +340,32 @@ priv fn Hands.rub(mut h: Hands, mut s: Strings, i: u64, from: i32, to: i32, seco
 /// The chord is complete: puts the fingers down, and strikes the strings unless the pattern does.
 priv fn Hands.play(mut h: Hands, mut s: Strings, keys: [i32; 6], b: Build, p: Params, mut io: vst.Block) {
     let (all, n) = (h.waiting, h.waits)
+    // Whether these keys join others that are held already.
+    let is_added = h.count > n && !p.pattern
     h.waits = 0
     let touch = h.touch(p)
     // A finger on the middle of a string makes it sound an octave higher, so it's held an octave lower, if all of them can be.
     let (hardest, down): (f32, i32) = (0.0, if touch == .Harmonic { 12 } else { 0 })
-    for i in 0..n { hardest = hardest.max(all[i].velocity); if all[i].note - down < keys[0] { down = 0 } }
+    let (low, high) = (lowest(keys), highest(keys))
+    for i in 0..n { hardest = hardest.max(all[i].velocity); if all[i].note - down < low { down = 0 } }
     let notes = [0i32; 12]
+    if touch == .Harmonic && !p.pattern && !(p.voicing == .Shapes && h.count >= 2) {
+        for i in 0..n { notes[i] = all[i].note }
+        if find_nodes(keys, notes[0..n]) is .Some((who, parts)) { h.chime(who, parts, all, p); return }
+    }
     for i in 0..n {
         let note = all[i].note - down
-        while note < keys[0] { note += 12 }
-        while note > keys[5] + b.frets { note -= 12 }
+        while note < low { note += 12 }
+        while note > high + b.frets { note -= 12 }
         notes[i] = note
     }
     n = sorted(mut all, mut notes, n)
     // As many as there are strings. If there are more, those in the middle go.
-    while n > STRINGS { n = without(mut all, mut notes, n, n / 2) }
+    while n > count_of(keys) { n = without(mut all, mut notes, n, n / 2) }
     let is_legato = (touch == .Hammer || touch == .Slide) && n == 1 && !p.pattern
     if is_legato && h.connect(mut s, notes[0], all[0], touch, keys, b, p, mut io) { return }
 
-    let (shape, force) = ([-1i32; 6], [0.0f32; 6])
+    let (shape, force, rests) = ([-1i32; 6], [0.0f32; 6], [false; 6])
     let is_shape = p.voicing == .Shapes && h.count >= 2
     if is_shape {
         let held = [0i32; 12]
@@ -288,6 +373,11 @@ priv fn Hands.play(mut h: Hands, mut s: Strings, keys: [i32; 6], b: Build, p: Pa
         shape = find_shape(keys, held[0..h.count])
         for i in 0..STRINGS {
             force[i] = hardest
+            // A key that joins a chord is heard by itself, and with whatever else has to move for it. The other strings go on ringing.
+            if is_added && h.fingers[i].is_down && h.fingers[i].fret == shape[i] {
+                rests[i] = true
+                for k in 0..n { if notes[k] == keys[i] + shape[i] { rests[i] = false } }
+            }
             h.fingers[i].key = -1
             h.fingers[i].aim = shape[i]
             h.fingers[i].is_down = shape[i] >= 0
@@ -295,6 +385,10 @@ priv fn Hands.play(mut h: Hands, mut s: Strings, keys: [i32; 6], b: Build, p: Pa
     } else {
         let taken = [false; 6]
         for i in 0..STRINGS { taken[i] = h.fingers[i].is_down }
+        if p.voicing == .Channels {
+            h.by_channel(mut s, keys, all[0..n], b, touch, p)
+            return
+        }
         shape = find_frets(keys, b.frets, notes[0..n], h.place, taken)
         // Close to each other down low, two notes may only be there on the same string.
         while n > 1 && is_silent(shape) {
@@ -308,7 +402,7 @@ priv fn Hands.play(mut h: Hands, mut s: Strings, keys: [i32; 6], b: Build, p: Pa
             shape = find_frets(keys, b.frets, notes[0..n], h.place, taken)
         }
         let k: u64 = 0
-        for i in 0..STRINGS {
+        for i in by_pitch(keys) {
             if shape[i] < 0 { continue }
             force[i] = all[k].velocity
             h.fingers[i].key = all[k].note
@@ -326,7 +420,50 @@ priv fn Hands.play(mut h: Hands, mut s: Strings, keys: [i32; 6], b: Build, p: Pa
         if h.missed_for < h.rate * 0.06 { h.due = .Some(h.missed) }
         return
     }
-    h.strum(shape, force, touch, p.order, p)
+    let hit = shape
+    for i in 0..STRINGS { if rests[i] { hit[i] = -1 } }
+    // The chord had that note already, somewhere else: its highest string stands for it.
+    if is_silent(hit) { for i in 0..STRINGS { if shape[i] >= 0 { hit = [-1; 6]; hit[i] = shape[i] } } }
+    h.strum(hit, force, [0; 6], touch, p.order, p)
+}
+/// Each on the string its channel stands for. What can't be played there is left out, as nobody else asked for it.
+priv fn Hands.by_channel(mut h: Hands, mut s: Strings, keys: [i32; 6], all: [Key], b: Build, touch: Touch, p: Params) {
+    let (shape, force) = ([-1i32; 6], [0.0f32; 6])
+    let count = count_of(keys)
+    for k in all {
+        let c = k.channel.to_u64()
+        if c >= count { continue }
+        let i = count - 1 - c
+        let fret = k.note - keys[i]
+        if fret < 0 || fret > b.frets { continue }
+        shape[i] = fret
+        force[i] = k.velocity
+        h.fingers[i].key = k.note
+        h.fingers[i].channel = k.channel
+        h.fingers[i].aim = fret
+        h.fingers[i].is_down = k.is_down
+        h.fingers[i].bent = 0.0
+        h.hard = k.velocity
+    }
+    if is_silent(shape) { return }
+    h.move_to(mut s, shape, b, p)
+    h.strum(shape, force, [0; 6], touch, p.order, p)
+}
+/// Harmonics of open strings, each where a finger finds it.
+priv fn Hands.chime(mut h: Hands, who: [i32; 6], parts: [i32; 6], all: [Key; 12], p: Params) {
+    let (shape, force) = ([-1i32; 6], [0.0f32; 6])
+    for i in 0..STRINGS {
+        if who[i] < 0 { continue }
+        let k = all[std.num.min(who[i].to_u64(), MOST - 1)]
+        shape[i] = 0
+        force[i] = k.velocity
+        h.fingers[i].key = k.note
+        h.fingers[i].channel = k.channel
+        h.fingers[i].aim = 0
+        h.fingers[i].is_down = k.is_down
+        h.fingers[i].bent = 0.0
+    }
+    h.strum(shape, force, parts, .Harmonic, p.order, p)
 }
 priv fn is_silent(shape: [i32; 6]) -> bool { for f in shape { if f >= 0 { return false } }; true }
 /// Puts the notes in order from the lowest, and leaves out those that are there twice. Says how many are left.
@@ -378,6 +515,7 @@ priv fn Hands.connect(mut h: Hands, mut s: Strings, note: i32, key: Key, touch: 
         g.fret = to
         g.age = 0.0
         s.press(which, h.hz(which, g, keys))
+        if to > 0 { s.click(which, 0.10 * p.frets * (0.4 + key.velocity)) }
         // Down: the finger is a small hammer. Up: it plucks on its way.
         s.knock(which, (0.16 + 0.42 * key.velocity) * (if to > f.fret { 1.0 } else { -0.8 }))
         if s.is_double { s.knock(which + STRINGS, (0.1 + 0.3 * key.velocity) * (if to > f.fret { 1.0 } else { -0.8 })) }
@@ -389,7 +527,7 @@ priv fn Hands.connect(mut h: Hands, mut s: Strings, note: i32, key: Key, touch: 
 }
 
 /// The pick goes over the strings in `shape`.
-priv fn Hands.strum(mut h: Hands, shape: [i32; 6], force: [f32; 6], touch: Touch, order: Order, p: Params) {
+priv fn Hands.strum(mut h: Hands, shape: [i32; 6], force: [f32; 6], parts: [i32; 6], touch: Touch, order: Order, p: Params) {
     let (first, last, count, hardest): (u64, u64, u64, f32) = (9, 0, 0, 0.0)
     for i in 0..STRINGS { if shape[i] >= 0 { if first == 9 { first = i }; last = i; count += 1; hardest = hardest.max(force[i]) } }
     if count == 0 { return }
@@ -397,21 +535,38 @@ priv fn Hands.strum(mut h: Hands, shape: [i32; 6], force: [f32; 6], touch: Touch
     h.is_up = match order { .Down | .Together => false, .Up => true, .Alternate => !h.is_up && h.since < h.rate * 0.7 }
     h.since = 0.0
     // A hard stroke is a fast one.
-    let gap = if order == .Together { 0.0 } else { p.spread * 0.2 * (1.3 - 0.6 * hardest) * h.rate }
+    // Whoever strums is steady. What changes comes slowly, as the arm wanders between the hole and the bridge, and from up to down, where a
+    // stroke up brushes the strings nearer to the bridge and with less of the pick. Real players take 21 ms for a strum, give or take a few,
+    // and no string gets quite as much as the last one, by some 3 dB (measured in GuitarSet).
+    let loose = if count > 2 { p.human.sqrt() } else { 0.0 }
+    h.arm = h.arm * 0.82 + 0.18 * h.luck.next()
+    h.lean = h.lean * 0.74 + 0.26 * h.luck.next()
+    let (shift, tilt) = (loose * (26.0 * h.arm - (if h.is_up { 7.0 } else { 0.0 })), 2.4 * loose * h.lean)
+    let soft = loose * (0.8 * h.lean + (if h.is_up { 0.20f32 } else { -0.05 }))
+    let speed = 1.0 + 0.40 * loose * h.arm
+    // On its way up it doesn't get to all of them, and now and then it lets go early on its way down. Only in a pattern, though: whoever
+    // plays a note wants to hear it.
+    let misses = if p.pattern { loose * (if h.is_up { 1.5 + 0.7 * h.luck.next() } else { 0.5 * h.luck.next() }) } else { 0.0 }
+    let gap = if order == .Together { 0.0 } else { p.spread * 0.2 * (1.3 - 0.6 * hardest) * h.rate * speed }
     for i in 0..STRINGS {
         if shape[i] < 0 { continue }
         let steps = (if h.is_up { last - i } else { i - first }).to_f32()
-        let late = if count > 1 { steps.pow(0.92) * gap + p.human * 0.0025 * h.rate * (1.0 + h.luck.next()) } else { 0.0 }
+        // A string that still rings can be left out. One that is new to the chord can't, but it gets less.
+        let beyond = steps - ((count - 1).to_f32() - misses)
+        let is_ringing = h.fingers[i].fret == shape[i] && h.fingers[i].age < h.rate * 1.5 && h.fingers[i].damp < 0.05
+        if p.pattern && beyond > 0.5 && is_ringing && touch == .Open { continue }
+        let part = 1.0 - 0.45 * beyond.clamp(0.0, 1.0)
+        let late = if count > 1 { steps.pow(0.92) * gap * (1.0 + 0.10 * loose * h.luck.next()) + p.human * 0.0025 * h.rate * (1.0 + h.luck.next()) } else { 0.0 }
         // The pick loses a little on every string, and strokes up only brush the low ones.
         let way = if count == 1 { if h.is_up { 0.93 } else { 1.0 } } else if h.is_up { 0.92 - 0.075 * steps } else { 1.0 - 0.035 * steps }
-        h.fingers[i].plan = .Some(Stroke { wait: late.to_u64(), fret: shape[i], force: force[i] * way * (1.0 + 0.16 * p.human * h.luck.next()), touch, is_up: h.is_up })
+        h.fingers[i].plan = .Some(Stroke { wait: late.to_u64(), fret: shape[i], force: force[i] * way * part * (1.0 + (if loose > 0.0 { 0.32f32 } else { 0.16 }) * p.human * h.luck.next()), touch, is_up: h.is_up, part: parts[i], shift: shift + tilt * steps, soft, is_strum: count > 2 })
     }
 }
 /// The chord that's held, once more.
 pub fn Hands.again(mut h: Hands, up: bool, dead: bool, velocity: f32, p: Params) {
     let shape = [-1i32; 6]
     for i in 0..STRINGS { let f = h.fingers[i]; if f.is_down || ((p.ring || h.pedal) && f.aim >= 0) { shape[i] = f.aim } }
-    h.strum(shape, [velocity; 6], if dead { .Dead } else { h.touch(p) }, if up { .Up } else { .Down }, p)
+    h.strum(shape, [velocity; 6], [0; 6], if dead { .Dead } else { h.touch(p) }, if up { .Up } else { .Down }, p)
 }
 /// One step of the pattern: 0 for single strings, 1 for down, 2 for up and 3 for down on dead strings. `cells` says how hard each string is.
 pub fn Hands.step(mut h: Hands, stroke: u64, cells: [f32; 6]) { h.due = .Some(Beat { stroke, cells }) }
@@ -425,7 +580,7 @@ priv fn Hands.beat(mut h: Hands, d: Beat, p: Params) {
     if is_silent(shape) && is_missed { h.missed = d; h.missed_for = 0.0; return }
     h.missed_for = 1.0e9
     let order: Order = match d.stroke { 0 => .Together, 2 => .Up, _ => .Down }
-    h.strum(shape, force, if d.stroke == 3 { .Dead } else { h.touch(p) }, order, p)
+    h.strum(shape, force, [0; 6], if d.stroke == 3 { .Dead } else { h.touch(p) }, order, p)
 }
 
 // --- From one frame to the next
@@ -434,11 +589,13 @@ priv fn Hands.beat(mut h: Hands, d: Beat, p: Params) {
 priv fn Hands.hz(h: Hands, i: u64, f: Finger, keys: [i32; 6]) -> f32 {
     dsp.note_hz((keys[i] + std.num.max(f.fret, 0)).to_f32() + f.off + f.bent)
 }
-/// Millimetres from the bridge to where the pick is.
-pub fn picked_at(place: f32) -> f32 { 12.0 + 150.0 * place }
 /// Strikes string `i` as planned.
 priv fn Hands.strike(mut h: Hands, mut s: Strings, i: u64, plan: Stroke, keys: [i32; 6], b: Build, p: Params, mut io: vst.Block) {
     let f = h.fingers[i]
+    // A finger that wasn't there a moment ago comes down on its fret first.
+    let is_new = plan.fret > 0 && (plan.fret != f.fret || f.damp > 0.3)
+    // One that only let go of the same fret never went far. And nylon on a fret is a soft thing.
+    let lands_hard: f32 = (if plan.fret == f.fret { 0.12 } else { 1.0 }) * (match b.kind { .Ukulele => 0.08, .Acoustic => 0.30, _ => 1.0 })
     f.fret = plan.fret
     f.aim = plan.fret
     f.touch = plan.touch
@@ -448,36 +605,105 @@ priv fn Hands.strike(mut h: Hands, mut s: Strings, i: u64, plan: Stroke, keys: [
     let v = plan.force.clamp(0.02, 1.15)
     let hz = h.hz(i, f, keys)
     s.press(i, hz)
-    f.damp = match plan.touch { .PalmMute => palm(p.mute), .Dead => DEAD, _ => 0.0 }
-    s.damp(i, f.damp)
+    // Whatever lay on the string for the note before has left it.
+    s.leave_alone(i)
+    // A hard stroke pushes the string away under the palm, so it gets through before the flesh has it again.
+    f.palm = palm(p.mute) * (1.24 - 0.46 * v) * (1.0 + 0.14 * p.human * h.luck.next()) * (0.90 + 0.05 * i.to_f32())
+    f.damp = match plan.touch { .PalmMute => f.palm * 0.8, .Dead => DEAD, .Slap => 0.05, _ => 0.0 }
+    s.damp(i, f.damp, plan.touch == .PalmMute)
+    if is_new { s.click(i, 0.075 * lands_hard * p.frets * (0.35 + 0.65 * v) * (1.0 + 0.4 * h.luck.next())) }
 
     let nail: f32 = p.pick
-    let where_ = picked_at(p.place) + 5.0 * p.human * h.luck.next()
+    // Two fingers take turns, one of them a little stronger and closer to the neck. Both of them pull the same way.
+    let is_flesh = nail < 0.35
+    let is_second = is_flesh && plan.is_up
+    let is_up = plan.is_up && !is_flesh
+    // Whoever plays softly drifts towards the neck, and whoever digs in goes to the bridge.
+    let where_ = (b.picked_at(p.place) * (1.10 - 0.18 * v) + plan.shift + 5.0 * p.human * h.luck.next() + (if is_second { 4.0 } else { 0.0 })).max(6.0)
     let place = s.frames_at(i, where_)
-    let force = (0.10 + 0.90 * v.pow(1.5)) * (if plan.is_up { 0.94 } else { 1.0 })
+    let force = (0.05 + 0.95 * v.pow(1.6)) * (if is_up || is_second { 0.94 } else { 1.0 })
     let a = Attack {
-        hold: dsp.mix(0.0085, 0.0032, nail) * (1.25 - 0.45 * v) * h.rate
-        slip: (dsp.mix(0.00085, 0.000075, nail.sqrt()) * (1.35 - 0.6 * v) * h.rate).max(1.3)
-        force: force * (if plan.is_up { -0.80 } else { 0.72 }), along: force * (if plan.is_up { -0.55 } else { 0.68 })
-        place, stop: 0.10 + 0.25 * nail, rough: (0.02 + 0.16 * nail) * (if gauge(i).wound > 0.0 { 1.0 } else { 0.45 }) * p.noise
+        hold: dsp.mix(0.0085, 0.0032, nail) * (1.30 - 0.55 * v) * dsp.exp2(plan.soft * 0.4) * h.rate
+        // The harder, the faster it slips off, and that's where the highs come from.
+        // Flesh rolls off a string within a millisecond or two, longer off a thick one. A pick snaps.
+        slip: (0.0022 * dsp.exp2(-4.7 * nail) * (match b.kind { .Bass => 1.75, .Ukulele => 0.55, .Acoustic => 0.75, _ => 1.0 }) * (1.95 - 1.25 * v) * dsp.exp2(plan.soft) * b.gauges[i].rolls * h.rate).max(1.3)
+        // Soft strokes go along the top, hard ones into it, where the frets are.
+        force: force * (if is_up { -0.80 } else { 0.60 + 0.16 * v }), along: force * (if is_up { -0.55 } else { 0.76 - 0.12 * v })
+        place, stop: dsp.mix(0.30, 0.33, nail) * (if plan.is_strum { 0.4 } else { 1.0 }), rough: (0.02 + 0.16 * nail) * (if b.gauges[i].wound > 0.0 { 1.0 } else { 0.45 }) * p.noise
+        wide: s.frames_at(i, (6.5 * (1.0 - nail / 0.6)).max(0.0)) * (if nail < 0.55 { 1 } else { 0 })
     }
     match plan.touch {
-        .Harmonic => { s.touch(i, (s.halfway(hz) * 0.5).to_u64(), 0.32, 0.09); a.force = a.force * 1.3 }
-        .Pinch => { s.touch(i, place + s.frames_at(i, 11.0), 0.42, 0.016); a.force = a.force * 1.25; a.along = a.along * 0.4 }
-        .Dead => s.touch(i, (s.halfway(hz) * 0.72).to_u64(), 0.35, 0.06)
+        .PalmMute => {
+            // The hand lies on the bridge, so the pick lands farther out, and the flesh has the edge of the stroke before anybody hears it.
+            a.place = s.frames_at(i, where_ + 0.055 * b.scale)
+            a.slip = a.slip * 2.0 + 0.00022 * h.rate
+            a.force = a.force * 1.25
+            a.rough = a.rough * 0.5
+        }
+        .Harmonic => {
+            // On the open string's own node, or an octave above the finger. The higher the overtone, the less of the stroke is in it.
+            let part = if plan.part > 1 { plan.part } else { 2 }
+            let at = s.halfway(hz) * (1.0 - 1.0 / part.to_f32())
+            s.touch(i, at.to_u64(), 0.32, 0.06 + 0.015 * part.to_f32())
+            a.force = a.force * (1.0 + 0.16 * part.to_f32())
+            a.along = a.along * (1.0 + 0.16 * part.to_f32())
+        }
+        .Pinch => {
+            // The thumb grazes it right behind the pick, and slides to where one of the overtones has a node.
+            let (all, thumb) = (s.halfway(hz), (place + s.frames_at(i, 9.0)).to_f32())
+            let part = (all / thumb).round().clamp(4.0, 11.0)
+            s.touch(i, (all / part).to_u64(), 0.46, 0.022)
+            a.force = a.force * 1.45
+            a.along = a.along * 0.4
+            a.place = s.frames_at(i, where_ * 0.8)
+        }
+        .Dead => {
+            // Two fingers lie on it, never at quite the same places, so what little is left has another colour each time.
+            let across = s.halfway(dsp.note_hz(keys[i].to_f32()))
+            let finger = across * dsp.exp2(-(h.place.to_f32() + 0.4 * h.luck.next()) / 12.0)
+            s.touch(i, finger.to_u64(), 0.16, 0.10)
+            s.touch_too(i, (finger * (0.875 + 0.02 * h.luck.next())).to_u64(), 0.12, 0.09)
+        }
+        .Slap => {
+            let end = s.frames_at(i, b.scale * dsp.exp2(-(b.frets.to_f32() + 0.6) / 12.0))
+            let is_pop = i + 2 >= count_of(keys)
+            a.place = end
+            a.stop = 0.0
+            a.hold = (if is_pop { 0.0050 } else { 0.0014 }) * h.rate
+            a.slip = (if is_pop { 0.00010 } else { 0.00055 }) * h.rate
+            a.force = force * (if is_pop { -1.55 } else { 1.35 })
+            a.along = force * 0.15
+        }
         _ => {}
     }
     s.strike(i, a)
+    // The hand lands with the stroke: a palm on the bridge, or a thumb on the neck.
+    let lands: f32 = match plan.touch { .PalmMute => 0.050, .Dead => 0.075, .Slap => 0.060, _ => 0.014 }
+    s.knock_body(lands * p.noise * v * (match b.kind { .Acoustic => PUSHES, .Ukulele => 6.0, _ => 1.0 }), if b.kind == .Acoustic { 0.0062 } else { 0.0045 })
+    if b.kind == .Acoustic {
+        // A stroke shoves the whole bridge, and every string that nobody holds murmurs along for seconds.
+        for other in 0..STRINGS {
+            if h.fingers[other].fret < 0 && keys[other] != ABSENT { s.knock(other, WAKES * p.noise * v * (if plan.is_strum { 0.4 } else { 1.0 }) * (1.0 + 0.6 * h.luck.next())) }
+        }
+    }
+    if b.kind.is_hollow() { s.snap_on(SNAP * (if b.kind == .Ukulele { 0.25 } else { 1.0 }) * p.noise * v * nail * nail) }
+    if b.kind.is_hollow() { s.brush_over(SKIN * (if b.kind == .Ukulele { 0.35 } else { 1.0 }) * p.noise * v * (0.35 + 0.65 * nail)) }
     if s.is_double {
         // The pick gets to the twin a moment later, or first on its way up.
         s.strike(i + STRINGS, Attack { hold: a.hold + 0.0011 * h.rate, force: a.force * 0.85, place: s.frames_at(i + STRINGS, where_), ..a })
     }
     h.fingers[i] = f
-    io.mark([i.to_f32(), plan.fret.to_f32(), v, if plan.is_up { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0, 0.0])
+    io.mark([i.to_f32(), plan.fret.to_f32(), v, if is_up { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0, 0.0])
 }
 /// How a dead string is damped, and how one that is let go of.
-priv const DEAD: f32 = 1.9
+priv const DEAD: f32 = 0.85
 priv const RELEASED: f32 = 1.05
+/// How loud a pick is on the strings of a wooden guitar, against their own sound.
+priv const SKIN: f32 = 0.12
+priv const SNAP: f32 = 0.60
+/// How hard a stroke pushes a large top, and what the strings beside it get of that.
+priv const PUSHES: f32 = 130.0
+priv const WAKES: f32 = 0.035
 priv fn palm(mute: f32) -> f32 { 0.22 + 0.72 * mute }
 
 /// Once every frame.
@@ -500,11 +726,23 @@ pub fn Hands.next(mut h: Hands, mut s: Strings, keys: [i32; 6], b: Build, p: Par
 }
 /// Once every [[TICK]] frames: slides, bends, vibrato, and what is damped.
 pub fn Hands.tick(mut h: Hands, mut s: Strings, keys: [i32; 6], p: Params) {
-    h.vibrato = (h.vibrato + 5.4 * TICK.to_f32() / h.rate).fract()
+    // Hands swing three to six times a second, and no swing is quite like the one before it.
+    let was = h.vibrato
+    let uneven = 0.4 + 0.6 * p.human
+    h.vibrato = (was + 5.1 * (1.0 + 0.16 * uneven * h.astray) * TICK.to_f32() / h.rate).fract()
+    if h.vibrato < was { h.strays = h.luck.next() }
+    h.astray += (h.strays - h.astray) * (TICK.to_f32() / (h.rate * 0.12)).min(1.0)
     // A finger can only push a string sharp.
-    let sway = 0.5 - 0.5 * dsp.sine(h.vibrato + 0.25)
+    let sway = (0.5 - 0.5 * dsp.sine(h.vibrato + 0.25)) * (1.0 - 0.18 * uneven * h.astray)
     let holds = p.ring || h.pedal
+    // Nobody keeps the other strings of a wooden guitar quiet. They ring along, and that's half of its warmth.
+    let is_open = p.guitar.kind().is_hollow()
+    // Until the hand comes to rest on them, two seconds after the last note.
+    h.rests = if h.holds() { 0.0 } else { h.rests + TICK.to_f32() }
+    let free: f32 = if h.rests > h.rate * 2.0 { 0.40 } else { 0.06 }
     let soft = 1.0 - (-TICK.to_f32() / (h.rate * 0.005)).exp()
+    // A string on a box of wood goes on for a moment after the hand has let it go.
+    let released: f32 = if is_open { 0.55 } else { RELEASED }
     for i in 0..STRINGS {
         let f = h.fingers[i]
         if f.frames > 0.0 {
@@ -515,17 +753,32 @@ pub fn Hands.tick(mut h: Hands, mut s: Strings, keys: [i32; 6], p: Params) {
             if fret != f.fret {
                 f.fret = fret
                 s.press(i, h.hz(i, f, keys))
-                s.knock(i, 0.035)
+                s.knock(i, 0.02)
+                s.click(i, 0.09 * p.frets * (1.0 + 0.4 * h.luck.next()))
             }
             if f.way >= 1.0 { f.frames = 0.0 }
         }
-        let is_held = f.is_down || holds || f.age < h.rate * 0.04
-        let goal: f32 = if f.fret < 0 { if holds { 0.0 } else { 0.45 } } else if f.touch == .Dead { DEAD } else if !is_held { RELEASED } else if f.touch == .PalmMute { palm(p.mute) } else { 0.0 }
+        // Notes that follow each other closely are one grip: the hand only strikes again.
+        f.loose = if f.is_down { 0.0 } else { f.loose + TICK.to_f32() }
+        // On wood the finger leaves altogether once the note is over, and the string is open again and rings along with the others.
+        if is_open && f.fret >= 0 && f.plan is .None && !holds && f.loose > h.rate * 0.25 {
+            if f.fret > 0 { f.fret = 0; f.bent = 0.0; s.press(i, h.hz(i, f, keys)) }
+            f.fret = -1
+            f.aim = -1
+        }
+        let is_held = f.is_down || holds || f.age < h.rate * 0.04 || f.loose < h.rate * 0.015
+        let goal: f32 = if f.fret < 0 { if holds { 0.0 } else if is_open { free } else { 0.45 } } else if f.touch == .Dead { DEAD } else if !is_held { if f.touch == .PalmMute { released + 0.8 } else { released } } else if f.touch == .PalmMute { f.palm * (0.8 + 0.2 * (f.age / (h.rate * 0.045)).min(1.0)) } else { 0.0 }
         // The finger comes off with a little noise of its own.
-        if goal == RELEASED && f.damp < 0.05 && f.fret > 0 && p.noise > 0.0 { s.knock(i, 0.02 * p.noise * (1.0 + h.luck.next())) }
+        if !is_held && goal >= released && f.damp < 0.05 && f.fret > 0 {
+            if is_open { s.brush_over(SKIN * 0.7 * p.noise) }
+            if p.noise > 0.0 { s.knock(i, 0.02 * p.noise * (1.0 + h.luck.next())) }
+            // On its way up the string buzzes against its fret for a moment, and flesh stops it at a place of its own.
+            if p.frets > 0.0 { s.click(i, (if is_open { 0.004f32 } else { 0.022 }) * p.frets * (1.0 + 0.5 * h.luck.next())) }
+            s.touch(i, (s.halfway(h.hz(i, f, keys)) * (0.80 + 0.06 * h.luck.next())).to_u64(), 0.10, 0.05)
+        }
         f.damp += (goal - f.damp) * soft
         if (f.damp - goal).abs() < 0.01 { f.damp = goal }
-        s.damp(i, f.damp)
+        s.damp(i, f.damp, f.touch == .PalmMute && is_held)
         // Close to an amp, the strings that nobody plays have to be kept from it.
         s.hears[i] = f.fret >= 0 && (f.is_down || h.pedal)
         if f.fret >= 0 {

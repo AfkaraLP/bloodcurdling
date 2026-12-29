@@ -1,0 +1,1316 @@
+/// The window as a graphics card paints it: lacquer, bone, chrome and tolex under the lights of a small club, all of it used for years.
+/// Without a card there's `scene.blood`. What stays the same comes first, so that the card keeps a picture of it.
+namespace catgut
+
+/// Something cut along a smooth line through `count` points: the body of a guitar with what's behind it, or the plastic that keeps the
+/// pick off the wood. For each pixel the nearest place on that line is worked out exactly, which gives the depth and the way the edge
+/// faces, so that it can be rounded over and lacquered like a real one.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn cross2(a: vec2f, b: vec2f) -> f32 { return a.x * b.y - a.y * b.x; }
+// From p to the nearest place on a bend from a to c that leans towards b.
+fn bend(p: vec2f, a0: vec2f, b0: vec2f, c0: vec2f) -> vec2f {
+    let a = b0 - a0; let b = a0 - 2.0 * b0 + c0; let c = a * 2.0; let d = a0 - p;
+    let bb = dot(b, b);
+    if (bb < 0.6) { let e = c0 - a0; return d + e * clamp(-dot(d, e) / max(dot(e, e), 0.001), 0.0, 1.0); }
+    let kk = 1.0 / bb; let kx = kk * dot(a, b); let ky = kk * (2.0 * dot(a, a) + dot(d, b)) / 3.0; let kz = kk * dot(d, a);
+    let m = ky - kx * kx; let q = kx * (2.0 * kx * kx - 3.0 * ky) + kz;
+    let h = q * q + 4.0 * m * m * m;
+    if (h >= 0.0) {
+        let x = (vec2f(sqrt(h), -sqrt(h)) - q) * 0.5;
+        let uv = sign(x) * pow(abs(x), vec2f(1.0 / 3.0));
+        let t = clamp(uv.x + uv.y - kx, 0.0, 1.0);
+        return d + (c + b * t) * t;
+    }
+    let z = sqrt(-m);
+    let v = acos(clamp(q / (m * z * 2.0), -1.0, 1.0)) / 3.0;
+    let w = vec2f(cos(v), sin(v) * 1.7320508);
+    let t = clamp(vec2f(w.x + w.x, -w.y - w.x) * z - kx, vec2f(0.0), vec2f(1.0));
+    let e = d + (c + b * t.x) * t.x; let f = d + (c + b * t.y) * t.y;
+    return select(f, e, dot(e, e) < dot(f, f));
+}
+fn point(i: i32) -> vec2f { return vec2f(xs(i), ys(i)); }
+// How deep inside, and the way to the edge.
+fn cut(p: vec2f) -> vec3f {
+    let n = i32(params.count);
+    var best = vec2f(9999.0); var inside = false;
+    for (var i = 0; i < n; i++) {
+        let k = point(i); let next = point((i + 1) % n);
+        var a = k; var b = (k + next) * 0.5; var c = next;
+        if (params.straight < 0.5) { a = (point((i + n - 1) % n) + k) * 0.5; b = k; c = (k + next) * 0.5; }
+        let o = bend(p, a, b, c);
+        if (dot(o, o) < dot(best, best)) { best = o; }
+        if ((a.y > p.y) != (c.y > p.y) && p.x < c.x + (p.y - c.y) / (a.y - c.y) * (a.x - c.x)) { inside = !inside; }
+        let det = cross2(b - a, c - a);
+        if (abs(det) > 0.01) {
+            let u = cross2(p - a, c - a) / det; let v = cross2(b - a, p - a) / det;
+            let s = u * 0.5 + v;
+            if (u > 0.0 && s * s < v) { inside = !inside; }
+        }
+    }
+    let l = max(length(best), 0.0001);
+    return vec3f(select(-l, l, inside), best / l * select(-1.0, 1.0, inside));
+}
+fn behind(p: vec2f) -> vec3f {
+    // A club, far out of focus: haze, and the lamps over its bar.
+    let q = (p - vec2f(420.0, 120.0)) / vec2f(620.0, 210.0);
+    let haze = 0.5 + 0.5 * gnoise(p * vec2f(0.006, 0.010) + 3.0) + 0.3 * gnoise(p * 0.017);
+    var c = vec3f(0.105, 0.016, 0.018) * exp(-dot(q, q) * 1.1) * haze + vec3f(0.010, 0.006, 0.008);
+    for (var i = 0; i < 11; i++) {
+        let h = hash32(vec2f(f32(i), 5.0));
+        let at = vec2f(30.0 + 1110.0 * h.x, 128.0 + 180.0 * h.y);
+        let r = 9.0 + 15.0 * fract(h.z * 7.0);
+        let d = length(p - at);
+        let disc = smoothstep(r, r - 2.6, d) * (0.62 + 0.55 * smoothstep(r * 0.55, r, d));
+        c += mix(vec3f(0.62, 0.20, 0.06), vec3f(0.55, 0.05, 0.05), fract(h.y * 9.0)) * disc * (0.05 + 0.13 * fract(h.x * 13.0));
+    }
+    return c;
+}
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = px / frame.dpr + params.corner;
+    let far = select(vec2f(10.0, 15.0), vec2f(1.8, 2.9), params.plastic > 0.5);
+    let under = cut(p - far).x;
+    let s = cut(p);
+    let d = s.x;
+    let on = clamp(d * frame.dpr + 0.5, 0.0, 1.0);
+    var c = vec3f(0.0);
+    if (params.plastic > 1.5) {
+        // A headstock: bare maple, or black lacquer over something else.
+        let shadow = 0.70 * smoothstep(-9.0, 3.0, under);
+        if (d > -1.0) {
+            let w = timber(p * vec2f(1.0, 1.2) + 60.0, 0.3);
+            let dark = step(luma(paint_of(params.inner)), 0.08);
+            var base = paint_of(params.inner) * mix(0.62 + 0.62 * w.x, 1.0, dark);
+            if (params.bound > 0.5) { base = mix(paint_of(params.rim) * (1.0 - 0.3 * stains(p)), base, smoothstep(2.4, 2.8, d)); }
+            let knock = gnoise(p * 0.2) + 0.6 * gnoise(p * 0.8);
+            base = mix(base, vec3f(0.36, 0.21, 0.10), smoothstep(0.0, 0.08, knock - 1.0 + 0.6 * smoothstep(4.0, 0.0, d)) * params.age);
+            let n = normalize(vec3f(s.yz * 0.9 * smoothstep(4.0, 0.0, d) + rubbed(p * 0.02) * 0.06 + vec2f(0.10, (p.y - 180.0) * 0.003), 1.0));
+            c = coated(lit(n, base, 0.0, 0.5, 1.0), n, 0.06 + 0.2 * prints(p) + 0.12 * scratches(p), 0.35 + 0.6 * params.gloss) + vec3f(0.9, 0.85, 0.78) * params.age * 0.016 * dusty(p);
+        }
+        let all = on + shadow * (1.0 - on);
+        return vec4f(seen(c) * on / max(all, 0.001), all);
+    }
+    if (params.plastic > 0.5) {
+        let shadow = 0.75 * smoothstep(-3.0, 1.5, under);
+        if (d > -1.0) {
+            // Three layers, cut at a slant.
+            let ply = smoothstep(0.75, 1.05, d) * smoothstep(2.0, 1.7, d);
+            var base = mix(paint_of(params.inner), paint_of(params.rim), ply);
+            let is_light = step(0.3, luma(base));
+            base *= mix(vec3f(1.0), vec3f(0.86, 0.72, 0.48), (0.30 + 0.55 * stains(p * 0.5 + 90.0)) * step(0.3, luma(paint_of(params.inner))));
+            let n = normalize(vec3f(s.yz * 0.95 * smoothstep(2.9, 1.9, d) + rubbed(p * 0.03) * 0.05 + (p - vec2f(860.0, 190.0)) * vec2f(0.0002, 0.0005), 1.0));
+            // Picks have dulled it where they pass, and dirt has gathered along its edge.
+            let played = exp(-pow((p.x - 805.0) / 60.0, 2.0) - pow((p.y - 122.0) / 34.0, 2.0)) + 0.5 * exp(-pow((p.x - 800.0) / 70.0, 2.0) - pow((p.y - 240.0) / 22.0, 2.0));
+            let dull = clamp(0.8 * played + 0.35 * scratches(p * 1.2) + 0.25 * prints(p), 0.0, 1.0);
+            base *= 1.0 - 0.30 * smoothstep(0.5, 0.95, stains(p * 1.3)) * smoothstep(26.0, 2.0, d) - 0.12 * played * vnoise(p * vec2f(0.5, 2.0));
+            c = coated(lit(n, base, 0.0, 0.5, 1.0), n, 0.09 + 0.42 * dull, 1.0);
+            c += vec3f(0.10, 0.095, 0.09) * scratches(p * 0.9 + 30.0) * (0.35 + played);
+        }
+        let all = on + shadow * (1.0 - on);
+        return vec4f(seen(c) * on / max(all, 0.001), all);
+    }
+    c = behind(p) * (1.0 - 0.88 * smoothstep(-20.0, 9.0, under));
+    if (d > -1.0) {
+        let w = timber(p * vec2f(0.9, 1.15), 0.4);
+        let fibre = gnoise(p * vec2f(0.05, 2.6));
+        // Curly maple: its fibres go up and down, so stripes of it catch the light in turn.
+        let wave = sin(p.x * 0.27 + p.y * 0.03 + 2.6 * gnoise(p * vec2f(0.02, 0.014)) + 1.2 * gnoise(p * vec2f(0.06, 0.03)));
+        let t = clamp(d / params.burst, 0.0, 1.0);
+        let tone = clamp(t * (2.0 - t) * 1.08 - 0.04, 0.0, 1.0);
+        var wood = mix(paint_of(params.outer), paint_of(params.inner), tone);
+        // Spruce instead: narrow years, one beside the other, and silk across them.
+        let years = smoothstep(0.35, 0.95, 0.5 + 0.5 * sin(p.y * 2.05 + 1.5 * gnoise(p * vec2f(0.004, 0.035)) + p.x * 0.004));
+        wood = mix(wood, wood * (1.42 - 0.34 * years + 0.10 * gnoise(p * vec2f(0.22, 0.02))), step(params.flame, -0.5));
+        wood *= 0.72 + 0.50 * mix(w.x, 0.5, step(params.flame, -0.5)) + 0.10 * fibre + max(params.flame, 0.0) * (0.42 * wave + 0.20 * wave * wave) * (0.3 + 0.7 * tone);
+        wood *= (1.0 + 0.10 * gnoise(p * 0.013)) * 0.66;
+        wood = max(mix(vec3f(luma(wood)), wood, 1.16), vec3f(0.0));
+        if (params.bound > 0.5) { wood = mix(paint_of(params.rim) * mix(vec3f(1.0), vec3f(0.80, 0.62, 0.38), 0.5 * stains(p)), wood, smoothstep(4.6, 5.2, d)) * (1.0 - 0.6 * smoothstep(0.7, 0.0, abs(d - 5.1))); }
+        // Rounded over at the edge, and carved a little everywhere else.
+        let e = clamp(1.0 - d / 15.0, 0.0, 1.0);
+        var n = normalize(vec3f(s.yz * (1.25 * e * e + 0.03 * smoothstep(60.0, 10.0, d)) + rubbed(p * 0.012) * 0.045 + (p - vec2f(900.0, 180.0)) * vec2f(0.00022, 0.00060), 1.0));
+        // Old lacquer: checked by the cold, rubbed by an arm, knocked at the edge.
+        var check = 0.0;
+        for (var i = 0; i < 2; i++) {
+            let k = f32(i);
+            let u = p.x / (31.0 + 22.0 * k) + 0.10 * gnoise(vec2f(p.y * 0.035, k * 9.0)) + 0.03 * gnoise(vec2f(p.y * 0.21, k * 5.0));
+            let h = hash32(vec2f(floor(u), k + 2.0));
+            let reach = smoothstep(0.0, 14.0, 26.0 + 44.0 * h.y - abs(p.y - 90.0 - 190.0 * h.z));
+            check = max(check, smoothstep(0.013, 0.002, abs(fract(u) - 0.5 - 0.3 * (h.x - 0.5))) * reach);
+        }
+        let knock = gnoise(p * 0.10 + 3.0) + 0.6 * gnoise(p * 0.37) + 0.35 * gnoise(p * 1.3);
+        let arm = exp(-pow((p.x - 985.0) / 70.0, 2.0) - pow((p.y - 318.0) / 24.0, 2.0));
+        let chip = smoothstep(0.0, 0.07, knock - 1.10 + 0.55 * params.age * smoothstep(12.0, 0.0, d) + 0.62 * params.age * arm);
+        let bare = vec3f(0.42, 0.25, 0.12) * (0.60 + 0.6 * w.x + 0.14 * fibre) * (1.0 - 0.35 * stains(p * 1.7));
+        wood = mix(wood, bare, chip);
+        // The step down from the lacquer to the wood catches the light too.
+        n = normalize(n + vec3f(rubbed(p * 0.37) * 0.5 * chip * (1.0 - chip) * 4.0, 0.0));
+        let strong = (0.35 + 0.65 * params.gloss) * (1.0 - 0.92 * chip);
+        c = coated(lit(n, wood, 0.0, 0.5, 1.0), n, 0.02 + 0.30 * (1.0 - params.gloss) + 0.14 * prints(p) + 0.10 * scratches(p) + 0.3 * arm, strong);
+        c = c * (1.0 - 0.34 * params.age * params.gloss * check * (1.0 - chip));
+        // The window of light that lies over any lacquered guitar.
+        let glare = smoothstep(0.62, 1.0, 1.0 - abs((p.x * 0.55 + p.y - 640.0 + 12.0 * sin(p.x * 0.013)) / 92.0));
+        c += vec3f(1.0, 0.90, 0.78) * params.gloss * glare * (0.050 + 0.03 * fibre) * (1.0 - chip) * smoothstep(6.0, 22.0, d);
+        c += vec3f(0.9, 0.85, 0.78) * params.age * (0.014 * scratches(p) + 0.018 * dusty(p) + 0.010 * prints(p)) * params.gloss;
+        c = mix(behind(p) * 0.12, c, on);
+    }
+    // Light falls off towards the ends of the stage.
+    return vec4f(seen(c) * (0.80 + 0.20 * smoothstep(0.0, 60.0, p.y - 44.0)) + (hash12(px) - 0.5) / 170.0, 1.0);
+}")
+pub struct Cutout { inner: panel.Color, outer: panel.Color, rim: panel.Color, corner: panel.Point, count: f32, straight: f32, plastic: f32, burst: f32, flame: f32, gloss: f32, bound: f32, age: f32, xs: [f32; 32], ys: [f32; 32] }
+
+/// The neck with its nut, frets and inlays, and its shadow. `kind` is what the inlays are: dots, coffins, trapezoids or drops.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn fret_at(n: f32) -> f32 { return params.nut + params.long * (1.0 - exp2(-n / 12.0)); }
+fn gap(x: f32) -> f32 { return params.near + (params.far - params.near) * (x - params.nut) / params.long; }
+fn halfway(x: f32) -> f32 { return (params.count - 1.0) * 0.5 * gap(x) + 4.2 + 2.2 * (x - params.nut) / params.long; }
+fn is_marked(n: f32) -> bool { return n == 3.0 || n == 5.0 || n == 7.0 || n == 9.0 || n == 12.0 || n == 15.0 || n == 17.0 || n == 19.0 || n == 21.0 || n == 24.0; }
+fn inlay(p: vec2f, n: f32) -> f32 {
+    let a = fret_at(n - 1.0); let b = fret_at(n);
+    // As large as the neck allows.
+    let k_ = clamp(halfway(p.x) / 46.0, 0.55, 1.0);
+    return inlaid((p - vec2f((a + b) * 0.5, 180.0)) / k_, n, (b - a) / k_, 46.0) * k_;
+}
+fn inlaid(q: vec2f, n: f32, wide: f32, half: f32) -> f32 {
+    let twice = n == 12.0 || n == 24.0;
+    if (params.kind < 0.5) { return select(length(q), length(vec2f(q.x, abs(q.y) - 20.0)), twice) - 5.0; }
+    if (params.kind < 1.5) {
+        let k = select(q, vec2f(q.x, abs(q.y) - 21.0), twice);
+        let w = select(3.6 + 2.6 * (k.x + 10.0) / 6.0, 6.2 - 2.6 * (k.x + 4.0) / 14.0, k.x > -4.0);
+        return max(abs(k.y) - w, abs(k.x) - 10.0);
+    }
+    if (params.kind < 2.5) { let w = wide * 0.34; return max(abs(q.y) - half * (0.545 - 0.075 * q.x / w), abs(q.x) - w); }
+    let r = select(5.8, 7.8, twice);
+    let t = clamp((q.x + r * 2.2) / (r * 2.2 + 3.0), 0.0, 1.0);
+    return min(length(q - vec2f(3.0, 0.0)) - r, max(abs(q.y) - r * t * t, max(-q.x - r * 2.2, q.x - 2.0)));
+}
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = px / frame.dpr + vec2f(params.nut - 14.0, 84.0);
+    let y = p.y - 180.0;
+    let half = halfway(p.x);
+    let off = min(min(half - abs(y), params.end - p.x), p.x - params.nut + 7.0);
+    let on = clamp(off * frame.dpr + 0.5, 0.0, 1.0);
+    let low = min(min(half - abs(y - 8.0), params.end + 5.0 - p.x), p.x - params.nut + 7.0);
+    let shadow = 0.78 * smoothstep(-11.0, 5.0, low);
+    if (on <= 0.0) { return vec4f(0.012, 0.004, 0.004, shadow); }
+    let board = paint_of(params.board);
+    var c = vec3f(0.0);
+    let most = (params.count - 1.0) * 0.5;
+    let odd = fract(most);
+    if (p.x < params.nut + 1.0) {
+        let u = (p.x - params.nut + 3.0) / 4.0;
+        let k = clamp(round(y / params.near - odd) + odd, -most, most);
+        let slot = smoothstep(1.7, 0.8, abs(y - k * params.near));
+        let n = normalize(vec3f(u * u * u * 1.2 - 0.05, sign(y) * smoothstep(3.0, 0.0, off), 1.0));
+        c = coated(lit(n, vec3f(0.72, 0.62, 0.44) * (1.0 - 0.3 * stains(p * 3.0)), 0.0, 0.5, 1.0), n, 0.18, 1.0) * (1.0 - 0.75 * slot);
+    } else {
+        let at = -12.0 * log2(max(params.nut + params.long - p.x, 1.0) / params.long);
+        let cell = ceil(at);
+        // Arched from one side to the other.
+        var n = vec3f(rubbed(p * vec2f(0.03, 0.4)) * 0.03 + vec2f(0.0, y / half * 0.30 + sign(y) * 0.8 * smoothstep(2.2, 0.0, off)), 1.0);
+        let grain = timber(p * vec2f(1.0, 1.5) + 200.0, 0.15);
+        let pore = gnoise(p * vec2f(0.12, 3.1)) + 0.5 * gnoise(p * vec2f(0.3, 6.0));
+        var base = board * (0.66 + 0.52 * grain.x + mix(0.10, 0.34, params.dark) * pore);
+        // Between the frets that are played the most, fingers have gone through the lacquer, or dried the wood.
+        let mid = (p.x - (fret_at(cell - 1.0) + fret_at(cell)) * 0.5) / max(fret_at(cell) - fret_at(cell - 1.0), 1.0);
+        let spacing = gap(p.x);
+        let lane = 0.5 + 0.5 * cos((y / spacing - odd) * 6.2832);
+        let often = exp(-pow((cell - 6.0) / 5.5, 2.0)) * params.age;
+        let worn = clamp(often * smoothstep(0.55, 0.95, 0.75 * lane * exp(-mid * mid * 6.0) + 0.62 * stains(p * vec2f(0.9, 1.4) + 30.0)), 0.0, 1.0);
+        base = mix(base, mix(vec3f(0.23, 0.19, 0.145), board * 1.7 + 0.012, params.dark) * (0.8 + 0.3 * pore), worn * 0.75);
+        if (is_marked(cell) && cell <= params.frets) {
+            let e = inlay(p, cell);
+            let m = clamp(0.5 - e * frame.dpr, 0.0, 1.0);
+            let shell = gnoise(p * 0.12) + 0.5 * gnoise(p * 0.4 + 9.0);
+            var stone = paint_of(params.shell);
+            if (params.kind > 1.5) { stone = select(stone * (vec3f(0.80) + 0.36 * cos(vec3f(0.0, 2.1, 4.2) + shell * 5.0 + p.x * 0.05)), stone * (0.8 + 0.5 * shell), params.kind > 2.5); }
+            base = mix(base, stone * (1.0 - 0.35 * stains(p * 2.0)), m);
+            base *= 1.0 - 0.6 * smoothstep(0.7, 0.1, abs(e));
+        }
+        if (params.dark > 0.5) { base = mix(paint_of(params.rim) * mix(vec3f(0.9), vec3f(0.62, 0.45, 0.25), stains(p * 1.4)), base, smoothstep(2.2, 2.6, off)); }
+        // Frets: half round, flattened under the strings, with dirt along both sides.
+        let i = clamp(round(at), 1.0, params.frets);
+        let u = p.x - fret_at(i);
+        let k = clamp(round(y / spacing - odd) + odd, -most, most);
+        let under_string = smoothstep(2.4, 0.8, abs(y - k * spacing));
+        base *= 1.0 - 0.55 * smoothstep(5.0, 1.4, abs(u) + 1.2 * gnoise(p * vec2f(0.4, 0.7))) - 0.35 * smoothstep(5.5, 1.5, u) * step(0.0, u);
+        n = normalize(n);
+        c = lit(n, base, 0.0, 0.6, 1.0);
+        c = coated(c, n, mix(0.10, 0.42, params.dark) + 0.4 * worn + 0.12 * prints(p), mix(0.85, 0.45, params.dark) * (1.0 - 0.7 * worn));
+        let wire = clamp((1.40 - abs(u)) * frame.dpr + 0.5, 0.0, 1.0) * smoothstep(0.3, 1.4, off);
+        if (wire > 0.0) {
+            let round_ = clamp(u / 1.40, -1.0, 1.0);
+            let m = normalize(vec3f(round_ * mix(1.5, 0.7, under_string * params.age), y / half * 0.30 + sign(y) * 1.6 * smoothstep(3.4, 0.4, off), 1.0));
+            var k2 = lit(m, mix(vec3f(0.74, 0.72, 0.67), vec3f(0.42, 0.34, 0.23), smoothstep(0.5, 0.95, stains(p * 2.4)) * params.age), 1.0, 0.16 + 0.25 * under_string, 1.0);
+            k2 = k2 * 0.7 + vec3f(0.62, 0.60, 0.56) * (0.42 - 0.30 * round_) + vec3f(1.0, 0.92, 0.80) * 0.75 * smoothstep(0.55, 0.05, abs(round_ + 0.30)) * (0.70 + 0.30 * vnoise(vec2f(i * 9.0, y * 0.4)));
+            c = mix(c, k2, wire);
+        }
+        // The end of it stands over the body.
+        c *= 0.55 + 0.45 * smoothstep(params.nut + 1.0, params.nut + 6.0, p.x);
+    }
+    c += vec3f(0.9, 0.85, 0.78) * params.age * 0.016 * dusty(p);
+    let all = on + shadow * (1.0 - on);
+    return vec4f(seen(c) * on / max(all, 0.001) + (hash12(px) - 0.5) / 180.0, all);
+}")
+pub struct Neck { board: panel.Color, rim: panel.Color, shell: panel.Color, nut: f32, long: f32, near: f32, far: f32, count: f32, end: f32, frets: f32, dark: f32, kind: f32, age: f32 }
+
+/// A pickup, upright or slanted. `kind`: 0 is plastic with six magnets, 1 a cover of steel, 2 two coils under a steel cover in a ring, 3 the
+/// same under black plastic, 4 steel with slots, 5 two short halves beside each other, each under half of the strings. It's described for
+/// strings 17.2 points apart, and `scale` is how much smaller it is.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let dpr = frame.dpr * params.scale;
+    let size = frame.resolution / dpr;
+    var q = px / dpr - size * 0.5;
+    let there = vec2f(frame.seed * 1160.0, frame.pad0 * 780.0);
+    q.x += params.lean * q.y / 56.0;
+    let tall = params.count * 8.6 + 7.4;
+    let most = (params.count - 1.0) * 0.5; let odd = fract(most);
+    let row = q.y;
+    let is_split = params.kind > 4.5;
+    if (is_split) { q = vec2f(q.x + sign(q.y) * 13.0, abs(q.y) - tall * 0.5); }
+    let is_wide = params.kind > 1.5 && params.kind < 3.5;
+    let half = select(vec2f(12.2, select(tall, tall * 0.5 - 0.6, is_split)), vec2f(24.0, tall - 2.0), is_wide);
+    let outer = select(half, half + 6.0, is_wide);
+    let round_ = select(10.0, 5.0, is_wide);
+    let shadow = 0.80 * smoothstep(5.0, -4.0, sd_round_box(q - vec2f(2.6, 4.2), outer, round_));
+    var c = vec3f(0.0);
+    var on = 0.0;
+    if (is_wide) {
+        let r = facing(q, outer, 4.5, 2.2);
+        on = clamp(0.5 - r.w * dpr, 0.0, 1.0);
+        let base = paint_of(params.ring) * (1.0 - 0.35 * smoothstep(0.5, 0.95, stains(there * 1.6)) * step(0.2, luma(paint_of(params.ring))));
+        c = coated(lit(r.xyz, base, 0.0, 0.5, 1.0), r.xyz, 0.12 + 0.15 * scratches(there), 1.0);
+        c *= 0.30 + 0.70 * smoothstep(0.0, 2.2, sd_round_box(q, half, 3.0));
+        let s = abs(q) - vec2f(27.0, tall + 1.0);
+        let l = length(s);
+        c = mix(c, lit(normalize(vec3f(s * 0.3, 1.0)), vec3f(0.55), 1.0, 0.25, 1.0) * (0.3 + 0.7 * smoothstep(0.3, 0.6, abs(s.x - s.y))), clamp((1.9 - l) * dpr + 0.5, 0.0, 1.0));
+    }
+    let f = facing(q, half, select(10.0, 3.5, is_wide), select(4.2, 2.6, is_wide));
+    let body = clamp(0.5 - f.w * dpr, 0.0, 1.0);
+    if (body > 0.0) {
+        var n = normalize(vec3f(f.xy + q * vec2f(0.010, 0.0022) + rubbed(there * 0.045) * 0.05, f.z));
+        var base = paint_of(params.cover);
+        var k = vec3f(0.0);
+        let is_steel = (params.kind > 0.5 && params.kind < 2.5) || (params.kind > 3.5 && !is_split);
+        if (is_steel) {
+            // Nickel goes cloudy where hands rest, and pits.
+            let cloud = smoothstep(0.35, 0.95, stains(there * 0.9 + 11.0));
+            let pit = smoothstep(0.52, 0.62, gnoise(there * 0.9) + 0.4 * gnoise(there * 2.4)) * smoothstep(0.35, 0.7, vnoise(there * 0.07));
+            k = lit(n, base * mix(vec3f(1.0), vec3f(0.74, 0.66, 0.54), cloud), 1.0, 0.07 + 0.22 * cloud + 0.10 * scratches(there * 1.3), 1.0) * (1.0 - 0.6 * pit) + base * vec3f(1.0, 0.93, 0.84) * 0.42 * max(dot(n, vec3f(-0.445, -0.585, 0.678)), 0.0);
+        } else {
+            base *= mix(vec3f(1.0), vec3f(0.80, 0.64, 0.40), step(0.3, luma(base)) * (0.25 + 0.5 * stains(there + 60.0)));
+            k = coated(lit(n, base, 0.0, 0.5, 1.0), n, 0.10 + 0.25 * scratches(there * 1.4) + 0.2 * prints(there), 1.0);
+            k += vec3f(0.05) * scratches(there * 1.2) * step(luma(base), 0.3);
+        }
+        if (params.kind > 3.5 && !is_split) {
+            let g = abs(fract((q.y + 48.0) / 8.7 + 0.5) - 0.5) * 8.7;
+            let slot = smoothstep(1.7, 1.2, g) * smoothstep(9.0, 8.4, abs(q.x)) * step(abs(q.y), 52.0);
+            k *= 1.0 - 0.95 * slot;
+            k += vec3f(0.4) * smoothstep(0.45, 0.0, abs(g - 1.75)) * smoothstep(9.0, 8.4, abs(q.x)) * step(abs(q.y), 52.0) * step(0.0, fract((q.y + 48.0) / 8.7 + 0.5) - 0.5);
+        }
+        if (params.kind < 0.5 || is_split || (params.kind > 1.5 && params.kind < 2.5)) {
+            let i = clamp(round(row / params.wide - odd) + odd, -most, most);
+            // A bass has two magnets to each string.
+            var o = vec2f(q.x - params.pole, row - i * params.wide);
+            if (params.count < 5.5 && params.kind != 2.0) { o.y = abs(o.y) - 3.9; }
+            let r = length(o);
+            let big = select(3.1, 3.7, params.kind < 0.5);
+            k *= 1.0 - 0.55 * smoothstep(big + 1.9, big, length(o - vec2f(0.4, 0.7)));
+            let turn = 1.0 + i * 1.9;
+            var m = lit(normalize(vec3f(o * select(0.20, 0.10, params.kind < 0.5) + o / max(r, 0.01) * 0.9 * smoothstep(big - 1.0, big, r), 1.0)), mix(vec3f(0.62, 0.61, 0.60), vec3f(0.33, 0.19, 0.10), smoothstep(0.45, 0.95, stains(there * 2.6 + 5.0))), 1.0, 0.22, 1.0);
+            if (params.kind > 1.0) { m *= 0.15 + 0.85 * smoothstep(0.35, 0.65, abs(o.x * cos(turn) + o.y * sin(turn))); }
+            k = mix(k, m, clamp((big - r) * dpr + 0.5, 0.0, 1.0));
+        }
+        if (params.kind > 2.5 && params.kind < 3.5) { k *= 1.0 - 0.6 * smoothstep(0.8, 0.0, abs(q.x)); }
+        c = mix(c, k, body);
+        on = max(on, body);
+    }
+    c += vec3f(0.9, 0.85, 0.78) * 0.020 * dusty(there * 1.1);
+    let all = on + shadow * (1.0 - on);
+    return vec4f(seen(c) * on / max(all, 0.001), all);
+}")
+pub struct Magnet { cover: panel.Color, ring: panel.Color, kind: f32, lean: f32, wide: f32, pole: f32, count: f32, scale: f32 }
+
+/// The bridge, traced over its heights as the inside of a piano is. `kind`: 0 is a small plate with six saddles, 1 a large one, and 2 a bar
+/// of saddles on two posts with a tailpiece behind it. It's described around 884 for strings 17.2 points apart, and drawn at `scale`.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn slab(q: vec2f, half: vec2f, r: f32, tall: f32, soft: f32) -> f32 { let d = -sd_round_box(q, half, r); return select(0.0, tall - soft * pow(clamp(1.0 - d / soft, 0.0, 1.0), 2.5), d > 0.0); }
+fn what(p: vec2f) -> vec2f {
+    let most = (params.count - 1.0) * 0.5; let odd = fract(most);
+    let end = params.count * 8.6 + 8.4;
+    let i = clamp(round((p.y - 180.0) / 17.2 - odd) + odd, -most, most);
+    let y = p.y - 180.0 - i * 17.2;
+    var h = 0.0; var m = 0.0;
+    if (params.kind > 1.5) {
+        let post = min(length(vec2f(p.x - 884.0, abs(p.y - 180.0) - end)), length(vec2f(p.x - 936.0, abs(p.y - 180.0) - end)));
+        if (post < 9.0) { h = 6.5 - 1.6 * pow(post / 9.0, 4.0); m = 3.0; if (abs(abs(p.y - 180.0) - end) < 1.0) { h -= 2.2; } }
+        let a = slab(p - vec2f(884.0, 180.0), vec2f(7.2, end + 4.0), 6.8, 11.0, 6.0);
+        if (a > h) { h = a; m = 1.0; }
+        let b = slab(p - vec2f(937.0, 180.0), vec2f(9.0, end + 4.0), 8.4, 12.0, 8.0);
+        if (b > h) { h = b; m = 1.0; }
+        let s = slab(vec2f(p.x - 884.0, y), vec2f(4.9, 5.6), 0.8, 14.5 - 0.42 * abs(p.x - 883.0), 0.9);
+        if (s > h) { h = s; m = 2.0; }
+        if (m > 1.5 && m < 2.5) { h -= 2.0 * smoothstep(1.7, 0.8, abs(y)); }
+        if (abs(p.x - 937.0) < 9.0 && abs(y) < 2.0) { h -= 3.4 * smoothstep(2.0, 1.3, abs(y)) * smoothstep(934.0, 930.0, p.x); }
+        return vec2f(h, m);
+    }
+    let q = p - select(vec2f(906.0, 180.0), vec2f(870.0, 180.0), params.kind > 0.5);
+    let half = select(vec2f(31.0, end), vec2f(78.0, end + 6.0), params.kind > 0.5);
+    h = slab(q, half, 3.5, 3.4, 1.4);
+    if (h > 0.0) { m = 1.0; }
+    if (params.kind > 0.5) {
+        let d = -sd_round_box(q, half, 3.5);
+        if (d > 0.0 && d < 3.2) { h = max(h, 7.5 * smoothstep(0.0, 1.0, d) * smoothstep(3.2, 2.2, d) + 1.5); }
+        let l = length(abs(q) - vec2f(70.0, end - 2.0));
+        if (l < 3.4) { h = 4.8 - 0.10 * l * l - 1.6 * step(abs(q.x - q.y - sign(q.x) * 70.0 + sign(q.y) * (end - 2.0)), 0.8); m = 3.0; }
+    }
+    let rod = abs(y);
+    if (p.x > 896.0 && p.x < 926.0 && rod < 1.5) { let t = 5.6 + 1.5 * sqrt(max(1.0 - rod * rod / 2.25, 0.0)) + 0.25 * sin(p.x * 6.0); if (t > h) { h = t; m = 3.0; } }
+    if (p.x > 924.0 && p.x < 929.0 && rod < 3.2) { h = 8.0; m = 3.0; }
+    let s = slab(vec2f(p.x - 890.0, y), vec2f(11.4, 7.0), 1.2, 10.5, 1.6);
+    if (s > h) { h = s; m = 2.0; }
+    if (m > 1.5 && m < 2.5) {
+        let hole = min(length(vec2f(p.x - 895.0, y + 3.9)), length(vec2f(p.x - 895.0, y - 3.9)));
+        h -= 4.0 * smoothstep(1.7, 1.2, hole);
+        h -= 1.3 * smoothstep(1.5, 0.7, rod) * smoothstep(889.0, 886.0, p.x);
+    }
+    return vec2f(h, m);
+}
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = px / (frame.dpr * params.scale) + vec2f(780.0, 95.0);
+    let at = what(p); let z = at.x; let m = at.y;
+    let e = 0.30;
+    let slope = vec2f(what(p - vec2f(e, 0.0)).x - what(p + vec2f(e, 0.0)).x, what(p - vec2f(0.0, e)).x - what(p + vec2f(0.0, e)).x) / (2.0 * e);
+    let turn = ign(px);
+    var sun = 1.0; var s = 0.6 + 0.4 * turn;
+    for (var i = 0; i < 18; i++) { sun = min(sun, 0.5 + (z + 0.15 + s * 0.92 - what(p + vec2f(-0.605, -0.796) * s).x) / (0.30 * s + 0.35)); s = s * 1.16 + 0.35; if (sun < 0.0 || z + s * 0.92 > 15.0) { break; } }
+    sun = smoothstep(0.0, 1.0, sun);
+    var sky = 0.0;
+    for (var i = 0; i < 8; i++) {
+        let a = (f32(i) + turn) * 0.7854; let dir = vec2f(cos(a), sin(a));
+        var high = 0.0; var u = 1.0;
+        for (var k = 0; k < 4; k++) { let r = what(p + dir * u).x - z - 0.1; high = max(high, r / sqrt(u * u + r * r)); u *= 2.1; }
+        sky += 1.0 - high * high;
+    }
+    sky = pow(sky / 8.0, 1.4);
+    if (m < 0.5) { return vec4f(0.012, 0.006, 0.005, clamp(1.0 - (0.34 + 0.66 * sun) * mix(0.35, 1.0, sky), 0.0, 0.92)); }
+    let old = smoothstep(0.35, 0.92, stains(p * 1.1 + 7.0) + 0.40 * (1.0 - sky));
+    let pit = smoothstep(0.50, 0.62, gnoise(p * 0.8) + 0.4 * gnoise(p * 2.1)) * smoothstep(0.3, 0.7, vnoise(p * 0.06 + 4.0));
+    var base = paint_of(params.metal) * select(1.0, 0.86, m > 2.5);
+    base = mix(base, base * vec3f(0.52, 0.42, 0.30), old * params.age);
+    base = mix(base, vec3f(0.25, 0.105, 0.045), clamp(params.age * (0.8 * pit + 0.7 * step(2.5, m) * smoothstep(0.5, 0.9, stains(p * 2.7))), 0.0, 1.0));
+    let n = normalize(vec3f(clamp(slope, vec2f(-3.0), vec2f(3.0)) + rubbed(p * 0.05) * 0.05 + (p - vec2f(880.0, 180.0)) * vec2f(0.0012, 0.0014), 1.0));
+    let free = mix(sky, 1.0, 0.10) * (0.34 + 0.66 * sun);
+    var c = lit(n, base, 1.0, 0.10 + 0.30 * old * params.age + 0.12 * scratches(p * 1.3) + 0.12 * prints(p), 1.0) * free;
+    // Whatever is brushed or scuffed shows the lamp from any side.
+    c += base * vec3f(1.0, 0.92, 0.82) * 0.95 * max(dot(n, vec3f(-0.445, -0.585, 0.678)), 0.0) * sun * (0.75 + 0.5 * old);
+    c = mix(c, vec3f(0.17, 0.15, 0.13) * free, 0.35 * params.age * dusty(p * 1.2) * smoothstep(0.9, 0.4, sky));
+    return vec4f(seen(c) + (hash12(px) - 0.5) / 180.0, 1.0);
+}")
+pub struct Bridge { metal: panel.Color, kind: f32, age: f32, count: f32, scale: f32 }
+
+/// The shadow of a string on what is below it.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(0.02, 0.008, 0.004, params.strong * (1.0 - smoothstep(0.0, 1.0, abs(uv.y - 0.5) * 2.0)) * smoothstep(0.0, 0.01, uv.x) * smoothstep(1.0, 0.99, uv.x)); }")
+pub struct Shadow { strong: f32 }
+
+/// A string, of plain steel, wound with nickel or of nylon. One that swings is as dense where it is as the time it spends there.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = px / frame.dpr;
+    let size = frame.resolution / frame.dpr;
+    let y = p.y - size.y * 0.5;
+    let half = params.thick * 0.5;
+    let far = params.swing * 4.0 * uv.x * (1.0 - uv.x);
+    let soft = 0.5 / frame.dpr;
+    let t = clamp(y / (half + far), -1.0, 1.0) * 0.94;
+    let at = vec2f((p.x + params.begins) * 0.05, params.seed * 3.7);
+    let old = params.age * smoothstep(0.40, 0.90, 0.62 * vnoise(at) + 0.36 * vnoise(at * 4.3) + 0.14 * vnoise(vec2f(p.x * 1.1, params.seed)));
+    var base = mix(vec3f(0.66, 0.66, 0.68), vec3f(0.30, 0.17, 0.09), old * 0.8);
+    var ridge = 0.0;
+    let is_wound = step(0.5, params.kind) * step(params.kind, 1.5);
+    if (is_wound > 0.5) {
+        base = mix(vec3f(0.62, 0.57, 0.50), vec3f(0.22, 0.15, 0.10), old * 0.85);
+        ridge = sin((p.x + params.begins - y * 0.35) * 5.2) * smoothstep(1.0, 2.0, frame.dpr);
+        base *= 0.86 + 0.34 * ridge;
+    }
+    // Nylon is clear, and lets some of the light through to its other side.
+    if (params.kind > 1.5) { base = vec3f(0.50, 0.47, 0.42) + 0.22 * smoothstep(0.1, 0.8, t); }
+    let c = thread(params.way, t, base, 0.10 + 0.14 * is_wound + 0.4 * old, 1.0) * select(1.0, 0.75, params.kind > 1.5) + base * vec3f(1.0, 0.92, 0.82) * 0.30 * smoothstep(0.55, 0.0, abs(t + 0.34)) * (1.0 + 0.5 * ridge);
+    let still = clamp((half - abs(y)) / soft * 0.5 + 0.5, 0.0, 1.0);
+    let inside = max(far * far - y * y, 0.0);
+    let stay = clamp((half + 0.35) / (sqrt(inside) + half + 0.12) * 0.9, 0.0, 1.0) * clamp((far + half - abs(y)) / soft * 0.5 + 0.5, 0.0, 1.0);
+    let on = mix(still, stay * 0.85, smoothstep(0.05, 0.4, far));
+    return vec4f(seen(c * (1.0 + 0.7 * smoothstep(0.1, 1.6, far))), on);
+}")
+pub struct Cord { way: panel.Point, thick: f32, kind: f32, swing: f32, age: f32, seed: f32, begins: f32 }
+
+/// A pick of celluloid, thin where it's soft.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn pick(p: vec2f) -> f32 {
+    // A triangle with sides that bulge, its corner at the top.
+    let q = vec2f(abs(p.x), p.y);
+    let side = length(q - vec2f(-19.5, 21.5)) - 33.0;
+    let base = length(q - vec2f(0.0, -4.0)) - 36.0;
+    let k = 3.4;
+    let h = clamp(0.5 + 0.5 * (side - base) / k, 0.0, 1.0);
+    return mix(base, side, h) + k * h * (1.0 - h);
+}
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = px / frame.dpr - vec2f(24.0, 8.0);
+    let d = pick(p);
+    let on = clamp(0.5 - d * frame.dpr, 0.0, 1.0);
+    let shadow = 0.62 * smoothstep(5.0, -4.0, pick(p - vec2f(4.0, 8.0)));
+    let g = normalize(vec2f(pick(p + vec2f(0.2, 0.0)) - pick(p - vec2f(0.2, 0.0)), pick(p + vec2f(0.0, 0.2)) - pick(p - vec2f(0.0, 0.2))) + 0.0001);
+    let n = normalize(vec3f(g * 0.95 * smoothstep(-2.4, 0.0, d) + vec2f(0.012 * p.x, 0.010 * (p.y - 16.0) - 0.06), 1.0));
+    let marble = 0.5 + 0.8 * gnoise(p * 0.10 + 2.0) + 0.4 * gnoise(p * 0.27);
+    let base = paint_of(params.tint) * mix(0.22, 0.95, clamp(marble, 0.0, 1.0));
+    let rubbed_ = smoothstep(9.0, 0.0, p.y);
+    var c = coated(lit(n, base, 0.0, 0.4, 1.0) + base * 0.10 * smoothstep(-6.0, 0.0, d), n, 0.05 + 0.35 * rubbed_ + 0.12 * prints(p * 1.5 + 21.0) + 0.1 * scratches(p * 1.8), 1.0);
+    c += vec3f(1.0, 0.85, 0.6) * params.held * 0.6 * smoothstep(-1.6, -0.2, d);
+    let all = on + shadow * (1.0 - on);
+    return vec4f(seen(c) * on / max(all, 0.001), all);
+}")
+pub struct Pick { tint: panel.Color, held: f32 }
+
+/// A bead of red glass with a light in it: where a finger is. `hot` from having been struck.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = (px - frame.resolution * 0.5) / frame.dpr;
+    let r = length(p);
+    let big = params.big;
+    let on = clamp((big - r) * frame.dpr + 0.5, 0.0, 1.0);
+    let q = p / big;
+    let n = normalize(vec3f(q * 0.95, sqrt(max(1.0 - min(dot(q, q), 1.0), 0.03))));
+    let tint = paint_of(params.tint);
+    let inner = tint * (0.30 + 1.1 * params.hot) + (tint + 0.05) * (0.6 + 2.4 * params.hot) * exp(-dot(q - vec2f(0.18, 0.28), q - vec2f(0.18, 0.28)) * 2.2);
+    let c = coated(inner, n, 0.42, 0.6) + vec3f(1.0, 0.95, 0.9) * 0.55 * smoothstep(0.17, 0.05, length((q - vec2f(-0.30, -0.70)) * vec2f(0.55, 1.0)));
+    let shadow = 0.6 * smoothstep(big + 2.9, big - 1.6, length(p - vec2f(1.4, 2.6)));
+    let halo = exp(-max(r - big, 0.0) * 0.17) * (0.22 + 0.55 * params.hot) * smoothstep(24.0, 14.0, r);
+    let all = on + max(shadow, halo) * (1.0 - on);
+    let around = mix(vec3f(0.0), seen(tint * 2.6), halo / max(halo + shadow, 0.001));
+    return vec4f(mix(around, seen(c), on / max(all, 0.001)), all);
+}")
+pub struct Bead { tint: panel.Color, hot: f32, big: f32 }
+
+/// What tunes a string: a post with the end of the string around it, and a button on a shaft that comes out on the `side`. `below` is
+/// the part that the headstock covers. `kind`: 0 is nickel, 1 the large ones of a bass, 2 buttons of bone.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let there = vec2f(frame.seed * 1160.0, frame.pad0 * 780.0);
+    var p = (px - frame.resolution * 0.5) / frame.dpr;
+    p.y *= params.side;
+    let metal = paint_of(params.metal);
+    let cloud = smoothstep(0.35, 0.95, stains(there * 1.5 + 3.0));
+    let turn = vec2f(1.0, params.side);
+    if (params.below > 0.5) {
+        // The button and its shaft.
+        let half = select(vec2f(5.6, 4.6), vec2f(8.6, 5.6), params.kind > 0.5 && params.kind < 1.5);
+        let q = p - vec2f(0.0, params.far);
+        let pinch = 1.0 - 0.18 * smoothstep(0.0, -half.y, q.y);
+        let f = facing(vec2f(q.x / pinch, q.y), half, 3.2, 2.8);
+        var on = clamp(0.5 - f.w * frame.dpr, 0.0, 1.0);
+        let stem = clamp((1.9 - abs(p.x)) * frame.dpr + 0.5, 0.0, 1.0) * step(0.0, p.y) * step(p.y, params.far);
+        let round_ = clamp(p.x / 1.9, -1.0, 1.0);
+        var c = lit(normalize(vec3f(round_, 0.0, 0.5)), metal, 1.0, 0.2, 1.0) * 0.8;
+        var n = normalize(vec3f(f.xy * turn + vec2f(q.x * 0.03, 0.0), f.z));
+        var k = lit(n, metal * mix(vec3f(1.0), vec3f(0.72, 0.60, 0.44), cloud), 1.0, 0.12 + 0.3 * cloud, 1.0) + metal * 0.45 * max(dot(n, vec3f(-0.445, -0.585, 0.678)), 0.0);
+        if (params.kind > 1.5) { k = coated(lit(n, vec3f(0.70, 0.60, 0.42) * (1.0 - 0.3 * cloud), 0.0, 0.5, 1.0), n, 0.15, 1.0); }
+        c = mix(c, k, on);
+        on = max(on, stem);
+        let shadow = 0.6 * smoothstep(5.0, -3.0, sd_round_box(q - vec2f(2.5, 4.0 * params.side), half, 3.2));
+        let all = on + shadow * (1.0 - on);
+        return vec4f(seen(c) * on / max(all, 0.001), all);
+    }
+    let big = select(5.4, 7.2, params.kind > 0.5 && params.kind < 1.5);
+    let r = length(p);
+    let away = p * turn / max(r, 0.01);
+    // A bushing, the string in three turns, and the end of the post with its slot.
+    var n = normalize(vec3f(away * smoothstep(big - 1.6, big, r), 1.0));
+    var c = lit(n, metal * mix(vec3f(1.0), vec3f(0.72, 0.60, 0.44), cloud), 1.0, 0.2, 1.0) * (0.35 + 0.65 * smoothstep(big * 0.66, big * 0.86, r));
+    let coil = big * 0.70;
+    if (r < coil) { let u = fract(r / (coil * 0.30)) * 2.0 - 1.0; n = normalize(vec3f(away * u, 0.8)); c = lit(n, vec3f(0.60, 0.58, 0.55), 1.0, 0.25, 1.0); }
+    if (r < coil * 0.62) { n = normalize(vec3f(away * smoothstep(coil * 0.36, coil * 0.62, r) * 1.2, 1.0)); c = (lit(n, metal, 1.0, 0.16, 1.0) + metal * 0.3) * (0.15 + 0.85 * smoothstep(0.35, 0.7, abs(p.y))); }
+    let on = clamp((big - r) * frame.dpr + 0.5, 0.0, 1.0);
+    let shadow = 0.7 * smoothstep(big + 4.0, big - 2.0, length(p * turn - vec2f(1.6, 2.8)));
+    let all = on + shadow * (1.0 - on);
+    return vec4f(seen(c) * on / max(all, 0.001), all);
+}")
+pub struct Tuner { metal: panel.Color, side: f32, far: f32, kind: f32, below: f32 }
+
+/// The hole of an acoustic guitar with its rosette, the label deep inside and the light that falls on it.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = (px - frame.resolution * 0.5) / frame.dpr;
+    let r = length(p) / params.radius;
+    let on = clamp((1.27 - r) * params.radius * frame.dpr + 0.5, 0.0, 1.0);
+    let there = p + 300.0;
+    var c = vec3f(0.0);
+    if (r < 1.0) {
+        // The back is far below, so the lamp only reaches one side of it.
+        let deep = p - vec2f(7.0, 10.0);
+        let w = timber((p + 40.0) * vec2f(0.8, 1.0), 0.3);
+        let light = smoothstep(1.02, 0.55, length(p - vec2f(0.34, 0.46) * params.radius) / params.radius);
+        c = vec3f(0.115, 0.055, 0.026) * (0.5 + 0.8 * w.x) * (0.10 + 0.90 * light);
+        let l = sd_round_box(deep, vec2f(0.44, 0.30) * params.radius, 1.0);
+        let ink = step(0.55, vnoise(deep * vec2f(1.1, 0.4))) * step(abs(fract(deep.y * 0.22) - 0.5), 0.13) * step(l, -3.0);
+        c = mix(c, vec3f(0.46, 0.37, 0.23) * (1.0 - 0.5 * stains(there)) * (1.0 - 0.75 * ink) * (0.16 + 0.84 * light), smoothstep(0.4, -0.4, l));
+        // The edge of the top, cut through.
+        let rim = smoothstep(0.945, 0.965, r);
+        let way = dot(p / max(length(p), 0.01), vec2f(0.605, 0.796));
+        c = mix(c, vec3f(0.62, 0.42, 0.22) * (0.10 + 0.75 * smoothstep(-0.2, 1.0, way)), rim);
+        c *= 0.35 + 0.65 * smoothstep(1.0, 0.86, r + 0.10 * (1.0 - way));
+    } else {
+        let u = (r - 1.0) / 0.27;
+        let a = atan2(p.y, p.x);
+        let lines = step(0.5, fract(u * 7.0));
+        var base = mix(vec3f(0.018, 0.013, 0.011), vec3f(0.62, 0.52, 0.36), lines);
+        if (u > 0.36 && u < 0.72) {
+            // Pieces of shell, each with its own colour.
+            let cell = floor(a * 11.0); let h = hash32(vec2f(cell, 3.0));
+            let shell = gnoise(p * 0.35 + h.xy * 9.0);
+            base = (vec3f(0.42) + 0.30 * cos(vec3f(0.0, 2.1, 4.2) + h.x * 6.0 + shell * 4.0)) * vec3f(0.75, 0.95, 0.92);
+            base *= 1.0 - 0.8 * smoothstep(0.06, 0.0, abs(fract(a * 11.0) - 0.5) - 0.44);
+            if (params.plain > 0.5) { base = mix(vec3f(0.10, 0.040, 0.018), vec3f(0.55, 0.40, 0.22), step(0.5, fract(a * 22.0 + u * 2.0))); }
+        }
+        let n = normalize(vec3f(rubbed(there * 0.05) * 0.05, 1.0));
+        c = coated(lit(n, base * (1.0 - 0.25 * stains(there * 1.4)), 0.0, 0.5, 1.0), n, 0.10 + 0.2 * prints(there), 0.9) * (0.75 + 0.25 * smoothstep(0.0, 0.1, u));
+    }
+    return vec4f(seen(c), on);
+}")
+pub struct Hole { radius: f32, plain: f32 }
+
+/// The bridge of an acoustic guitar: rosewood with a strip of bone, and pins that hold the strings, or knots on a ukulele.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shape(q: vec2f) -> f32 {
+    // Its ends are lower and narrower than the middle.
+    let end = smoothstep(params.tall - 16.0, params.tall, abs(q.y));
+    return sd_round_box(q - vec2f(3.5, 0.0), vec2f(13.5 - 3.5 * end, params.tall), 4.5);
+}
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let q = (px - frame.resolution * 0.5) / frame.dpr;
+    let there = vec2f(frame.seed * 1160.0, frame.pad0 * 780.0);
+    let d = shape(q);
+    let on = clamp(0.5 - d * frame.dpr, 0.0, 1.0);
+    let shadow = 0.75 * smoothstep(5.0, -5.0, shape(q - vec2f(2.6, 4.0)));
+    let most = (params.count - 1.0) * 0.5; let odd = fract(most);
+    let i = clamp(round(q.y / params.gap - odd) + odd, -most, most);
+    let y = q.y - i * params.gap;
+    let g = vec2f(shape(q + vec2f(0.3, 0.0)) - shape(q - vec2f(0.3, 0.0)), shape(q + vec2f(0.0, 0.3)) - shape(q - vec2f(0.0, 0.3))) / 0.6;
+    let w = timber(vec2f(there.y, there.x) * vec2f(1.2, 1.6) + 20.0, 0.2);
+    let pore = gnoise(there * vec2f(3.0, 0.16));
+    var n = normalize(vec3f(g * smoothstep(-5.0, 0.0, d) * 1.1 + rubbed(there * 0.06) * 0.05 + vec2f(0.0, q.y * 0.002), 1.0));
+    var base = vec3f(0.090, 0.040, 0.022) * (0.55 + 0.9 * w.x + 0.35 * pore);
+    let long = params.tall - 11.0;
+    let lean = 0.018 * q.y * (1.0 - params.tied);
+    let bone = sd_round_box(q - vec2f(lean, 0.0), vec2f(1.7, long), 1.2);
+    base *= 0.30 + 0.70 * smoothstep(0.0, 3.0, sd_round_box(q - vec2f(lean + 1.4, 1.4), vec2f(1.7, long), 1.2));
+    var c = coated(lit(n, base, 0.0, 0.55, 1.0), n, 0.38, 0.45);
+    if (bone < 0.5) {
+        let u = clamp((q.x - lean) / 1.7, -1.0, 1.0);
+        n = normalize(vec3f(u * 1.1, 0.0, 1.0));
+        let k = coated(lit(n, vec3f(0.74, 0.65, 0.47) * (1.0 - 0.3 * stains(there * 3.0)), 0.0, 0.5, 1.0), n, 0.16, 1.0) * (1.0 - 0.45 * smoothstep(1.6, 0.6, abs(y)));
+        c = mix(c, k, clamp(0.5 - bone * frame.dpr, 0.0, 1.0));
+    }
+    let o = vec2f(q.x - 10.0, y);
+    let r = length(o);
+    if (params.tied < 0.5) {
+        c *= 0.35 + 0.65 * smoothstep(2.4, 4.6, length(o - vec2f(0.8, 1.2)));
+        n = normalize(vec3f(o * 0.30, 1.0));
+        var pin = coated(lit(n, vec3f(0.72, 0.63, 0.46), 0.0, 0.5, 1.0), n, 0.12, 1.0);
+        pin = mix(pin, vec3f(0.02), smoothstep(1.15, 0.85, r));
+        c = mix(c, pin, clamp((3.0 - r) * frame.dpr + 0.5, 0.0, 1.0));
+    } else {
+        // Nylon, once around the bar and under itself.
+        let a = abs(y) - 1.2; let knot = max(abs(q.x - 9.0) - 4.6, abs(a) - 0.95);
+        c *= 0.45 + 0.55 * smoothstep(-0.5, 2.6, max(abs(q.x - 9.8) - 4.6, abs(y - 1.0) - 1.8));
+        n = normalize(vec3f(0.0, clamp(a, -1.0, 1.0) * 0.9 * sign(y), 0.6));
+        c = mix(c, lit(n, vec3f(0.52, 0.49, 0.43), 0.0, 0.3, 1.0), clamp(0.5 - knot * frame.dpr, 0.0, 1.0));
+    }
+    c += vec3f(0.9, 0.85, 0.78) * 0.022 * dusty(there * 1.2);
+    let all = on + shadow * (1.0 - on);
+    return vec4f(seen(c) * on / max(all, 0.001), all);
+}")
+pub struct Glued { gap: f32, count: f32, tall: f32, tied: f32 }
+
+/// A knob of moulded plastic with a line for a pointer, `lit_` with an arc of light around it that says how far it's turned.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = (px - frame.resolution * 0.5) / (frame.dpr * params.size);
+    let soft = 1.0 / (frame.dpr * params.size);
+    let r = length(p);
+    let dir = p / max(r, 0.001);
+    let turn = atan2(p.x, -p.y) / TAU;
+    let reach = 0.40;
+    let to = reach * (params.value * 2.0 - 1.0);
+    let there = vec2f(frame.seed * 1160.0, frame.pad0 * 780.0);
+    let q = rot2(p, -to * TAU);
+    let mine = q * params.size + 40.0 * floor((there - p * params.size) / 40.0);
+    var c = vec3f(0.0); var on = 0.0; var halo = 0.0;
+    let fire = paint_of(params.glow);
+    if (params.arc > 0.5) {
+        let g = abs(r - 1.32);
+        let within = smoothstep(reach + 0.012, reach + 0.004, abs(turn));
+        let groove = clamp((0.062 - g) / soft + 0.5, 0.0, 1.0) * within;
+        let lamp = within * smoothstep(to + 0.004, to - 0.004, turn) * step(0.001, params.value);
+        c = vec3f(0.004) + fire * lamp * 0.85 * smoothstep(0.075, 0.0, g);
+        on = groove; halo = lamp * exp(-g * 9.0) * 0.40 * (1.0 - groove);
+    }
+    let shadow = 0.82 * smoothstep(1.42, 0.70, length(p - vec2f(0.17, 0.30)));
+    // Twelve flutes, so that it turns visibly.
+    let flute = cos((turn - to) * TAU * 14.0);
+    let edge = 1.0 - 0.035 * (0.5 - 0.5 * flute);
+    let body = clamp((edge - r) / soft + 0.5, 0.0, 1.0);
+    if (body > 0.0) {
+        let base0 = paint_of(params.body);
+        let is_light = smoothstep(0.15, 0.4, luma(base0));
+        let dirt = smoothstep(0.40, 0.95, stains(mine * 2.0) + 0.30 * smoothstep(0.10, 0.0, abs(r - 0.79)));
+        var base = base0 * mix(vec3f(1.0), mix(vec3f(0.8), vec3f(0.58, 0.44, 0.28), is_light), dirt);
+        var n = vec3f(0.0, 0.0, 1.0);
+        var open = 1.0;
+        if (r > 0.79) {
+            let t = (r - 0.79) / 0.21;
+            n = normalize(vec3f(dir * (0.9 + 1.2 * t) + vec2f(-dir.y, dir.x) * sin((turn - to) * TAU * 14.0) * 0.9, 0.9));
+            open = (0.72 + 0.28 * flute) * mix(1.0, 0.55, t);
+        } else {
+            // Its top is a little hollow, with a rounded edge.
+            n = normalize(vec3f(dir * (1.0 * smoothstep(0.66, 0.79, r) - 0.26 * r * smoothstep(0.70, 0.60, r)) + rubbed(mine * 0.3) * 0.02, 1.0));
+        }
+        var k = coated(lit(n, base, 0.0, 0.5, open), n, 0.13 + 0.22 * dirt + 0.18 * scratches(mine * 1.5), 1.0) * mix(1.0, open, 0.6);
+        let mark = sd_round_box(vec2f(q.x, q.y + 0.60), vec2f(0.055, 0.32), 0.03);
+        let gone = smoothstep(0.30, 0.42, gnoise(mine * 0.8 + 3.0) + 0.35 * gnoise(mine * 2.1));
+        let ink = clamp(-mark / soft + 0.5, 0.0, 1.0) * (1.0 - 0.7 * gone);
+        k = mix(k, lit(n, paint_of(params.line), 0.0, 0.5, 1.0) * mix(1.0, 0.7, dirt), ink);
+        k *= 1.0 + 0.30 * params.held;
+        k += vec3f(0.05, 0.048, 0.044) * dusty(mine * 1.3) * (1.0 - is_light) * 0.7;
+        c = mix(c, k, body);
+        on = max(on, body);
+    }
+    let all = on + max(shadow, halo) * (1.0 - on);
+    let around = mix(vec3f(0.0), seen(fire * 1.6), halo / max(halo + shadow, 0.001));
+    return vec4f(mix(around, seen(c), on / max(all, 0.001)), all);
+}")
+pub struct Dial { body: panel.Color, line: panel.Color, glow: panel.Color, size: f32, value: f32, held: f32, arc: f32 }
+
+/// The five-way switch: its plate, the slot, and the lever at `value` from 0 to 1.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = px / frame.dpr - vec2f(42.0, 34.0);
+    let there = vec2f(frame.seed * 1160.0, frame.pad0 * 780.0);
+    let f = facing(p, vec2f(34.0, 7.0), 7.0, 1.6);
+    var on = clamp(0.5 - f.w * frame.dpr, 0.0, 1.0);
+    let old = smoothstep(0.4, 0.95, stains(there * 1.4 + 3.0));
+    let metal = paint_of(params.metal) * mix(vec3f(1.0), vec3f(0.55, 0.44, 0.32), old);
+    var c = lit(normalize(f.xyz + vec3f(p.x * 0.005, p.y * 0.02, 0.0)), metal, 1.0, 0.12 + 0.25 * old, 1.0);
+    let slot = sd_round_box(p, vec2f(25.0, 2.1), 2.1);
+    c = mix(c, vec3f(0.004) + vec3f(0.05) * smoothstep(0.0, 2.0, p.y), clamp(0.5 - slot * frame.dpr, 0.0, 1.0));
+    let l = vec2f(abs(p.x) - 29.5, p.y); let r = length(l);
+    c = mix(c, lit(normalize(vec3f(l * 0.3, 1.0)), metal, 1.0, 0.2, 1.0) * (0.2 + 0.8 * smoothstep(0.3, 0.6, abs(l.x + l.y * 0.6))), clamp((2.2 - r) * frame.dpr + 0.5, 0.0, 1.0));
+    let shadow0 = 0.7 * smoothstep(4.0, -2.0, sd_round_box(p - vec2f(1.4, 2.4), vec2f(34.0, 7.0), 7.0));
+    // The lever stands up from it, towards whoever looks.
+    let x = -21.0 + 42.0 * params.value;
+    let q = p - vec2f(x, 0.0);
+    let s = smoothstep(4.5, -1.5, sd_round_box(q - vec2f(5.0, 0.0), vec2f(4.4, 8.0), 4.0)) * 0.6;
+    c *= 1.0 - s;
+    let stem = sd_round_box(q - vec2f(0.0, -4.5), vec2f(1.7, 5.0), 0.8);
+    let a = clamp(0.5 - stem * frame.dpr, 0.0, 1.0);
+    c = mix(c, lit(normalize(vec3f(q.x * 0.6, 0.0, 1.0)), vec3f(0.6), 1.0, 0.2, 1.0), a);
+    let t = facing(q - vec2f(0.0, -14.5), vec2f(5.0, 8.0), 4.4, 4.2);
+    let b = clamp(0.5 - t.w * frame.dpr, 0.0, 1.0);
+    let ivory = paint_of(params.tip) * (1.0 - 0.25 * smoothstep(0.4, 0.9, stains(q * 4.0)));
+    c = mix(c, coated(lit(t.xyz, ivory, 0.0, 0.5, 1.0), t.xyz, 0.10, 1.0), b);
+    on = max(on, max(a, b));
+    let shadow = max(shadow0, s * 0.8);
+    let all = on + shadow * (1.0 - on);
+    return vec4f(seen(c) * on / max(all, 0.001), all);
+}")
+pub struct Lever { metal: panel.Color, tip: panel.Color, value: f32 }
+
+/// The boards of the stage, and the black lacquer above it.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = px / frame.dpr;
+    if (params.top > 0.5) {
+        let n = normalize(vec3f((p.x - 580.0) * 0.0002, 1.2 * smoothstep(39.0, 44.0, p.y) - 0.9 * smoothstep(3.0, 0.0, p.y) + 0.10, 1.0));
+        var c = coated(lit(n, vec3f(0.010, 0.007, 0.008), 0.0, 0.5, 1.0), n, 0.06 + 0.12 * prints(p) + 0.1 * scratches(p), 1.0);
+        c += vec3f(1.0, 0.92, 0.8) * (0.012 * scratches(p) + 0.010 * dusty(p));
+        c = mix(c, lit(normalize(vec3f(0.0, (p.y - 43.2) * 1.4, 1.0)), vec3f(0.62, 0.05, 0.06) * (1.0 - 0.6 * stains(p * 2.0)), 1.0, 0.3, 1.0), smoothstep(42.2, 42.6, p.y));
+        return vec4f(seen(c), 1.0);
+    }
+    let q = p + vec2f(0.0, 320.0);
+    let row = floor(q.y / 46.0);
+    let along = q.x + 400.0 * hash11(row + 9.0);
+    let plank = floor(along / 390.0);
+    let gap = min(abs(fract(q.y / 46.0 + 0.5) - 0.5) * 46.0, abs(fract(along / 390.0 + 0.5) - 0.5) * 390.0);
+    let w = timber(vec2f(along * 1.1 + 50.0 * hash12(vec2f(row, plank)), q.y * 1.2 + row * 37.0), 0.35);
+    let tone = mix(vec3f(0.030, 0.014, 0.009), vec3f(0.160, 0.075, 0.040), clamp(w.x * (0.7 + 0.6 * hash12(vec2f(plank, row + 3.0))) + 0.3 * w.y, 0.0, 1.0));
+    // Black paint that has mostly been walked off, tape marks, and gaffer residue.
+    let paint = smoothstep(0.30, 0.62, stains(q * 0.6 + 40.0) + 0.25 * gnoise(vec2f(along * 0.03, q.y * 1.2)));
+    var base = mix(vec3f(0.014, 0.012, 0.012), tone, paint);
+    let n = normalize(vec3f(rubbed(q * vec2f(0.06, 0.5)) * 0.10, 1.0) + vec3f(0.0, sign(fract(q.y / 46.0 + 0.5) - 0.5) * -0.45 * smoothstep(1.6, 0.0, gap), 0.0));
+    let light = 0.25 + 0.95 * exp(-pow((q.x - 420.0) / 520.0, 2.0) - pow((q.y - 420.0) / 330.0, 2.0));
+    var c = coated(lit(n, base, 0.0, 0.6, 1.0), n, 0.34 + 0.2 * stains(q), 0.55) * smoothstep(0.0, 1.0, gap) * light;
+    c += vec3f(0.30, 0.25, 0.21) * (0.050 * scratches(q * 0.8) + 0.055 * dusty(q)) * light;
+    c *= 0.18 + 0.82 * smoothstep(0.0, 16.0, p.y);
+    return vec4f(seen(c) + (hash12(px) - 0.5) / 170.0, 1.0);
+}")
+pub struct Planks { top: f32 }
+
+/// A plate of blackened steel that controls are let into, held by four screws.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = px / frame.dpr;
+    let size = frame.resolution / frame.dpr;
+    let q = p - size * 0.5;
+    let half = size * 0.5 - 7.0;
+    let there = vec2f(frame.seed * 1160.0, frame.pad0 * 780.0);
+    let shadow = 0.8 * smoothstep(7.0, -4.0, sd_round_box(q - vec2f(2.0, 3.5), half, 7.0));
+    let f = facing(q, half, 7.0, 1.8);
+    let on = clamp(0.5 - f.w * frame.dpr, 0.0, 1.0);
+    let brushed = gnoise(vec2f(p.x * 0.035, p.y * 3.1)) * 0.6 + gnoise(vec2f(p.x * 0.11, p.y * 6.0)) * 0.4;
+    let n = normalize(vec3f(f.xy * 1.1, f.z) + vec3f(q.x * 0.00055, brushed * 0.045 + q.y * 0.0012, 0.0));
+    let far = length((uv - vec2f(0.12, 0.0)) * vec2f(1.0, 1.15));
+    var c = lit(n, vec3f(0.034, 0.029, 0.030), 0.5, 0.42, 1.0) * (0.30 + 0.95 * exp(-far * far * 2.3));
+    let knock = gnoise(there * 0.15) + 0.6 * gnoise(there * 0.55) + 0.35 * gnoise(there * 1.8);
+    let bare = smoothstep(0.0, 0.10, knock - 1.02 + 0.76 * smoothstep(-4.5, -0.2, f.w));
+    c = mix(c, lit(n, mix(vec3f(0.46, 0.44, 0.42), vec3f(0.26, 0.11, 0.05), smoothstep(0.4, 0.7, vnoise(there * 0.5))), 0.9, 0.5, 1.0) * 0.6, bare * 0.85);
+    c += vec3f(0.92, 0.84, 0.74) * (0.022 * scratches(there) + 0.012 * prints(there) + 0.020 * dusty(there)) * (0.30 + 0.95 * exp(-far * far * 1.6));
+    c *= 1.0 - 0.35 * smoothstep(0.5, 0.95, stains(there * 1.2));
+    let s = q - sign(q) * (half - 6.0);
+    let r = length(s);
+    let turn = hash12(floor(sign(q) + size)) * 3.0;
+    let slot = smoothstep(0.3, 0.6, abs(dot(s, vec2f(sin(turn), cos(turn)))));
+    let head = lit(normalize(vec3f(s * 0.28, 1.0)), mix(vec3f(0.62, 0.60, 0.57), vec3f(0.30, 0.15, 0.08), smoothstep(0.4, 0.8, stains(there * 3.0))), 1.0, 0.25, 1.0) * (0.15 + 0.85 * slot);
+    c = mix(c * (0.25 + 0.75 * smoothstep(2.6, 4.2, r)), head, clamp((2.7 - r) * frame.dpr + 0.5, 0.0, 1.0));
+    let all = on + shadow * (1.0 - on);
+    return vec4f(seen(c) * on / max(all, 0.001) + (hash12(px) - 0.5) / 200.0, all);
+}")
+pub struct Sheet { spare: f32 }
+
+/// The box of a pedal: cast metal under hammered enamel, with the switch to step on.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = px / frame.dpr;
+    let size = frame.resolution / frame.dpr;
+    let q = p - size * 0.5;
+    let half = size * 0.5 - 8.0;
+    let there = vec2f(frame.seed * 1160.0, frame.pad0 * 780.0);
+    let shadow = 0.88 * smoothstep(8.0, -5.0, sd_round_box(q - vec2f(2.6, 4.6), half, 9.0));
+    let f = facing(q, half, 9.0, 5.0);
+    let on = clamp(0.5 - f.w * frame.dpr, 0.0, 1.0);
+    // Enamel draws itself together into drops as it dries.
+    let dent = rubbed(there * 0.42) * 0.17 + rubbed(there * 0.95) * 0.05;
+    var n = normalize(vec3f(f.xy * 1.15 + dent + q * vec2f(0.0009, 0.0007), f.z));
+    let pool_ = gnoise(there * 0.42);
+    var base = paint_of(params.tint) * (0.92 + 0.32 * pool_);
+    let knock = gnoise(there * 0.12 + 7.0) + 0.6 * gnoise(there * 0.45) + 0.35 * gnoise(there * 1.6);
+    let kicked = exp(-dot((q - vec2f(0.0, half.y - 32.0)) / 27.0, (q - vec2f(0.0, half.y - 32.0)) / 27.0));
+    let chip = smoothstep(0.0, 0.06, knock - 1.06 + 0.62 * smoothstep(-8.0, -0.5, f.w) + 0.42 * kicked);
+    let zinc = mix(vec3f(0.44, 0.44, 0.45), vec3f(0.25, 0.115, 0.055), smoothstep(0.45, 0.75, vnoise(there * 0.4)));
+    var c = coated(lit(n, base, 0.35, 0.38, 1.0), n, 0.10 + 0.20 * prints(there) + 0.18 * scratches(there), 1.0);
+    c = mix(c, lit(normalize(n + vec3f(rubbed(there * 0.7) * 0.15, 0.0)), zinc, 0.85, 0.48, 1.0) * 0.75, chip);
+    c *= 1.0 - 0.36 * smoothstep(0.40, 1.0, stains(there * 0.8 + 12.0)) * (0.35 + 0.65 * smoothstep(-34.0, -4.0, f.w));
+    c += vec3f(0.9, 0.84, 0.75) * (0.018 * scratches(there) + 0.032 * dusty(there));
+    // Its screws.
+    let s = q - sign(q) * (half - 9.0); let l = length(s);
+    let turn = hash12(floor(sign(q) * 3.0 + size)) * 3.0;
+    let k = lit(normalize(vec3f(s * 0.24, 1.0)), mix(vec3f(0.62, 0.61, 0.60), vec3f(0.30, 0.15, 0.08), smoothstep(0.45, 0.8, stains(there * 3.0))), 1.0, 0.22, 1.0) * (0.12 + 0.88 * smoothstep(0.35, 0.65, min(abs(dot(s, vec2f(sin(turn), cos(turn)))), abs(dot(s, vec2f(cos(turn), -sin(turn)))) + step(1.8, l))));
+    c = mix(c * (0.35 + 0.65 * smoothstep(3.0, 5.0, l)), k, clamp((3.1 - l) * frame.dpr + 0.5, 0.0, 1.0));
+    // A nut, a washer, and the button that a boot has polished.
+    let o = q - vec2f(0.0, half.y - 32.0); let r = length(o);
+    c *= 1.0 - 0.80 * smoothstep(21.0, 13.0, length(o - vec2f(2.4, 4.6)));
+    let a = atan2(o.y, o.x) + 0.25;
+    let hex = r * cos(a - 1.0472 * round(a / 1.0472));
+    if (hex < 15.0) {
+        let g = 1.0472 * round(a / 1.0472) - 0.25;
+        let m = normalize(vec3f(vec2f(cos(g), sin(g)) * 0.9 * smoothstep(12.6, 14.6, hex) + o * 0.006, 1.0));
+        c = mix(c, lit(m, vec3f(0.52, 0.51, 0.50) * (1.0 - 0.45 * stains(there * 1.8)), 1.0, 0.24, 1.0) * (0.35 + 0.65 * smoothstep(11.6, 13.4, r)) + vec3f(0.40) * max(dot(m, vec3f(-0.445, -0.585, 0.678)), 0.0), clamp((14.4 - hex) * frame.dpr + 0.5, 0.0, 1.0));
+    }
+    if (r < 12.6) {
+        let t = r / 11.8;
+        let m = normalize(vec3f(o / max(r, 0.01) * (0.18 * t + 2.2 * smoothstep(0.78, 1.0, t)) + rubbed(o * 0.5 + there.x) * 0.02, 1.0));
+        let button = lit(m, vec3f(0.80, 0.79, 0.78), 1.0, 0.07 + 0.20 * scratches(o * 2.0 + 30.0) + 0.16 * smoothstep(0.4, 0.9, stains(o * 3.0 + there.x)), 1.0) * (1.0 - 0.35 * smoothstep(0.75, 1.0, t)) + vec3f(0.62, 0.60, 0.57) * (0.85 * max(dot(m, vec3f(-0.445, -0.585, 0.678)), 0.0)) + vec3f(0.9) * exp(-dot(o + vec2f(3.4, 4.2), o + vec2f(3.4, 4.2)) * 0.10);
+        c = mix(c, button, clamp((11.8 - r) * frame.dpr + 0.5, 0.0, 1.0));
+    }
+    c += vec3f(1.0, 0.75, 0.5) * params.near * 0.5 * smoothstep(1.4, 0.0, abs(r - 17.2));
+    let all = on + shadow * (1.0 - on);
+    return vec4f(seen(c) * on / max(all, 0.001), all);
+}")
+pub struct Stomp { tint: panel.Color, near: f32 }
+
+/// A light behind red glass in a ring of chrome.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = (px - frame.resolution * 0.5) / frame.dpr;
+    let r = length(p);
+    let dir = p / max(r, 0.01);
+    var c = lit(normalize(vec3f(dir * (r - 5.0) * 0.9, 1.0)), vec3f(0.72, 0.71, 0.70), 1.0, 0.12, 1.0);
+    let facet = cos(atan2(p.y, p.x) * 8.0) * 0.25;
+    let n = normalize(vec3f(p * 0.17 + dir * facet * smoothstep(1.0, 3.0, r), 1.0));
+    let glass = coated(vec3f(0.060, 0.002, 0.002) + vec3f(1.9, 0.10, 0.04) * params.on * (0.55 + 0.45 * exp(-r * r * 0.12) + facet * 0.6), n, 0.05, 1.0) + vec3f(0.8) * smoothstep(1.2, 0.3, length(p + vec2f(1.3, 1.5)));
+    c = mix(c, glass, clamp((4.1 - r) * frame.dpr + 0.5, 0.0, 1.0));
+    let on = clamp((5.8 - r) * frame.dpr + 0.5, 0.0, 1.0);
+    let shadow = 0.6 * smoothstep(8.6, 4.5, length(p - vec2f(0.8, 1.6)));
+    let halo = params.on * exp(-max(r - 5.8, 0.0) * 0.15) * 0.65 * smoothstep(26.0, 14.0, r);
+    let all = on + max(shadow, halo) * (1.0 - on);
+    return vec4f(mix(mix(vec3f(0.0), vec3f(1.0, 0.16, 0.08), halo / max(halo + shadow, 0.001)), seen(c), on / max(all, 0.001)), all);
+}")
+pub struct Jewel { on: f32 }
+
+/// A cable from one pedal to the next.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let y = (uv.y - 0.5) * 2.0 * 1.7;
+    let on = clamp((1.0 - abs(y)) * frame.resolution.y * 0.3 + 0.5, 0.0, 1.0);
+    let n = normalize(vec3f(0.0, y * 0.95, sqrt(max(1.0 - y * y, 0.05))));
+    let c = lit(n, vec3f(0.62, 0.61, 0.59), 1.0, 0.16, 1.0) * (0.7 + 0.3 * sin(uv.x * frame.resolution.x / frame.dpr * 3.0));
+    let shadow = 0.7 * smoothstep(1.7, 0.4, abs(y - 0.6));
+    let all = on + shadow * (1.0 - on);
+    return vec4f(seen(c) * on / max(all, 0.001), all);
+}")
+pub struct Cable { spare: f32 }
+
+/// A box in vinyl with corners of metal, and a frame of piping around where its cloth goes.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = px / frame.dpr;
+    let size = frame.resolution / frame.dpr;
+    let q = p - size * 0.5;
+    let half = size * 0.5 - 8.0;
+    let there = vec2f(frame.seed * 1160.0, frame.pad0 * 780.0);
+    let shadow = 0.9 * smoothstep(8.0, -5.0, sd_round_box(q - vec2f(2.6, 5.0), half, 8.0));
+    let f = facing(q, half, 8.0, 7.0);
+    let on = clamp(0.5 - f.w * frame.dpr, 0.0, 1.0);
+    // Pebbles pressed into the vinyl.
+    let bump = rubbed(there * 0.62) * 0.52 + rubbed(there * 1.35 + 9.0) * 0.30;
+    let deep = gnoise(there * 0.62) + 0.5 * gnoise(there * 1.35 + 9.0);
+    let n = normalize(vec3f(f.xy * 1.1 + bump, f.z));
+    var base = paint_of(params.vinyl) * (0.80 + 0.40 * smoothstep(-0.4, 0.4, deep));
+    let knock = gnoise(there * 0.11 + 2.0) + 0.6 * gnoise(there * 0.4) + 0.35 * gnoise(there * 1.5);
+    let torn = smoothstep(0.0, 0.05, knock - 1.12 + 0.62 * smoothstep(-7.0, -0.5, f.w));
+    var c = lit(n, base, 0.0, 0.34 + 0.25 * stains(there * 0.8), 0.55 + 0.45 * smoothstep(-0.5, 0.3, deep)) * 1.05;
+    c = mix(c, lit(normalize(vec3f(f.xy, 1.0)), vec3f(0.33, 0.21, 0.12) * (0.7 + 0.5 * gnoise(there * vec2f(0.2, 2.0))), 0.0, 0.8, 0.8), torn);
+    c += vec3f(0.9, 0.84, 0.75) * (0.020 * scratches(there) + 0.040 * dusty(there));
+    let w = sd_round_box(p - params.at - params.wide * 0.5, params.wide * 0.5, 3.0);
+    let cord = abs(w - 2.0);
+    c *= 1.0 - 0.6 * smoothstep(6.5, 2.5, w) * step(0.0, w);
+    let g = clamp(w - 2.0, -1.0, 1.0);
+    let k = p - params.at - params.wide * 0.5;
+    let e = abs(k) - params.wide * 0.5;
+    let way = select(vec2f(0.0, sign(k.y)), vec2f(sign(k.x), 0.0), e.x > e.y);
+    let twist = sin((p.x + p.y) * 2.6) * 0.18;
+    let pipe = lit(normalize(vec3f(way * g * 0.9 + twist, sqrt(max(1.0 - g * g, 0.1)))), paint_of(params.piping) * (1.0 - 0.45 * stains(there * 1.5)), 0.55, 0.38, 1.0);
+    c = mix(c, pipe, clamp((1.5 - cord) * frame.dpr + 0.5, 0.0, 1.0));
+    c = mix(c, vec3f(0.003), clamp(-w * frame.dpr + 0.5, 0.0, 1.0));
+    // Corners that have been down many stairs.
+    let o = half - abs(q);
+    let m = o.x + o.y - 21.0 + 3.0 * smoothstep(9.0, 0.0, abs(o.x - o.y));
+    if (m < 1.0) {
+        let lean = f.xy * 1.2 + rubbed(there * 0.10) * 0.22 - sign(q) * 0.6 * smoothstep(-2.6, 0.0, m);
+        let old = smoothstep(0.35, 0.9, stains(there * 1.6 + 8.0));
+        var metal = lit(normalize(vec3f(lean, 1.0)), mix(vec3f(0.60, 0.58, 0.55), vec3f(0.30, 0.15, 0.075), old), 1.0, 0.20 + 0.35 * old, 1.0);
+        let h = length(o - vec2f(7.0, 7.0));
+        metal *= 1.0 - 0.7 * smoothstep(0.9, 0.0, abs(h - 2.1));
+        c = mix(c * (1.0 - 0.5 * smoothstep(3.0, 0.0, m)), metal, clamp(0.5 - m * frame.dpr, 0.0, 1.0));
+    }
+    let all = on + shadow * (1.0 - on);
+    return vec4f(seen(c) * on / max(all, 0.001), all);
+}")
+pub struct Vinyl { vinyl: panel.Color, piping: panel.Color, at: panel.Point, wide: panel.Point }
+
+/// Behind the grille of a head: tubes in the dark, which glow with `heat`, and before them cloth, diamonds or a cage.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = px / frame.dpr;
+    let size = frame.resolution / frame.dpr;
+    let there = vec2f(frame.seed * 1160.0, frame.pad0 * 780.0);
+    let fire = paint_of(params.glow);
+    let floor_ = size.y - 5.0;
+    var c = vec3f(0.010, 0.007, 0.006) * (0.6 + 0.8 * uv.y);
+    var warm = 0.0;
+    if (params.kind > 0.5) {
+        for (var i = 0; i < 6; i++) {
+            let big = i > 1;
+            let x = select(162.0 + 32.0 * f32(i), 236.0 + 42.0 * f32(i - 2), big);
+            let w = select(8.0, 13.0, big); let h = select(46.0, 72.0, big);
+            let q = vec2f(p.x - x, floor_ - p.y);
+            let o = vec2f(q.x, q.y - h * 0.55);
+            warm += exp(-dot(o, o) / (h * h * 0.42)) * select(0.35, 0.75, big);
+            let d = sd_round_box(vec2f(q.x, q.y - h * 0.5 - 4.0), vec2f(w, h * 0.5 - 4.0), w * 0.94);
+            if (d < 1.0) {
+                let t = clamp(q.x / w, -1.0, 1.0);
+                var inner = vec3f(0.006, 0.004, 0.004) + fire * 0.42 * params.heat;
+                // The plates around the wire, which show only at the gaps how hot it is in there.
+                let can = sd_round_box(vec2f(q.x, q.y - h * 0.47), vec2f(w * 0.60, h * 0.25), 1.5);
+                let u = clamp(q.x / (w * 0.6), -1.0, 1.0);
+                let sheet = lit(normalize(vec3f(u * 0.9 + 0.5 * step(0.72, abs(u)) * sign(u), 0.0, 1.0)), vec3f(0.15, 0.145, 0.15), 0.7, 0.45, 1.0) * 0.8 + fire * params.heat * 0.34 * (1.0 - u * u);
+                inner = mix(inner, sheet, clamp(0.5 - can * frame.dpr, 0.0, 1.0));
+                let ends = min(abs(q.y - h * 0.735), abs(q.y - h * 0.205));
+                inner += (fire * 7.0 + vec3f(1.9, 1.15, 0.30)) * params.heat * exp(-ends * ends * 0.13) * exp(-q.x * q.x / (w * w * 0.20));
+                inner += fire * params.heat * 1.5 * smoothstep(0.7, 0.0, abs(abs(q.x) - w * 0.13)) * smoothstep(0.0, 2.0, can) * step(q.y, h * 0.86) * step(8.0, q.y);
+                inner += vec3f(0.05, 0.10, 0.30) * params.heat * params.heat * exp(-abs(abs(q.x) - w * 0.72) * 0.9) * step(3.0, w * 0.2 + 1.0) * smoothstep(0.0, 6.0, -can + 4.0);
+                // Silvered at the top, where the last of the air was burned.
+                let cap = smoothstep(h * 0.80, h * 0.92, q.y);
+                let n = normalize(vec3f(t * 0.96, -0.9 * smoothstep(h * 0.78, h, q.y), sqrt(max(1.0 - t * t, 0.04))));
+                inner = mix(inner, lit(n, vec3f(0.36, 0.34, 0.33), 1.0, 0.12, 1.0), cap * 0.85);
+                var glass = coated(inner, n, 0.04, 1.0) + room(reflect(-eye(), n), 0.05) * 0.06;
+                glass += vec3f(0.9, 0.92, 1.0) * 0.16 * smoothstep(0.10, 0.0, abs(t + 0.62)) * smoothstep(4.0, 12.0, q.y) * smoothstep(h * 0.92, h * 0.7, q.y);
+                if (q.y < 9.5) { glass = coated(lit(n, vec3f(0.028, 0.016, 0.012), 0.0, 0.5, 1.0), n, 0.18, 1.0); }
+                c = mix(c, glass, clamp(0.5 - d * frame.dpr, 0.0, 1.0));
+            }
+        }
+    }
+    c += fire * warm * params.heat * 0.34;
+    // What's before it.
+    var n = vec3f(0.0, 0.0, 1.0); var on = 0.0; var hidden = 1.0;
+    let dust = 0.5 + 0.7 * dusty(there * 1.2) + 0.5 * stains(there * 0.9);
+    if (params.kind > 3.5) {
+        let x = fract((p.x - 0.4) / 19.2) * 19.2 - 9.6;
+        on = clamp((2.9 - abs(x)) * frame.dpr + 0.5, 0.0, 1.0);
+        n = normalize(vec3f(x / 2.9 * 1.2, 0.0, 1.0));
+        hidden = 1.0 - 0.5 * smoothstep(7.0, 2.9, abs(x - 1.8));
+    } else {
+        let step_ = params.step;
+        let a = fract((p.x + p.y) / step_) - 0.5; let b = fract((p.x - p.y) / step_) - 0.5;
+        let thin = params.thin;
+        let over = step(0.0, (fract((p.x + p.y) / step_ * 0.5) - 0.5) * (fract((p.x - p.y) / step_ * 0.5) - 0.5));
+        let da = abs(a) * step_ * 0.7071; let db = abs(b) * step_ * 0.7071;
+        let oa = clamp((thin - da) * frame.dpr + 0.5, 0.0, 1.0); let ob = clamp((thin - db) * frame.dpr + 0.5, 0.0, 1.0);
+        on = max(oa, ob);
+        let first = select(ob > 0.5, oa <= 0.5, over > 0.5);
+        n = normalize(select(vec3f(vec2f(0.7071) * a * step_ * 0.7071 / thin, 0.8), vec3f(vec2f(0.7071, -0.7071) * b * step_ * 0.7071 / thin, 0.8), first));
+        hidden = 0.55 + 0.45 * smoothstep(thin, thin + 1.2, min(abs(da - 0.8), abs(db - 0.8)));
+    }
+    let wire = lit(n, paint_of(params.weave) * (0.55 + 0.45 * dust), params.metal, 0.40, 0.9) * (0.50 + 0.5 * smoothstep(0.0, 0.3, uv.y)) * 0.52 + fire * params.heat * warm * 0.10 * (1.2 - n.z);
+    c = mix(c * hidden, wire, on);
+    // It lies deep in its frame.
+    let e = min(min(p.x, size.x - p.x), min(p.y * 0.55, size.y - p.y));
+    c *= 0.15 + 0.85 * smoothstep(0.0, 8.0, e);
+    return vec4f(seen(c), 1.0);
+}")
+pub struct Grille { weave: panel.Color, glow: panel.Color, heat: f32, kind: f32, step: f32, thin: f32, metal: f32 }
+
+/// The plate that an amp's knobs stand on.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = px / frame.dpr;
+    let size = frame.resolution / frame.dpr;
+    let q = p - size * 0.5;
+    let there = vec2f(frame.seed * 1160.0, frame.pad0 * 780.0);
+    let f = facing(q, size * 0.5, 2.0, 1.4);
+    let on = clamp(0.5 - f.w * frame.dpr, 0.0, 1.0);
+    let brush = 0.6 * gnoise(vec2f(p.x * 0.02, p.y * 2.6)) + 0.4 * gnoise(vec2f(p.x * 0.07, p.y * 5.5));
+    let old = smoothstep(0.50, 1.0, stains(there * 0.8 + 50.0)) * (0.30 + 0.70 * smoothstep(16.0, 0.0, min(min(p.x, size.x - p.x), size.y - p.y)));
+    let n = normalize(vec3f(f.xy + vec2f((uv.x - 0.46) * 0.16 + 0.02 * brush, (uv.y - 0.5) * 0.10 + 0.10 * brush), 1.0));
+    let base = paint_of(params.metal) * (0.94 + 0.10 * brush) * mix(vec3f(1.0), vec3f(0.66, 0.54, 0.40), old);
+    var c = lit(n, base, 0.62, 0.36 + 0.16 * old + 0.10 * prints(there), 1.0) * 1.05 + base * vec3f(1.0, 0.95, 0.88) * 0.42 * exp(-pow((uv.x - 0.30 - 0.12 * uv.y) / 0.22, 2.0));
+    // Fingers have worn it around the knobs, and dust stays in between.
+    let k = vec2f(p.x - 40.0 - 68.6 * clamp(round((p.x - 40.0) / 68.6), 0.0, 5.0), p.y - 38.0);
+    let ring = length(k);
+    c *= 1.0 - 0.45 * smoothstep(27.0, 15.0, length(k - vec2f(2.6, 4.6)));
+    c = mix(c, c * vec3f(0.62, 0.52, 0.42), smoothstep(29.0, 21.0, ring) * smoothstep(0.35, 0.8, stains(there * 2.0)) * 0.7);
+    let pit = smoothstep(0.55, 0.64, gnoise(there * 0.7 + 9.0) + 0.4 * gnoise(there * 2.0)) * smoothstep(0.4, 0.7, vnoise(there * 0.05));
+    c = mix(c, vec3f(0.10, 0.045, 0.02), pit * 0.7);
+    c += vec3f(0.9, 0.84, 0.75) * (0.035 * scratches(there) + 0.020 * dusty(there));
+    let s = q - sign(q) * (size * 0.5 - 7.0); let l = length(s);
+    let turn = hash12(floor(sign(q) * 3.0 + 2.0)) * 3.0;
+    let head = lit(normalize(vec3f(s * 0.26, 1.0)), vec3f(0.60, 0.58, 0.55) * (1.0 - 0.5 * stains(there * 3.0)), 1.0, 0.22, 1.0) * (0.12 + 0.88 * smoothstep(0.3, 0.6, abs(dot(s, vec2f(sin(turn), cos(turn))))));
+    c = mix(c * (0.4 + 0.6 * smoothstep(2.8, 4.6, l)), head, clamp((2.9 - l) * frame.dpr + 0.5, 0.0, 1.0));
+    c *= 0.55 + 0.45 * smoothstep(0.0, 5.0, p.y);
+    return vec4f(seen(c), on);
+}")
+pub struct Brushed { metal: panel.Color }
+
+/// The cloth of a cabinet, with its speakers behind it.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn cone(p: vec2f) -> vec3f {
+    // How far from the middle, and the way there, of the nearest.
+    var o = p - params.a;
+    if (params.count > 4.5) {
+        let step_ = (params.b - params.a) / vec2f(3.0, 1.0);
+        o = p - params.a - clamp(round((p - params.a) / step_), vec2f(0.0), vec2f(3.0, 1.0)) * step_;
+        return vec3f(length(o) / params.radius, o / max(length(o), 0.01));
+    }
+    if (params.count > 1.5) { let k = p - params.b; if (dot(k, k) < dot(o, o)) { o = k; } }
+    if (params.count > 2.5) { let k = p - vec2f(params.a.x, params.b.y); if (dot(k, k) < dot(o, o)) { o = k; } let l = p - vec2f(params.b.x, params.a.y); if (dot(l, l) < dot(o, o)) { o = l; } }
+    return vec3f(length(o) / params.radius, o / max(length(o), 0.01));
+}
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = px / frame.dpr;
+    let size = frame.resolution / frame.dpr;
+    let there = vec2f(frame.seed * 1160.0, frame.pad0 * 780.0);
+    var back = vec3f(0.050, 0.028, 0.016);
+    if (params.count > 0.5) {
+        let k = cone(p); let t = k.x;
+        if (t < 1.06) {
+            var n = vec3f(0.0, 0.0, 1.0); var base = vec3f(0.030, 0.027, 0.025); var open = 1.0;
+            if (t > 0.98) { base = vec3f(0.060, 0.056, 0.052); }
+            else if (t > 0.84) { let r = (t - 0.91) / 0.07; n = normalize(vec3f(k.yz * r * 0.9, 1.0)); base = vec3f(0.022); }
+            else if (t > 0.30) { n = normalize(vec3f(-k.yz * 0.85, 1.0)); base = vec3f(0.050, 0.044, 0.040) * (0.9 + 0.2 * sin(t * 160.0)); open = 0.25 + 0.75 * smoothstep(0.25, 0.85, t); }
+            else { n = normalize(vec3f(k.yz * t * 2.6, 1.0)); base = vec3f(0.060, 0.055, 0.052); }
+            back = lit(n, base, 0.1, 0.45, open) * 1.3;
+        }
+    }
+    // Over and under, thread by thread.
+    let g = p / 1.75;
+    let over = (i32(floor(g.x)) + i32(floor(g.y))) % 2 == 0;
+    let across = select(fract(g.x), fract(g.y), over) * 2.0 - 1.0;
+    let along = select(fract(g.y), fract(g.x), over) * 2.0 - 1.0;
+    let n = normalize(vec3f(select(vec2f(across, along * 0.7), vec2f(along * 0.7, across), over) * 0.8 + rubbed(p * 0.05) * 0.12, 1.0));
+    let old = stains(there * 0.7 + 14.0);
+    let fleck = step(0.80, hash12(vec2f(select(floor(g.x), floor(g.y), over), f32(over)))) * 0.45;
+    let base = paint_of(params.thread) * (0.80 + 0.35 * hash12(floor(g)) + fleck) * mix(vec3f(1.0), vec3f(0.58, 0.46, 0.32), smoothstep(0.4, 0.95, old));
+    var c = lit(n, base, 0.0, 0.8, 0.45 + 0.55 * (1.0 - across * across));
+    let hole = smoothstep(0.55, 0.95, abs(across)) * smoothstep(0.2, 0.8, abs(along));
+    c = mix(c, back, clamp(0.56 + 0.44 * hole, 0.0, 1.0));
+    c += vec3f(0.9, 0.84, 0.75) * 0.045 * dusty(there);
+    let e = min(min(p.x, size.x - p.x), min(p.y * 0.5, size.y - p.y));
+    c *= 0.12 + 0.88 * smoothstep(0.0, 9.0, e);
+    return vec4f(seen(c), 1.0);
+}")
+pub struct Cloth { thread: panel.Color, a: panel.Point, b: panel.Point, count: f32, radius: f32 }
+
+/// A stage microphone from above. The further `away` it is from the cloth, the larger it looks, and the lower its shadow.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn whole(p: vec2f, k: f32) -> f32 {
+    let d = vec2f(0.50, 0.866);
+    let a = clamp(dot(p, d), 0.0, 130.0 * k);
+    return min(length(p) - 13.4 * k, length(p - d * a) - (10.2 - 2.6 * smoothstep(14.0 * k, 70.0 * k, a)) * k);
+}
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = px / frame.dpr - vec2f(26.0, 26.0);
+    let k = 0.62 + 0.22 * params.away;
+    let low = 4.0 + 9.0 * params.away;
+    let shadow = (0.80 - 0.25 * params.away) * smoothstep(3.0 + 4.0 * params.away, -4.0 - 2.0 * params.away, whole(p - low, k));
+    let d = vec2f(0.50, 0.866);
+    let a = dot(p, d) / k; let b = dot(p, vec2f(-d.y, d.x)) / k;
+    let r = length(p) / k;
+    var c = vec3f(0.0);
+    let half = 10.2 - 2.6 * smoothstep(14.0, 70.0, a);
+    var on = step(0.0, a) * clamp((half - abs(b)) * k * frame.dpr + 0.5, 0.0, 1.0);
+    let t = clamp(b / half, -1.0, 1.0);
+    let n = normalize(vec3f(vec2f(-d.y, d.x) * t * 0.98, sqrt(max(1.0 - t * t, 0.04))));
+    let chip = smoothstep(0.40, 0.50, gnoise(vec2f(a, b) * 0.35) + 0.4 * gnoise(vec2f(a, b)));
+    c = mix(coated(lit(n, vec3f(0.028, 0.026, 0.027), 0.3, 0.42, 1.0), n, 0.25, 0.8), lit(n, vec3f(0.45), 1.0, 0.4, 1.0), chip * 0.7);
+    if (a > 12.0 && a < 16.5) { c = lit(normalize(n + vec3f(d * (a - 14.2) * 0.3, 0.0)), vec3f(0.62, 0.60, 0.57), 1.0, 0.16, 1.0); }
+    if (r < 14.0) {
+        let q = p / (13.4 * k);
+        let z = sqrt(max(1.0 - dot(q, q), 0.02));
+        // Woven wire over a ball, with dents.
+        let g = vec2f(asin(clamp(q.x, -1.0, 1.0)), asin(clamp(q.y, -1.0, 1.0))) * 8.5;
+        let m = abs(fract(g) - 0.5) * 2.0;
+        let wire = max(smoothstep(0.45, 0.80, m.x), smoothstep(0.45, 0.80, m.y));
+        let f = normalize(vec3f(q + (fract(g) - 0.5) * 0.7 + rubbed(p * 0.09 + 3.0) * 0.20, z));
+        var ball = mix(vec3f(0.012, 0.010, 0.010), lit(f, mix(vec3f(0.66, 0.64, 0.61), vec3f(0.36, 0.22, 0.13), smoothstep(0.5, 0.9, stains(p * 3.0))), 1.0, 0.26, 1.0), 0.15 + 0.85 * wire);
+        ball *= 1.0 - 0.5 * smoothstep(0.80, 1.0, length(q));
+        let ring = abs(dot(q, d));
+        ball = mix(ball, lit(normalize(vec3f(q, z)), vec3f(0.60, 0.58, 0.55), 1.0, 0.15, 1.0), smoothstep(0.13, 0.08, abs(dot(q, d) - 0.30)));
+        let e = clamp((13.4 - r) * k * frame.dpr + 0.5, 0.0, 1.0);
+        c = mix(c, ball, e); on = max(on, e);
+    }
+    let halo = params.held * smoothstep(1.4, 0.0, abs(r - 16.5));
+    let all = max(on, halo) + shadow * (1.0 - max(on, halo));
+    return vec4f(mix(seen(c), vec3f(1.0, 0.82, 0.52), halo * (1.0 - on)) * max(on, halo) / max(all, 0.001), all);
+}")
+pub struct Mic { away: f32, held: f32 }
+
+/// What years have rubbed off painted letters.
+@derive(Copy, gpu.Look)
+@gpu.Look(wgsl: r"
+fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let p = px / frame.dpr;
+    let gone = gnoise(p * 0.42 + 6.0) + 0.6 * gnoise(p * 1.2) + 0.35 * gnoise(p * 2.7);
+    return vec4f(seen(paint_of(params.under)), 0.85 * smoothstep(0.0, 0.16, gone - 0.92 + 0.46 * params.age));
+}")
+pub struct Flakes { under: panel.Color, age: f32 }
+
+// --- Putting it together
+
+/// How old each looks, from 0 for one that comes out of its case for the first time.
+pub fn Guitar.age(g: Guitar) -> f32 { match g { .Banshee => 0.95, .Undertaker => 1.0, .Butcher => 0.75, .Wraith => 0.80, .Reaper => 0.55, .Hydra => 0.70, .Gallows => 1.0, .Behemoth => 0.5, .Mourner => 0.9, .Imp => 0.75, .Galvanist => 1.0, .Tormentor => 0.7 } }
+priv fn on_or_off(x: bool) -> f32 { if x { 1.0 } else { 0.0 } }
+priv fn wider(r: panel.Rect, by: f32) -> panel.Rect { panel.rect(r.x - by, r.y - by, r.width + by * 2.0, r.height + by * 2.0) }
+pub fn way(a: panel.Point, b: panel.Point) -> panel.Point { let l = ((b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y)).sqrt().max(0.001); at((b.x - a.x) / l, (b.y - a.y) / l) }
+priv fn points(shape: [(f32, f32)]) -> ([f32; 32], [f32; 32]) {
+    let (xs, ys): ([f32; 32], [f32; 32]) = ([0.0; 32], [0.0; 32])
+    for i in 0..std.num.min(shape.len(), 32) { xs[i] = shape[i].0; ys[i] = shape[i].1 }
+    (xs, ys)
+}
+
+/// What stays where it is.
+pub fn build_stage(mut ui: panel.Ui, p: Params) {
+    let (g, amp) = (p.guitar, p.amp)
+    let (f, b, age, l) = (g.finish(), g.build(), g.age(), g.lay())
+    let many = l.count.to_f32()
+    gpu.paint(mut ui, panel.rect(0.0, 0.0, WIDTH, 44.0), Planks { top: 1.0 })
+    gpu.paint(mut ui, panel.rect(0.0, 320.0, WIDTH, HEIGHT - 320.0), Planks { top: 0.0 })
+    let is_dark = f.board < 0x60_0000
+    let is_bound = g != .Banshee && g != .Undertaker && g != .Gallows && g != .Behemoth && g != .Galvanist && g != .Tormentor
+    let r = stage()
+    ui.clip(r)
+    let line = g.outline()
+    let (xs, ys) = points(line)
+    gpu.paint(mut ui, r, Cutout {
+        inner: panel.hex(f.inner), outer: panel.hex(f.outer), rim: panel.hex(f.rim), corner: at(r.x, r.y), count: line.len().to_f32(), straight: on_or_off(g == .Reaper), plastic: 0.0
+        burst: f.burst, flame: f.flame, gloss: f.gloss, bound: on_or_off(is_bound), age, xs, ys
+    })
+    let shape = g.guard_line()
+    if shape.len() > 0 {
+        let (xs, ys) = points(shape)
+        let area = panel.rect(580.0, 44.0, 500.0, 276.0)
+        let layer = panel.hex(if f.guard > 0x80_0000 { 0x20_1A1A } else { 0xD8_D0C4 })
+        gpu.paint(mut ui, area, Cutout {
+            inner: panel.hex(f.guard), outer: layer, rim: layer, corner: at(area.x, area.y), count: shape.len().to_f32(), straight: 0.0, plastic: 1.0
+            burst: 1.0, flame: 0.0, gloss: 1.0, bound: 0.0, age, xs, ys
+        })
+    }
+    if g == .Wraith { holes(mut ui.canvas, g) }
+    if g == .Hydra { slash(mut ui.canvas, g) }
+    let k = l.per_mm(b.scale)
+    if g.hole() is .Some((far, big)) {
+        let (m, radius) = (g.on_body(far, 0.0), big * k)
+        gpu.paint(mut ui, panel.rect(m.x - radius * 1.3, m.y - radius * 1.3, radius * 2.6, radius * 2.6), Hole { radius, plain: on_or_off(g == .Imp) })
+    }
+    // The headstock lies over the tuners' buttons and under their posts.
+    let metal = panel.hex(f.metal)
+    let kind: f32 = if g.kind() == .Bass { 1.0 } else if g == .Imp || g == .Butcher || g == .Mourner { 2.0 } else { 0.0 }
+    let tuners: Vec<(panel.Point, f32)> = []
+    for n in 0..l.count { tuners.push(g.post(n, false)); if b.is_double { tuners.push(g.post(n, true)) } }
+    let far = match g { .Banshee | .Undertaker | .Reaper | .Tormentor => 23.0f32, .Gallows | .Behemoth => 32.0, .Hydra | .Imp => 21.0, _ => 23.0 }
+    for t in tuners { let (q, side) = t; gpu.paint(mut ui, panel.rect(q.x - 16.0, q.y - 44.0, 32.0, 88.0), Tuner { metal, side, far, kind, below: 1.0 }) }
+    let top = g.headstock()
+    let (xs, ys) = points(top)
+    let area = panel.rect(l.nut - 224.0, 90.0, 236.0, 180.0)
+    gpu.paint(mut ui, area, Cutout {
+        inner: if is_dark { panel.hex(0x14_1012) } else { panel.hex(f.board) }, outer: panel.hex(f.outer), rim: panel.hex(f.rim), corner: at(area.x, area.y), count: top.len().to_f32(), straight: on_or_off(g == .Reaper || g == .Tormentor), plastic: 2.0
+        burst: 1.0, flame: 0.0, gloss: f.gloss, bound: on_or_off(is_bound), age, xs, ys
+    })
+    for t in tuners { let (q, side) = t; gpu.paint(mut ui, panel.rect(q.x - 13.0, q.y - 13.0, 26.0, 26.0), Tuner { metal, side, far, kind, below: 0.0 }) }
+
+    let end = l.fret_x(b.frets.to_f32()) + (if g.kind().is_hollow() { 5.0 } else { 7.0 })
+    let shell = panel.hex(match g { .Reaper => 0xC4_0C18, .Butcher | .Hydra => 0xDC_DAD0, _ => if is_dark { 0xE4_DECF } else { 0x16_100E } })
+    gpu.paint(mut ui, panel.rect(l.nut - 14.0, 84.0, end - l.nut + 32.0, 196.0), Neck {
+        board: panel.hex(f.board), rim: panel.hex(f.rim), shell, nut: l.nut, long: l.saddle - l.nut, near: l.near, far: l.far, count: many, end, frets: b.frets.to_f32(), dark: on_or_off(is_dark), age
+        kind: match g { .Undertaker => 1.0, .Butcher | .Hydra => 2.0, .Reaper => 3.0, _ => 0.0 }
+    })
+    if g.kind().is_hollow() {
+        let tall = l.far * (many - 1.0) * 0.5 + 21.0
+        gpu.paint(mut ui, panel.rect(l.saddle - 26.0, MIDDLE - tall - 10.0, 52.0, tall * 2.0 + 20.0), Glued { gap: l.far, count: many, tall, tied: on_or_off(g == .Imp) })
+    } else {
+        for n in 0..3 {
+            let coil = b.pickups[n]
+            if coil.level <= 0.0 { continue }
+            let x = l.saddle - (coil.from_bridge - coil.slant * 0.5) * k
+            let scale = l.gap(x) / 17.2
+            let kind: f32 = if coil.apart > 0.0 { if g == .Reaper || g == .Behemoth || g == .Tormentor { 3.0 } else { 2.0 } } else if g == .Hydra { 4.0 } else if g == .Undertaker && n == 0 { 1.0 } else if g == .Gallows && n == 0 { 5.0 } else { 0.0 }
+            let ring = panel.hex(match g { .Butcher => 0xEA_DCB4, .Reaper | .Behemoth | .Tormentor => 0x20_1E22, _ => 0x14_1213 })
+            gpu.paint(mut ui, panel.rect(x - 46.0 * scale, MIDDLE - 76.0 * scale, 92.0 * scale, 152.0 * scale), Magnet {
+                cover: panel.hex(if g == .Reaper { 0x16_1417 } else if kind == 1.0 || kind == 4.0 { f.metal } else { f.cover }), ring, kind, lean: coil.slant * k * 0.5 / scale
+                wide: 17.2, pole: if kind == 2.0 { if n == 0 { -12.0 } else { 12.0 } } else { 0.0 }, count: many, scale
+            })
+        }
+        let scale = l.far / 17.2
+        gpu.paint(mut ui, panel.rect(l.saddle - 104.0 * scale, MIDDLE - 85.0 * scale, 190.0 * scale, 170.0 * scale), Bridge { metal, age, count: many, scale, kind: match g { .Butcher | .Wraith | .Hydra | .Galvanist => 2.0, .Undertaker => 1.0, _ => 0.0 } })
+    }
+    for n in 0..l.count {
+        let (thick, _) = g.thread(n)
+        gpu.paint_along(mut ui, at(l.nut, l.string_y(n, l.nut) + 3.0), at(end, l.string_y(n, end) + 4.6), thick + 2.2, Shadow { strong: 0.62 })
+        gpu.paint_along(mut ui, at(end + 3.0, l.string_y(n, end) + 8.0), at(l.saddle - 4.0, l.string_y(n, l.saddle) + 7.0), thick + 4.0, Shadow { strong: 0.50 })
+    }
+    ui.canvas.unclip()
+    gpu.paint(mut ui, wider(names_card(), 7.0), Sheet { spare: 0.0 })
+    gpu.paint(mut ui, wider(strings_card(), 7.0), Sheet { spare: 0.0 })
+    gpu.paint(mut ui, wider(hands_card(), 7.0), Sheet { spare: 0.0 })
+    gpu.paint(mut ui, wider(tab_card(), 7.0), Sheet { spare: 0.0 })
+
+    let names: [str; 4] = ["SQUEEZE", "DRIVE", "DRIFT", "HEARSE"]
+    for i in 0..4 {
+        let r = pedal(i)
+        let to = if i < 3 { pedal(i + 1).x + 4.0 } else { head().x + 8.0 }
+        gpu.paint_along(mut ui, at(r.x + r.width - 4.0, 640.0), at(to, 642.0), 9.0, Cable { spare: 0.0 })
+    }
+    for i in 0..4 {
+        let r = pedal(i)
+        gpu.paint(mut ui, wider(r, 8.0), Stomp { tint: panel.hex(PEDALS[i]), near: 0.0 })
+        let (size, apart): (f32, f32) = if i == 0 || i == 2 { (12.0, 1.0) } else { (18.0, 3.0) }
+        enamelled(mut ui.canvas, r.x + r.width * 0.5, r.y + 160.0, size, apart, panel.hex(0xF4_E8D2), names[i])
+        gpu.paint(mut ui, panel.rect(r.x + 6.0, r.y + 142.0, r.width - 12.0, 24.0), Flakes { under: panel.hex(PEDALS[i]).mix(panel.hex(0), 0.35), age: 0.75 })
+    }
+    for i in 0..9 { marks(mut ui.canvas, pedal_knob(i), 17.5, panel.hex(0xF8_EEDC).fade(0.55), false) }
+
+    let (h, d, plate_) = (head(), amp.dress(), plate())
+    let (g, box, front) = (grille(), box_(), cloth())
+    gpu.paint(mut ui, wider(h, 8.0), Vinyl { vinyl: panel.hex(d.vinyl), piping: panel.hex(d.piping), at: at(g.x - h.x + 8.0, g.y - h.y + 8.0), wide: at(g.width, plate_.y + plate_.height - g.y) })
+    gpu.paint(mut ui, plate_, Brushed { metal: panel.hex(d.plate) })
+    for i in 0..6 { marks(mut ui.canvas, amp_knob(i), 20.0, panel.hex(d.ink).fade(0.80), true) }
+    gpu.paint(mut ui, wider(box, 8.0), Vinyl { vinyl: panel.hex(d.vinyl), piping: panel.hex(d.piping), at: at(front.x - box.x + 8.0, front.y - box.y + 8.0), wide: at(front.width, front.height) })
+    let (cones, radius) = p.cab.cones()
+    let (first, last) = if cones.is_empty() { (at(0.0, 0.0), at(0.0, 0.0)) } else { (cones[0], cones[cones.len() - 1]) }
+    gpu.paint(mut ui, front, Cloth {
+        thread: panel.hex(match amp { .Glass => 0x9C_A2A8, .Chime => 0x9A_7040, .Slaughter => 0x4A_4044, .Off => 0x5A_5456, _ => 0x8A_7A64 })
+        a: at(first.x - front.x, first.y - front.y), b: at(last.x - front.x, last.y - front.y), count: cones.len().to_f32(), radius
+    })
+}
+/// The front of the amp's head with its name. The tubes glow by how hard they work, so it's drawn with what moves.
+pub fn paint_grille(mut ui: panel.Ui, a: Amp, heat: f32) {
+    let (g, d) = (grille(), a.dress())
+    let (kind, step, thin, weave, metal): (f32, f32, f32, u32, f32) = match a {
+        .Off => (0.0, 7.0, 1.0, 0x3A_3638, 0.6)
+        .Glass => (1.0, 7.0, 0.62, 0xA4_AAB2, 0.8)
+        .Chime => (2.0, 15.0, 1.3, 0xB0_7A40, 0.3)
+        .Stack => (3.0, 8.5, 0.85, 0x9A_8C78, 0.4)
+        .Slaughter => (4.0, 19.0, 1.0, 0x3A_3336, 0.8)
+    }
+    gpu.paint(mut ui, g, Grille { weave: panel.hex(weave), glow: panel.hex(d.glow), heat, kind, step, thin, metal })
+    let name: str = match a { .Off => "NO AMP", .Glass => "GLASS", .Chime => "CHIME", .Stack => "STACK", .Slaughter => "SLAUGHTER" }
+    let size: f32 = if a == .Slaughter { 17.0 } else { 21.0 }
+    let ink = panel.hex(d.piping).mix(panel.hex(0xFF_F0D8), 0.25)
+    plated(mut ui.canvas, g.x + 16.0, g.y + 34.0, size, 3.0, ink, name)
+}
+/// Where the strings are held, played and struck.
+pub fn paint_string(mut ui: panel.Ui, l: Lay, n: u64, from: f32, to: f32, off: f32, swing: f32, thick: f32, kind: f32, age: f32) requires n < STRINGS {
+    let (a, b) = (at(from, l.string_y(n, from) + off), at(to, l.string_y(n, to) + off))
+    gpu.paint_along(mut ui, a, b, thick + 2.0 + 2.0 * swing, Cord { way: way(a, b), thick, kind, swing, age, seed: n.to_f32() + off, begins: from })
+}
+/// Letters with room between them.
+priv fn spaced(mut c: panel.Canvas, x: f32, y: f32, size: f32, apart: f32, color: panel.Color, text: str) {
+    let x = x
+    for i in 0..text.len() { let one: str = text[i..i + 1].clone(); c.text(at(x, y), size, color, one); x += panel.text_width(one, size) + apart }
+}
+priv fn spaced_width(size: f32, apart: f32, text: str) -> f32 { let w: f32 = -apart; for i in 0..text.len() { w += panel.text_width(text[i..i + 1], size) + apart }; w }
+/// Letters cast in metal and screwed on.
+pub fn plated(mut c: panel.Canvas, x: f32, y: f32, size: f32, apart: f32, ink: panel.Color, text: str) {
+    for i in 0..3 { let k = i.to_f32(); spaced(mut c, x + 0.5 + 0.5 * k, y + 1.0 + 0.9 * k, size, apart, panel.hex(0).fade(0.55 - 0.14 * k), text) }
+    c.relief(.Raised)
+    spaced(mut c, x, y, size, apart, ink, text)
+    c.relief(.Flat)
+}
+/// Letters cut through the enamel, around `x`.
+priv fn enamelled(mut c: panel.Canvas, x: f32, y: f32, size: f32, apart: f32, ink: panel.Color, text: str) {
+    let x = x - spaced_width(size, apart, text) * 0.5
+    c.relief(.Cut)
+    spaced(mut c, x, y, size, apart, ink, text)
+    c.relief(.Flat)
+}

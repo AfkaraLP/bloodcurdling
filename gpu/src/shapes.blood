@@ -3,7 +3,7 @@
 namespace gpu
 
 const SHAPES: str = r"
-struct Shape { within: vec4f, ink: vec4f, a: vec4f, b: vec4f, kind: u32, first: u32, count: u32, rest: u32, }
+struct Shape { within: vec4f, ink: vec4f, a: vec4f, b: vec4f, kind: u32, first: u32, count: u32, relief: u32, }
 @group(0) @binding(0) var<storage, read> shapes: array<Shape>;
 @group(0) @binding(1) var<storage, read> numbers: array<f32>;
 @group(0) @binding(2) var<storage, read> field: array<u32>;
@@ -16,13 +16,13 @@ struct Corner {
     @location(0) @interpolate(flat) ink: vec4f,
     @location(1) @interpolate(flat) a: vec4f,
     @location(2) @interpolate(flat) b: vec4f,
-    @location(3) @interpolate(flat) what: vec3u,
+    @location(3) @interpolate(flat) what: vec4u,
 }
 @vertex fn corner(@builtin(vertex_index) n: u32, @builtin(instance_index) which: u32) -> Corner {
     let s = shapes[which];
     let part = vec2f(f32(n == 1u || n == 2u || n == 4u), f32(n == 2u || n == 4u || n == 5u));
     let at = mix(s.within.xy, s.within.zw, part) / screen.xy;
-    return Corner(vec4f(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 0.0, 1.0), s.ink, s.a, s.b, vec3u(s.kind, s.first, s.count));
+    return Corner(vec4f(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 0.0, 1.0), s.ink, s.a, s.b, vec4u(s.kind, s.first, s.count, s.relief));
 }
 
 fn box_inside(d: vec2f, half: vec2f, round: f32) -> f32 {
@@ -113,7 +113,7 @@ fn cover(p: vec2f, a: vec4f, b: vec4f, what: vec3u) -> f32 {
         case 11u: {
             let last = vec2f(f32(what.z) - 1.0, f32(TALL) - 1.0);
             let at = (p - a.xy) * a.z - 0.5;
-            if (any(at < vec2f(-1.0)) || any(at > last + 1.0)) { return 0.0; }
+            if (any(at < vec2f(-1.0)) || any(at > last + 1.0)) { return 0.5 - 0.5 * a.w; }
             let in_it = clamp(at, vec2f(0.0), last);
             let low = vec2u(in_it);
             let high = min(low + 1u, vec2u(last));
@@ -125,6 +125,58 @@ fn cover(p: vec2f, a: vec4f, b: vec4f, what: vec3u) -> f32 {
         default: { return 0.0; }
     }
 }
+fn speck(p: vec2f) -> f32 { return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.547); }
+fn specks(p: vec2f) -> f32 {
+    let i = floor(p);
+    let f = p - i;
+    let t = f * f * (3.0 - 2.0 * f);
+    return mix(mix(speck(i), speck(i + vec2f(1.0, 0.0)), t.x), mix(speck(i + vec2f(0.0, 1.0)), speck(i + 1.0), t.x), t.y);
+}
+// Letters and boxes that are cut in, stand out, or are printed on. Light comes from above, a little from the left.
+fn relieved(in: Corner) -> vec4f {
+    let p = in.at.xy;
+    let k = max(in.b.z, 0.5);
+    let is_box = in.what.x == 0u;
+    let here = cover(p, in.a, in.b, in.what.xyz);
+    let slope = vec2f(cover(p + vec2f(0.75, 0.0), in.a, in.b, in.what.xyz) - cover(p - vec2f(0.75, 0.0), in.a, in.b, in.what.xyz),
+        cover(p + vec2f(0.0, 0.75), in.a, in.b, in.what.xyz) - cover(p - vec2f(0.0, 0.75), in.a, in.b, in.what.xyz));
+    // How far inside, and how much the edge that is nearest faces the light if it leads down.
+    let d = here - 0.5;
+    let sun = dot(slope / max(length(slope), 0.001), vec2f(-0.35, -0.94)) * clamp(length(slope) * 1.5, 0.0, 1.0);
+    let inside = clamp(here, 0.0, 1.0);
+    let large = select(clamp(in.b.x / 16.0, 0.45, 1.4), 1.0, is_box);
+    let q = p / k;
+    let grain = specks(q * 2.6) * 0.6 + specks(q * 6.1 + 17.0) * 0.4;
+    let ink = in.ink.rgb;
+    if (in.what.w == 3u) {
+        let gone = smoothstep(0.60, 0.80, grain) * 0.75;
+        let much = inside * in.ink.a * (1.0 - gone);
+        return vec4f(ink * (0.94 + 0.12 * specks(q * 1.3)) * much, much);
+    }
+    if (in.what.w == 1u) {
+        let deep = 1.15 * k * large;
+        let wall = 1.0 - smoothstep(0.0, deep, d);
+        let shade = 1.0 - clamp(cover(p + vec2f(-0.35, -0.94) * deep, in.a, in.b, in.what.xyz), 0.0, 1.0);
+        let gone = select(smoothstep(0.62, 0.78, grain) * 0.55, 0.0, is_box);
+        let lit = mix(ink, ink * 0.30, gone) * (1.0 - select(0.50, 0.62, is_box) * shade) * (1.0 + 0.30 * wall * sun);
+        let much = inside * in.ink.a;
+        // The lip outside: bright where it turns to the light, dark above.
+        // Whatever is known of a letter ends that far from it.
+        let far = select(min(k, in.a.w * 0.5), k, is_box);
+        let lip = clamp(1.0 - abs(d + 0.4 * far) / (0.6 * far), 0.0, 1.0) * (1.0 - inside) * in.ink.a;
+        let light = lip * max(sun, 0.0) * select(0.50, 0.30, is_box);
+        let dark = lip * max(-sun, 0.0) * 0.70;
+        return vec4f(lit * much + vec3f(1.0, 0.95, 0.88) * light, much + light + dark);
+    }
+    let round = select(1.1 * large, 1.7, is_box) * k;
+    let bevel = 1.0 - smoothstep(0.0, round, d);
+    let fall = select(0.0, (p.y - in.a.y) / max(in.a.w, 1.0), is_box);
+    let up = max(-sun, 0.0) * bevel;
+    let down = max(sun, 0.0) * bevel;
+    let body = ink * (1.0 - 0.13 * fall) * (0.95 + 0.10 * grain) * (1.0 + 0.45 * up - 0.50 * down) + vec3f(1.0, 0.94, 0.86) * up * select(0.38, 0.17, is_box);
+    let much = inside * in.ink.a;
+    return vec4f(min(body, vec3f(1.0)) * much, much);
+}
 @fragment fn shape(in: Corner) -> @location(0) vec4f {
     if (in.what.x == 3u) {
         // Light adds to what is there, so it covers nothing.
@@ -132,23 +184,51 @@ fn cover(p: vec2f, a: vec4f, b: vec4f, what: vec3u) -> f32 {
         let near = max(1.0 - dot(d, d), 0.0);
         return vec4f(in.ink.rgb * (in.ink.a * near * near * near), 0.0);
     }
-    let much = clamp(cover(in.at.xy, in.a, in.b, in.what), 0.0, 1.0) * in.ink.a;
+    if (in.what.w != 0u) { return relieved(in); }
+    let much = clamp(cover(in.at.xy, in.a, in.b, in.what.xyz), 0.0, 1.0) * in.ink.a;
     return vec4f(in.ink.rgb * much, much);
 }
+// The picture of what hasn't changed, pixel for pixel.
+@vertex fn whole(@builtin(vertex_index) n: u32) -> @builtin(position) vec4f { return vec4f(f32((n << 1u) & 2u) * 2.0 - 1.0, f32(n & 2u) * 2.0 - 1.0, 0.0, 1.0); }
+@fragment fn laid(@builtin(position) at: vec4f) -> @location(0) vec4f { return textureLoad(picture, vec2i(at.xy), 0); }
 @fragment fn pictured(in: Corner) -> @location(0) vec4f {
     return vec4f(textureSampleLevel(picture, smooth_between, (in.at.xy - in.a.xy) / in.a.zw, 0.0).rgb, 1.0);
 }
 "
-/// What is added to a [[Look]]'s program: it covers its rectangle, wherever on the panel that is.
+/// What is added to a [[Look]]'s program. It paints any number of rectangles at once, wherever on the panel they are and
+/// whichever way they are turned, each with its own `frame` and `params`.
 const PLACED: str = r"
-@group(0) @binding(2) var<uniform> gpuPlace: vec4f;
-@vertex fn gpu_corner(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-    return vec4f(f32((i << 1u) & 2u) * 2.0 - 1.0, f32(i & 2u) * 2.0 - 1.0, 0.0, 1.0);
+struct GpuEach { over: vec4f, within: vec4f, seen: vec4f, turned: vec4f, }
+@group(0) @binding(0) var<storage, read> gpuEach: array<GpuEach>;
+@group(0) @binding(1) var<storage, read> gpuAll: array<Params>;
+@group(0) @binding(2) var<uniform> gpuScreen: vec4f;
+struct GpuCorner { @builtin(position) at: vec4f, @location(0) @interpolate(flat) which: u32, }
+@vertex fn gpu_corner(@builtin(vertex_index) n: u32, @builtin(instance_index) which: u32) -> GpuCorner {
+    let e = gpuEach[which];
+    let part = vec2f(f32(n == 1u || n == 2u || n == 4u), f32(n == 2u || n == 4u || n == 5u));
+    var at = mix(e.within.xy, e.within.zw, part);
+    if (e.turned.y != 0.0 || e.turned.x < 0.0) {
+        let p = part * e.over.zw;
+        at = e.over.xy + e.turned.xy * p.x + vec2f(-e.turned.y, e.turned.x) * p.y;
+    }
+    at = at / gpuScreen.xy;
+    return GpuCorner(vec4f(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 0.0, 1.0), which);
 }
-@fragment fn gpu_pixel(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-    let gpuParams = params;
-    let px = pos.xy - gpuPlace.xy;
+@fragment fn gpu_pixel(in: GpuCorner) -> @location(0) vec4f {
+    let e = gpuEach[in.which];
+    if (any(in.at.xy < e.within.xy) || any(in.at.xy > e.within.zw)) { discard; }
+    let d = in.at.xy - e.over.xy;
+    let px = vec2f(dot(d, e.turned.xy), dot(d, vec2f(-e.turned.y, e.turned.x)));
+    // Where on the panel it is, for the `eye` that looks at it.
+    let there = in.at.xy / gpuScreen.xy;
+    frame = Frame(e.over.zw, e.seen.x, e.seen.y, e.seen.zw, there.x, there.y);
+    params = gpuAll[u32(e.turned.z)];
     let c = clamp(shade(px / frame.resolution, px), vec4f(0.0), vec4f(1.0));
     return vec4f(c.rgb * c.a, c.a);
 }
 "
+/// A whole program with [[PLACED]] at its end, where `frame` and `params` are those of the rectangle being painted.
+fn placed(whole: str) -> str {
+    let text = whole.replace("@group(0) @binding(0) var<uniform> frame: Frame;", "var<private> frame: Frame;").replace("@group(0) @binding(1) var<uniform> params: Params;", "var<private> params: Params;")
+    "$text$PLACED"
+}

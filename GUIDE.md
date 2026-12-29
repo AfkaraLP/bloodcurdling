@@ -223,6 +223,8 @@ To measure: `vst.peak(xs)`, `vst.loudness(xs)`, `vst.strength(xs, 440.0, rate)` 
 
 `ui.label(id, "Thresh")` gives a knob another name, and `""` none.
 
+**Letters that belong to the surface:** `ui.canvas.relief(.Cut)` engraves the text and boxes after it, `.Raised` lets them stand out, `.Printed` lays ink on it, and `.Flat` is as ever. `Theme { words: .Cut }` does so for every control's own words.
+
 Build your own from `ui.canvas`. Between `ui.clip(rect)` and `ui.unclip()` nothing is drawn outside of `rect`. `ui.turn(rect, id)` makes any rectangle behave like a knob, with fine drag, wheel and double click, and `ui.normal(id)` says how far it's turned. `ui.drag` is for anything else, with a name for each, and `ui.drag_within` for a small handle on a large graph:
 
 ```blood
@@ -246,6 +248,8 @@ pub struct Halo { level: f32, tint: panel.Color }
 
 gpu.paint(mut ui, rect, Halo { level: ui.level(Meter.Out), tint: ui.theme.accent })  // in draw
 ```
+
+`gpu.paint_along(mut ui, from, to, wide, look)` does the same along a line, such as a string. `ui.canvas.rest()` says that what was drawn so far rarely changes: the card then keeps a picture of it, so a scene may be as costly as it likes and is still drawn once.
 
 A misspelled name doesn't compile, and `check` finds the rest. More in `mise run api Look`. Without a card, `gpu.paints(ui)` is false.
 

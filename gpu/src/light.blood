@@ -1,0 +1,178 @@
+/// Light and what it falls on, for [[Look]]s that show things rather than graphs.
+namespace gpu
+
+/// A program gets this too if it calls [[LIGHT_NAMES]]. x goes to the right, y down and z out of the screen, and colors are
+/// amounts of light, which `seen` makes a color for the screen of.
+///
+/// Everything stands in the same room, a dark theatre with a large lamp to the upper left, a narrow one on the right, and
+/// small ones along the ramp. A mirror shows them, and whatever is rough shows them blurred. That's what makes metal look
+/// like metal, and why two things on one panel look as if they were in one place.
+const LIGHT: str = r"
+fn boxed(x: f32, low: f32, high: f32, w: f32) -> f32 { return smoothstep(low - w, low + w, x) * (1.0 - smoothstep(high - w, high + w, x)); }
+fn eye() -> vec3f { return normalize(vec3f((frame.seed - 0.5) * -0.55, (frame.pad0 - 0.42) * -0.42, 1.0)); }
+fn room(d: vec3f, rough: f32) -> vec3f {
+    let w = 0.012 + 0.62 * rough;
+    let up = smoothstep(-0.35, 0.25, d.z);
+    let side = 1.0 - clamp(d.z, 0.0, 1.0);
+    var c = mix(vec3f(0.050, 0.046, 0.060), vec3f(0.080, 0.058, 0.050), smoothstep(-0.5, 0.7, d.y));
+    c += vec3f(0.150, 0.050, 0.045) * side * side * (0.55 + 0.45 * d.y);
+    // The far wall catches some of the lamp, so nothing that shines is ever quite black.
+    c += vec3f(0.60, 0.50, 0.40) * boxed(d.x, -0.95, 0.55, 0.35) * boxed(d.y, -0.45, -0.05, 0.22) * up * 0.42;
+    let key = boxed(d.x + 0.10 * d.y, -0.80, -0.26, w) * boxed(d.y, -0.88, -0.36, w);
+    let bars = 1.0 - 0.55 * boxed(d.x + 0.10 * d.y, -0.545, -0.525, 0.006 + 0.3 * rough) * smoothstep(0.35, 0.0, rough);
+    c += vec3f(7.4, 6.5, 5.3) * key * up * bars;
+    c += vec3f(2.3, 2.9, 3.9) * boxed(d.x, 0.60, 0.70, w) * boxed(d.y, -0.62, 0.36, w + 0.10) * up;
+    let small = smoothstep(0.42, 0.0, rough);
+    let bulb = vec2f(fract(d.x * 5.0) - 0.5, (d.y - 0.70) * 5.0);
+    c += vec3f(5.5, 3.1, 1.25) * small * exp(-dot(bulb, bulb) * 26.0) * up * step(abs(d.x), 0.7);
+    c += vec3f(0.42, 0.25, 0.13) * boxed(d.y, 0.55, 0.86, 0.10 + w) * up * step(-0.9, d.z);
+    return c;
+}
+fn daylight(n: vec3f) -> vec3f {
+    let key = max(dot(n, vec3f(-0.445, -0.585, 0.678)), 0.0);
+    let strip = max(dot(n, vec3f(0.80, -0.12, 0.588)), 0.0);
+    let ramp = max(dot(n, vec3f(0.0, 0.80, 0.60)), 0.0);
+    return vec3f(2.05, 1.86, 1.60) * key + vec3f(0.24, 0.30, 0.40) * strip + vec3f(0.30, 0.17, 0.085) * ramp + vec3f(0.115, 0.080, 0.085) * (0.6 + 0.4 * n.z);
+}
+fn lit_from(n: vec3f, v: vec3f, base: vec3f, metal: f32, rough: f32, open: f32) -> vec3f {
+    let nv = clamp(dot(n, v), 0.03, 1.0);
+    let r = reflect(-v, n);
+    let f0 = mix(vec3f(0.042), base, metal);
+    // How much a rough surface gives back at each angle, in the fit of Karis.
+    let q = vec4f(1.0 - rough, 0.0425 - 0.0275 * rough, 1.04 - 0.572 * rough, 0.022 * rough - 0.04);
+    let a = min(q.x * q.x, exp2(-9.28 * nv)) * q.x + q.y;
+    let part = f0 * (-1.04 * a + q.z) + clamp(1.04 * a + q.w, 0.0, 1.0);
+    let hidden = clamp(pow(nv + open, exp2(-16.0 * rough - 1.0)) - 1.0 + open, 0.0, 1.0);
+    return base * (1.0 - metal) * daylight(n) * open * 0.62 + room(r, rough) * part * hidden;
+}
+fn lit(n: vec3f, base: vec3f, metal: f32, rough: f32, open: f32) -> vec3f { return lit_from(n, eye(), base, metal, rough, open); }
+fn coated_from(under: vec3f, n: vec3f, v: vec3f, rough: f32, strong: f32) -> vec3f {
+    let f = strong * (0.042 + 0.958 * pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 5.0));
+    return under * (1.0 - f) + room(reflect(-v, n), rough) * f;
+}
+fn coated(under: vec3f, n: vec3f, rough: f32, strong: f32) -> vec3f { return coated_from(under, n, eye(), rough, strong); }
+fn pool() -> f32 {
+    let q = (vec2f(frame.seed, frame.pad0) - vec2f(0.40, 0.30)) * vec2f(1.05, 0.95);
+    return 0.56 + 0.72 * exp(-dot(q, q) * 4.2);
+}
+fn thread(way: vec2f, t: f32, base: vec3f, rough: f32, open: f32) -> vec3f {
+    let p = vec2f(frame.seed * 1160.0, frame.pad0 * 780.0);
+    let across = vec2f(-way.y, way.x);
+    let n = normalize(vec3f(across * t, sqrt(max(1.0 - t * t, 0.02))));
+    let a = normalize(vec3f(330.0, 128.0, 235.0) - vec3f(p, 0.0));
+    let b = normalize(vec3f(905.0, 236.0, 190.0) - vec3f(p, 0.0));
+    // Light runs along a string wherever that lies square to the middle between lamp and eye.
+    let ha = dot(vec3f(way, 0.0), normalize(a + vec3f(0.0, 0.0, 1.0)));
+    let hb = dot(vec3f(way, 0.0), normalize(b + vec3f(0.0, 0.0, 1.0)));
+    let k = mix(170.0, 18.0, rough);
+    let glint = vec3f(1.0, 0.90, 0.75) * (1.5 * pow(max(1.0 - ha * ha, 0.0), k) + 0.40 * pow(max(1.0 - ha * ha, 0.0), k * 0.12)) * smoothstep(-0.35, 0.75, dot(n, a));
+    let cold = vec3f(0.62, 0.78, 1.0) * (0.85 * pow(max(1.0 - hb * hb, 0.0), k) + 0.15 * pow(max(1.0 - hb * hb, 0.0), k * 0.12)) * smoothstep(-0.2, 0.8, dot(n, b));
+    // At its rim even a dull one mirrors what stands beside it: the red curtain, and the lit wood.
+    let f = pow(1.0 - n.z, 3.0);
+    let beside = mix(vec3f(0.50, 0.17, 0.10), vec3f(0.30, 0.30, 0.36), step(0.0, n.x));
+    return (base * (0.13 + glint + cold) + (glint + cold) * 0.10 + beside * f * 0.55) * open;
+}
+fn seen(light: vec3f) -> vec3f {
+    // What is very bright goes towards white, as on film.
+    let most = max(light.r, max(light.g, light.b));
+    let x = max(mix(light, vec3f(most), 0.07 + 0.24 * smoothstep(0.6, 3.2, most)), vec3f(0.0)) * pool();
+    let c = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));
+    return pow(c, vec3f(1.0 / 2.2));
+}
+fn paint_of(c: vec4f) -> vec3f { return pow(c.rgb, vec3f(2.2)); }
+fn facing(p: vec2f, half: vec2f, round: f32, wide: f32) -> vec4f {
+    let q = abs(p) - half + round;
+    let d = length(max(q, vec2f(0.0))) + min(max(q.x, q.y), 0.0) - round;
+    var g = select(vec2f(0.0, 1.0), vec2f(1.0, 0.0), q.x > q.y);
+    if (q.x > 0.0 && q.y > 0.0) { g = normalize(q); }
+    let t = clamp(1.0 + d / wide, 0.0, 1.0);
+    let lean = t * t * 0.96;
+    return vec4f(g * sign(p) * lean, sqrt(1.0 - lean * lean), d);
+}
+fn rubbed(p: vec2f) -> vec2f {
+    let a = gnoise(p);
+    return vec2f(gnoise(p + vec2f(0.35, 0.0)) - a, gnoise(p + vec2f(0.0, 0.35)) - a) * 2.857;
+}
+fn timber(p: vec2f, figure: f32) -> vec2f {
+    let bend = 9.0 * gnoise(p * vec2f(0.006, 0.021) + 3.0) + 2.4 * gnoise(p * vec2f(0.019, 0.06) + 11.0);
+    let y = p.y + bend;
+    let rings = 0.5 + 0.5 * sin(y * 0.62 + 3.0 * gnoise(vec2f(p.x * 0.004, y * 0.05)));
+    let pores = gnoise(vec2f(p.x * 0.045, y * 2.1)) * 0.5 + gnoise(vec2f(p.x * 0.11, y * 4.7)) * 0.35;
+    let flame = gnoise(vec2f(p.x * 0.085 + bend * 0.16, p.y * 0.012)) + 0.5 * gnoise(vec2f(p.x * 0.19 + bend * 0.2, p.y * 0.02 + 7.0));
+    return vec2f(clamp(0.42 + 0.34 * (rings - 0.5) + 0.55 * pores, 0.0, 1.0), flame * figure * 0.62);
+}
+fn scratches(p: vec2f) -> f32 {
+    // What a cloth leaves in years of wiping: short arcs, finer than a hair, that hardly show one by one.
+    var all = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let k = f32(i);
+        let size = vec2f(9.0 + 4.0 * k, 2.2 + 0.7 * k);
+        let q = rot2(p, 0.35 + 0.8 * k + 0.5 * sin(p.x * 0.011 + k) + 0.5 * sin(p.y * 0.017)) / size + 17.0 * k;
+        let id = floor(q); let u = fract(q);
+        let h = hash32(id + 5.0 * k);
+        let y = 0.5 + (h.x - 0.5) * 0.5 + 0.35 * (h.y - 0.5) * (4.0 * u.x * (1.0 - u.x) - 0.5);
+        let ends = smoothstep(0.0, 0.35, u.x) * smoothstep(1.0, 0.65, u.x);
+        all += smoothstep(0.24, 0.0, abs(u.y - y) * size.y) * ends * step(0.5, h.z) * (0.15 + 0.35 * h.x);
+    }
+    return min(all, 1.0) * (0.15 + 0.85 * smoothstep(0.35, 0.85, vnoise(p * 0.013 + 50.0)));
+}
+fn prints(p: vec2f) -> f32 {
+    let q = p / 58.0; let id = floor(q);
+    let h = hash32(id + 3.0);
+    let o = rot2((fract(q) - 0.25 - 0.5 * h.xy) * 58.0, (h.z - 0.5) * 1.6);
+    let r = length(o / vec2f(6.0, 8.6));
+    let ridge = 0.5 + 0.5 * sin(length(o + vec2f(0.0, 3.0)) * 4.6 + 2.0 * gnoise(o * 0.3 + h.xy * 9.0));
+    return smoothstep(1.0, 0.45, r) * (0.35 + 0.65 * ridge) * step(0.62, hash12(id + 40.0)) * (0.55 + 0.45 * vnoise(p * 0.4));
+}
+fn dusty(p: vec2f) -> f32 {
+    let film = smoothstep(0.30, 0.95, 0.55 * vnoise(p * 0.021 + 4.0) + 0.30 * vnoise(p * 0.09) + 0.25 * vnoise(p * 0.9));
+    let id = floor(p / 2.6); let h = hash32(id);
+    let speck = smoothstep(0.62, 0.10, length((fract(p / 2.6) - 0.2 - 0.6 * h.xy) * 2.6)) * step(0.90, h.z);
+    let far = floor(p / 23.0); let g = hash32(far + 9.0);
+    let o = rot2((fract(p / 23.0) - 0.25 - 0.5 * g.xy) * 23.0, g.z * 6.283);
+    let hair = smoothstep(0.40, 0.0, abs(o.y - 0.12 * o.x * o.x + 0.8)) * smoothstep(3.6, 2.6, abs(o.x)) * step(0.80, hash12(far + 2.0));
+    return clamp(film * 0.45 + speck * 0.75 + hair * 0.5, 0.0, 1.0);
+}
+fn stains(p: vec2f) -> f32 {
+    let q = p + 9.0 * vec2f(gnoise(p * 0.05), gnoise(p * 0.05 + 30.0));
+    return clamp(0.5 + 0.9 * gnoise(q * 0.028) + 0.55 * gnoise(q * 0.075 + 8.0) + 0.32 * gnoise(q * 0.23) + 0.18 * gnoise(q * 0.8), 0.0, 1.0);
+}
+"
+/// What there is to call, and what the compiler is told of it.
+///
+/// - `lit(n, base, metal, rough, open)`: the light that comes off a surface which faces `n`. `base` is its paint, or the color of its
+///   metal, `metal` and `rough` go from 0 to 1, and `open` is how much of the room reaches it, for corners and shadows.
+/// - `coated(under, n, rough, strong)`: the same under lacquer.
+/// - `lit_from` and `coated_from` also take where they are looked at from. For the others that's `eye()`, which is further to the side
+///   at the panel's edges, so that a flat surface isn't the same all over.
+/// - `room(d, rough)`: what is to be seen in direction `d`. `daylight(n)`: how much light falls on what faces `n`.
+/// - `seen(light)`: as a color for the screen. `paint_of(color)`: a [[panel.Color]] as paint.
+/// - `thread(way, t, base, rough, open)`: a string or wire that points `way`, `t` from -1 to 1 across it, with the lamps running along it.
+/// - `pool()`: how much light falls on this part of the panel. `seen` has it already.
+/// - `facing(p, half, round, wide)`: which way a box with rounded edges faces at `p`, and in `w` how far outside of it that is.
+/// - `rubbed(p)`: small dents, to add to `n.xy` before `normalize`.
+/// - `timber(p, figure)`: wood whose grain runs along x, with `p` in points: how light it is from 0 to 1, and how its flames shimmer.
+/// - `scratches(p)`, `prints(p)`, `dusty(p)` and `stains(p)`: the swirls of a cloth, fingerprints, dust with a hair in it, and blotches such as those of
+///   tarnish, each from 0 to 1 with `p` in points. Nothing that's been used is without them, and what is looks drawn.
+const LIGHT_NAMES: str = "fn boxed(x: f32, low: f32, high: f32, w: f32) -> f32 { return 0.0; }
+fn eye() -> vec3f { return vec3f(0.0); }
+fn room(d: vec3f, rough: f32) -> vec3f { return vec3f(0.0); }
+fn daylight(n: vec3f) -> vec3f { return vec3f(0.0); }
+fn lit_from(n: vec3f, v: vec3f, base: vec3f, metal: f32, rough: f32, open: f32) -> vec3f { return vec3f(0.0); }
+fn lit(n: vec3f, base: vec3f, metal: f32, rough: f32, open: f32) -> vec3f { return vec3f(0.0); }
+fn coated_from(under: vec3f, n: vec3f, v: vec3f, rough: f32, strong: f32) -> vec3f { return vec3f(0.0); }
+fn coated(under: vec3f, n: vec3f, rough: f32, strong: f32) -> vec3f { return vec3f(0.0); }
+fn pool() -> f32 { return 0.0; }
+fn thread(way: vec2f, t: f32, base: vec3f, rough: f32, open: f32) -> vec3f { return vec3f(0.0); }
+fn seen(light: vec3f) -> vec3f { return vec3f(0.0); }
+fn paint_of(c: vec4f) -> vec3f { return vec3f(0.0); }
+fn facing(p: vec2f, half: vec2f, round: f32, wide: f32) -> vec4f { return vec4f(0.0); }
+fn rubbed(p: vec2f) -> vec2f { return vec2f(0.0); }
+fn timber(p: vec2f, figure: f32) -> vec2f { return vec2f(0.0); }
+fn scratches(p: vec2f) -> f32 { return 0.0; }
+fn prints(p: vec2f) -> f32 { return 0.0; }
+fn dusty(p: vec2f) -> f32 { return 0.0; }
+fn stains(p: vec2f) -> f32 { return 0.0; }
+"
+/// Whether a program has anything to do with light.
+fn is_lit(source: str) -> bool { source.contains("seen(") && !source.contains("fn seen(") }

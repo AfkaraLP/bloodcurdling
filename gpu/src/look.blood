@@ -54,6 +54,18 @@ pub struct LookAttrs {
 /// grain(px: vec2f, amount: f32) -> f32
 /// sd_round_box(p: vec2f, b: vec2f, r: f32) -> f32
 /// ```
+///
+/// A program that ends in `seen(..)` can show things of metal, wood or lacquer in a lit room:
+///
+/// ```wgsl
+/// fn shade(uv: vec2f, px: vec2f) -> vec4f {
+///     let at = facing(px - frame.resolution * 0.5, frame.resolution * 0.5 - 4.0, 12.0, 8.0);
+///     let brass = lit(at.xyz, vec3f(0.89, 0.62, 0.28), 1.0, 0.25, 1.0);
+///     return vec4f(seen(brass), clamp(0.5 - at.w, 0.0, 1.0));
+/// }
+/// ```
+///
+/// `gpu/src/light.blood` says what else there is.
 @deriver(gpu.derive_look, attrs: gpu.LookAttrs, uses: [gpu.internal.row, gpu.internal.one, gpu.internal.two, gpu.internal.four, gpu.internal.gap, gpu.internal.join])
 pub trait Look {
     /// The program, with the struct it reads.
@@ -63,14 +75,12 @@ pub trait Look {
 }
 
 /// What every program can read.
-const FRAME: str = "struct Frame { resolution: vec2f, time: f32, dpr: f32, pointer: vec2f, seed: f32, pad0: f32, }
+const FRAME: str = "const PI: f32 = 3.14159265; const TAU: f32 = 6.28318531; struct Frame { resolution: vec2f, time: f32, dpr: f32, pointer: vec2f, seed: f32, pad0: f32, }
 @group(0) @binding(0) var<uniform> frame: Frame;
 "
 /// What it can call besides WGSL's own, from the `shader` package. The compiler only needs to know what they take: the
 /// whole text is more than it can read while it compiles.
-priv const HELPERS: str = "const PI: f32 = 3.14159265;
-const TAU: f32 = 6.28318531;
-fn pcg3d(v0: vec3u) -> vec3u { return vec3u(0u); }
+priv const HELPERS: str = "fn pcg3d(v0: vec3u) -> vec3u { return vec3u(0u); }
 fn u01(h: u32) -> f32 { return 0.0; }
 fn cell_u(p: vec2f) -> vec2u { return vec2u(0u); }
 fn hash12(p: vec2f) -> f32 { return 0.0; }
@@ -167,12 +177,14 @@ priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused
     }
     let end = (4 - at % 4) % 4
     if end > 0 { let n = std.meta.u64_lit(mut b, end); parts.push(quote { $gap($n) }) }
+    // Many of them lie in a row on the card, and there C's rules and the card's would differ about where the next begins.
+    for k in 0..end { head.push("gpuPad$k: f32, ") }
     head.push("} $calls\n")
     // `FRAME` is two lines and `head` a third. The program's first line is what follows `r"`.
     let last = source.split("\n").len()
-    // The compiler has the memory to read some 5000 characters of it. Of more it only looks up the names.
-    if source.len() > 5000 { names_are_there(source, names)? } else { let _ = try { shader.parse("$FRAME$head$source\n$PARAMS$HELPERS")? } catch { e => fail no("", "line ${std.num.clamp(e.line, 4, last + 3) - 3} of the program: ${e.msg}") } }
-    let text = std.meta.str_lit(mut b, "$head$source")
+    // The compiler has the memory to read some 3800 characters of it, if they are dense. Of more it only looks up the names.
+    if source.len() > 3800 { names_are_there(source, names)? } else { let _ = try { shader.parse("$FRAME$head$source\n$PARAMS$HELPERS${if is_lit(source) { LIGHT_NAMES } else { "" }}")? } catch { e => fail no("", "line ${std.num.clamp(e.line, 4, last + 3) - 3} of the program: ${e.msg}") } }
+    let text = std.meta.str_lit(mut b, "$head$source${if is_lit(source) { "\n$LIGHT" } else { "" }}")
     std.meta.emit(b, [
         std.meta.ImplFn { name: "wgsl", overflow: .Default, body: text }
         std.meta.ImplFn { name: "numbers", overflow: .Default, body: quote { $join([..$parts]) } }

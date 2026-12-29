@@ -202,7 +202,7 @@ Whole plugins, each raised from the grave by an AI in one night (well, half an h
 
 | | |
 |---|---|
-| 🎸 [`catgut`](examples/catgut/src/catgut.blood) | six electric guitars made of nothing but physics, with hands, pedals, amps and squeaky fingers |
+| 🎸 [`catgut`](examples/catgut/src/catgut.blood) | eight electric guitars, two basses, an acoustic and a ukulele, made of nothing but physics and held against recordings of real ones, with hands, pedals, amps and squeaky fingers |
 | 🎹 [`guignol`](examples/guignol/src/guignol.blood) | eight pianos, 88 keys of strings, felt, wood and iron each, one of them copied key by key from a real baby grand, and a ninth that you sew together yourself |
 | 🩸 [`sanguine`](examples/sanguine/src/sanguine.blood) | a tube amp that sags, glows and lets you drag the microphone, every pixel painted by hand |
 | 🔪 [`autopsy`](examples/autopsy/src/autopsy.blood) | a sampler: cut a WAV open and lay its pieces out on the keys |

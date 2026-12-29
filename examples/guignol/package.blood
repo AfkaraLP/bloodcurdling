@@ -5,6 +5,7 @@ Package {
     deps: [
         Dep { name: "vst", allow_ffi: true }
         Dep { name: "panel", allow_ffi: true }
+        Dep { name: "gpu", allow_ffi: true }
         Dep { name: "surface", allow_ffi: true }
         Dep { name: "studio", allow_ffi: true }
         Dep { name: "dsp" }

@@ -3,7 +3,7 @@
 namespace catgut
 
 @derive(Copy, Eq, vst.Choice)
-pub enum Cab { @vst.Choice(name: "1x12") One, @vst.Choice(name: "2x12") Two, @vst.Choice(name: "4x12") Four, @vst.Choice(name: "Off") Off }
+pub enum Cab { @vst.Choice(name: "1x12") One, @vst.Choice(name: "2x12") Two, @vst.Choice(name: "4x12") Four, @vst.Choice(name: "Off") Off, @vst.Choice(name: "8x10") Eight }
 /// Seconds that it may last.
 pub const LONGEST: f32 = 0.2
 
@@ -15,8 +15,76 @@ priv fn Cab.box_(c: Cab) -> Box {
         .One => Box { low: 88.0, thump: 128.0, thump_db: 3.0, hollow: 480.0, hollow_db: -3.0, bite: 2900.0, bite_db: 3.5, top: 5600.0, bounce: 0.05, seed: 0.21 }
         .Two => Box { low: 76.0, thump: 112.0, thump_db: 3.5, hollow: 440.0, hollow_db: -4.0, bite: 2700.0, bite_db: 4.0, top: 5300.0, bounce: 0.13, seed: 0.58 }
         .Four => Box { low: 66.0, thump: 104.0, thump_db: 5.0, hollow: 410.0, hollow_db: -5.5, bite: 2450.0, bite_db: 5.0, top: 5000.0, bounce: 0.19, seed: 0.87 }
+        // Eight small ones in a closed box as tall as a child, for a bass.
+        .Eight => Box { low: 41.0, thump: 74.0, thump_db: 4.0, hollow: 520.0, hollow_db: -3.0, bite: 1900.0, bite_db: 3.0, top: 4300.0, bounce: 0.16, seed: 0.33 }
         .Off => Box { low: 20.0, thump: 100.0, thump_db: 0.0, hollow: 400.0, hollow_db: 0.0, bite: 3000.0, bite_db: 0.0, top: 20_000.0, bounce: 0.0, seed: 0.0 }
     }
+}
+/// Which of the measured speakers is in it, if any.
+priv fn Cab.speaker(c: Cab) -> Option<[f32; 207]> { match c { .One => .Some(WARM), .Two => .Some(EVEN), .Four => .Some(HARD), _ => .None } }
+/// What sounds as loud as `curve` at every pitch, and does so as soon as it can: that's how a cone moves.
+priv fn click_of(curve: [f32; 207], rate: f32) -> Vec<f32> {
+    let size: u64 = 8192
+    while size.to_f32() < rate * 0.16 { size *= 2 }
+    let half = size / 2
+    let (re, im): (Vec<f32>, Vec<f32>) = (Vec.filled(size, 0.0), Vec.filled(size, 0.0))
+    for k in 0..half + 1 {
+        let hz = (k.to_f32() * rate / size.to_f32()).max(1.0)
+        let at = 24.0 * dsp.log2(hz / FIRST)
+        let last = (CURVE - 1).to_f32()
+        let db = if at <= 0.0 { curve[0] + at * 0.6 } else if at >= last { curve[CURVE - 1] - (at - last) * 1.0 } else { let i = at.to_u64(); dsp.mix(curve[i], curve[i + 1], at - i.to_f32()) }
+        // The logarithm of the level.
+        re[k] = db.max(-90.0) * 0.115_129_25
+        if k > 0 && k < half { re[size - k] = re[k] }
+    }
+    // What of the logarithm comes before the click is folded onto what comes after it.
+    let fft = dsp.Fft.new(size)
+    fft.backward(mut re, mut im)
+    for i in 0..size {
+        im[i] = 0.0
+        if i > half { re[i] = 0.0 } else if i > 0 && i < half { re[i] *= 2.0 }
+    }
+    fft.forward(mut re, mut im)
+    for k in 0..size {
+        let level = re[k].exp()
+        let (sine, cosine) = im[k].sin_cos()
+        re[k] = level * cosine
+        im[k] = level * sine
+    }
+    fft.backward(mut re, mut im)
+    move re
+}
+/// Where the microphones stood that the speakers were measured with, as far as the knobs go.
+priv const THERE: (f32, f32) = (0.35, 0.2)
+/// A measured speaker, and what a microphone would hear of it from elsewhere.
+priv fn measured(curve: [f32; 207], b: Box, edge: f32, away: f32, ribbon: bool, rate: f32) -> Vec<f32> {
+    let (aside, back) = (edge - THERE.0, away - THERE.1)
+    let filters = [
+        dsp.Filter.new(dsp.high_shelf(2600.0, 0.6, -9.0 * aside - (if ribbon { 2.5 } else { 0.0 }), rate))
+        dsp.Filter.new(dsp.low_pass((9500.0 * dsp.exp2(-0.9 * aside.max(0.0)) * (if ribbon { 0.7 } else { 1.0 })).min(rate * 0.4), 0.7, rate))
+        dsp.Filter.new(dsp.low_shelf(190.0, 0.7, (if ribbon { 2.0 } else { 0.0 }) - 5.0 * back, rate))
+        dsp.Filter.new(dsp.bell(b.hollow, 0.7, 2.5 * aside, rate))
+        dsp.Filter.new(dsp.high_pass(30.0, 0.7, rate))
+    ]
+    let (click, count) = (click_of(curve, rate), (rate * 0.12).to_u64())
+    let all: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        let x = click[i]
+        for f in mut filters { x = f.next(x) }
+        all.push(x)
+    }
+    // Farther away, more of the floor and the room comes along.
+    if back > 0.0 {
+        let direct = all.clone()
+        for l in [(0.0025f32, 0.34f32, 3200.0f32), (0.0094, 0.15, 2100.0)] {
+            let (seconds, amount, dark) = l
+            let (dull, start) = (dsp.Gentle.new(dark, rate), (seconds * rate).to_u64())
+            for i in start..count { all[i] = all[i] + amount * back * dull.low(direct[i - start]) }
+        }
+    }
+    let fade = (count / 4).to_f32()
+    for i in 0..count { all[i] = all[i] * ((count - i).to_f32() / fade).min(1.0) }
+    all
 }
 /// What one microphone hears of a click, `edge` from 0 for the middle of the cone to 1 for its rim, `away` from 0 for the grille to 1 for half a metre.
 /// A `ribbon` is darker and warmer than a stage microphone.
@@ -73,8 +141,11 @@ priv fn heard(b: Box, edge: f32, away: f32, ribbon: bool, rate: f32) -> Vec<f32>
 pub fn Cab.response(c: Cab, edge: f32, away: f32, rate: f32) -> [Vec<f32>; 2] {
     if c == .Off { return [[1.0f32], [1.0f32]] }
     let b = c.box_()
-    let one = evened(heard(b, edge, away, false, rate), rate)
-    let two = evened(heard(b, (edge * 0.7 + 0.35).min(1.0), (away * 0.8 + 0.12).min(1.0), true, rate), rate)
+    let there = ((edge * 0.7 + 0.35).min(1.0), (away * 0.8 + 0.12).min(1.0))
+    let (one, two) = match c.speaker() {
+        .Some(curve) => (evened(measured(curve, b, edge, away, false, rate), rate), evened(measured(curve, b, there.0, there.1, true, rate), rate))
+        .None => (evened(heard(b, edge, away, false, rate), rate), evened(heard(b, there.0, there.1, true, rate), rate))
+    }
     let left = [one[i] * 0.66 + two[i] * 0.34 for i in 0..one.len()]
     let right = [one[i] * 0.42 + two[i] * 0.58 for i in 0..one.len()]
     [evened(left, rate), evened(right, rate)]

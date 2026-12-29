@@ -16,6 +16,7 @@ priv fn bare(rate: f32) -> vst.Rehearsal<Catgut, Params> {
     r
 }
 priv fn play(mut r: vst.Rehearsal<Catgut, Params>, frames: u64) -> Vec<f32> { r.play(frames) { _, _ => 0.0 }[0].clone() }
+priv fn loud(xs: Vec<f32>) -> f32 { let sum = 0.0f32; for x in xs { sum += x * x }; (sum / xs.len().to_f32()).sqrt() }
 /// Presses all of `notes` at once, and says which strings were struck for it, in their order.
 priv fn struck(mut r: vst.Rehearsal<Catgut, Params>, notes: [u8], frames: u64) -> Vec<(u64, i32)> {
     for n in notes { r.press(n, 0.8) }
@@ -27,14 +28,16 @@ priv fn struck(mut r: vst.Rehearsal<Catgut, Params>, notes: [u8], frames: u64) -
 }
 
 test "every guitar is in tune, all over its neck and at any rate" {
-    for guitar in 0..6 {
+    for guitar in 0..12 {
         for rate in [44100.0f32, 96000.0] {
             let r = bare(rate)
             r.set(Params.Id.Guitar, guitar.to_f32())
-            for note in [40u8, 47, 55, 66, 77, 84] {
+            for note in (if guitar == 9 { [60u8, 62, 65, 69, 74, 81] } else if guitar == 11 { [25u8, 30, 38, 47, 57, 67] } else if guitar == 6 || guitar == 7 { [28u8, 35, 40, 47, 55, 60] } else { [40u8, 47, 55, 66, 77, 84] }) {
                 r.press(note, 0.5)
                 let _ = play(mut r, (rate * 0.25).to_u64())
-                let off = vst.cents_off(play(mut r, (rate * 0.5).to_u64()), dsp.note_hz(note.to_f32()), rate)
+                // The very lowest are hardly there at their own pitch, for a pickup as for an ear, but well an octave above.
+                let hz = dsp.note_hz(note.to_f32()) * (if note < 34 { 2.0 } else { 1.0 })
+                let off = vst.cents_off(play(mut r, (rate * 0.5).to_u64()), hz, rate)
                 assert off.abs() < 10.0
                 r.release(note)
                 let _ = play(mut r, (rate * 0.3).to_u64())
@@ -53,6 +56,37 @@ test "chords are held the way guitarists hold them" {
         ([41, 45, 48], [1, 3, 3, 2, 1, 1])
     ]
     for k in known { let (notes, shape) = k; assert find_shape(STANDARD, notes) == shape }
+}
+
+test "a ukulele is held like one, though its first string is a high one" {
+    let keys = Guitar.Imp.keys(.Standard)
+    assert keys == [67, 60, 64, 69, ABSENT, ABSENT]
+    let known: [([i32; 3], [i32; 4]); 4] = [([60, 64, 67], [0, 0, 0, 3]), ([67, 71, 74], [0, 2, 3, 2]), ([65, 69, 72], [2, 0, 1, 0]), ([69, 72, 76], [2, 0, 0, 0])]
+    for k in known { let (notes, shape) = k; let found = find_shape(keys, notes); for i in 0..4 { assert found[i] == shape[i] } }
+    // The lowest note goes to the second string.
+    assert find_frets(keys, 17, [60, 64, 69], 1, [false; 6]) == [-1, 0, 0, 0, -1, -1]
+}
+
+test "a bass has its own keys for a touch, below its own notes" {
+    let keys = Guitar.Gallows.keys(.Standard)
+    assert job_of(keys, 28) == .Note && job_of(keys, 13) == .Touch(.PalmMute) && job_of(keys, 11) == .Touch(.Slap)
+    assert job_of(STANDARD, 28) == .Touch(.Pinch) && job_of(STANDARD, 23) == .Touch(.Slap) && job_of(STANDARD, 40) == .Note
+    let r = bare(RATE)
+    r.set(Params.Id.Guitar, 6.0)
+    let _ = play(mut r, 4800)
+    assert struck(mut r, [28], 4800) == [(0, 0)]
+}
+
+test "harmonics are found on open strings" {
+    // At the seventh fret of the A string.
+    if find_nodes(STANDARD, [64]) is .Some((who, parts)) { assert who == [-1, 0, -1, -1, -1, -1] && parts == [0, 3, 0, 0, 0, 0] } else { assert false }
+    assert find_nodes(STANDARD, [41]) is .None
+    let r = bare(RATE)
+    r.set(Params.Id.Touch, 3.0)
+    r.press(76, 0.8)
+    let _ = play(mut r, 12000)
+    let out = play(mut r, 24000)
+    assert vst.strength(out, 659.26, RATE) > 8.0 * vst.strength(out, 329.63, RATE)
 }
 
 test "no chord is met with silence" {
@@ -92,7 +126,40 @@ test "a palm shortens a note, and a dead one is hardly a note at all" {
         let _ = play(mut r, 24000)
         left[touch] = vst.loudness(play(mut r, 9600))
     }
-    assert left[1] < left[0] * 0.1 && left[2] < left[1]
+    assert left[1] < left[0] * 0.2 && left[2] < left[1] * 0.2
+}
+
+test "a palm leaves even the lowest string its weight, and takes its edge" {
+    for (guitar, note) in [(4.0f32, 40u8), (6.0, 28), (11.0, 25)] {
+        let r = bare(RATE)
+        r.set(Params.Id.Guitar, guitar)
+        r.set(Params.Id.Touch, 1.0)
+        let _ = play(mut r, 4800)
+        r.press(note, 0.8)
+        let _ = play(mut r, 480)
+        let first = play(mut r, 2400)
+        let _ = play(mut r, 4320)
+        let later = play(mut r, 2400)
+        assert loud(later) > loud(first) * 0.25
+        // A tenth of a second in, there's nothing left up here.
+        let hz = dsp.note_hz(note.to_f32())
+        let part = (1500.0 / hz).round()
+        assert vst.strength(later, hz * part, RATE) < vst.strength(first, hz * part, RATE) * 0.2
+    }
+}
+
+test "a palm ends with its key, even on another guitar" {
+    let r = bare(RATE)
+    // This key is a palm on most of them, and the lowest string of nine.
+    r.press(25, 0.8)
+    let _ = play(mut r, 480)
+    r.set(Params.Id.Guitar, 11.0)
+    let _ = play(mut r, 480)
+    r.release(25)
+    let _ = play(mut r, 4800)
+    r.press(37, 0.8)
+    let _ = play(mut r, 24000)
+    assert loud(play(mut r, 4800)) > 0.003
 }
 
 test "a harmonic has only the even overtones of the string it's on" {
@@ -194,10 +261,11 @@ test "somebody's own cabinet takes the place of the built-in one" {
 
 test "the pick and the microphone go where they're dragged" {
     let w = panel.Rehearsal.new<Face, Catgut, Params>()
-    let k = per_mm(Guitar.Banshee.build().scale)
-    let x = SADDLE - picked_at(0.35) * k
+    let l = Guitar.Banshee.lay()
+    let k = l.per_mm(Guitar.Banshee.build().scale)
+    let x = l.saddle - Guitar.Banshee.build().picked_at(0.6) * k
     w.press(x, MIDDLE + 50.0)
-    w.drag_to(SADDLE - picked_at(1.0) * k, MIDDLE)
+    w.drag_to(l.saddle - Guitar.Banshee.build().picked_at(1.0) * k, MIDDLE)
     w.release()
     assert w.value(Params.Id.Place) > 0.98
     let a = mic_area(.Two)
@@ -209,7 +277,7 @@ test "the pick and the microphone go where they're dragged" {
 
 test "the guitars, amps, pedals and the switch can be clicked" {
     let w = panel.Rehearsal.new<Face, Catgut, Params>()
-    w.click(14.0 + 84.0 * 4.5, 62.0)
+    w.click(guitar_tab(4).center().x, guitar_tab(4).center().y)
     assert w.value(Params.Id.Guitar) == 4.0
     w.click(head().x + 70.0 + (head().width - 140.0) * 0.9, head().y + 16.0)
     assert w.value(Params.Id.Amp) == 4.0
@@ -223,7 +291,8 @@ test "the guitars, amps, pedals and the switch can be clicked" {
     assert w.value(Params.Id.Echo) > 0.0
     w.click(echo.x, echo.y)
     assert w.value(Params.Id.Echo) == 0.0
-    w.click(switch().x + 24.0, switch().y)
+    let lever = Guitar.Reaper.switch()
+    w.click(lever.x + 24.0, lever.y)
     assert w.value(Params.Id.Pickup) == 4.0
 }
 
@@ -240,8 +309,143 @@ test "a pattern is painted, and its strokes take turns" {
     for want in [2.0f32, 3.0, 0.0, 1.0] { w.click(top.x, top.y); assert w.ui.kept(cell(0, 0)) == want }
 }
 
+test "whoever takes up another kind of guitar gets what goes with it" {
+    let w = panel.Rehearsal.new<Face, Catgut, Params>()
+    for k in [(6u64, 1.0f32, 4.0f32), (8, 0.0, 3.0), (0, 1.0, 1.0)] {
+        let (tab, amp, cab) = k
+        w.click(guitar_tab(tab).center().x, guitar_tab(tab).center().y)
+        assert w.value(Params.Id.Guitar) == tab.to_f32() && w.value(Params.Id.Amp) == amp && w.value(Params.Id.Cab) == cab
+    }
+}
+
 test "the neck knows its strings and frets" {
-    let place = panel.Point { x: (fret_x(4.0) + fret_x(5.0)) * 0.5, y: string_y(1, fret_x(5.0)) }
-    assert under(place, 22) == (1, 5)
-    assert under(panel.Point { x: NUT - 10.0, y: string_y(5, NUT) }, 22) == (5, 0)
+    for g in [Guitar.Banshee, .Gallows, .Imp] {
+        let l = g.lay()
+        let place = panel.Point { x: (l.fret_x(4.0) + l.fret_x(5.0)) * 0.5, y: l.string_y(1, l.fret_x(5.0)) }
+        assert under(l, place, 17) == (1, 5)
+        assert under(l, panel.Point { x: l.nut - 10.0, y: l.string_y(3, l.nut) }, 17) == (3, 0)
+    }
+}
+
+test "strings that lie right on their frets rattle, and never get louder by it" {
+    for guitar in [0.0f32, 6.0, 8.0, 9.0, 11.0] {
+        let r = bare(RATE)
+        r.set(Params.Id.Guitar, guitar)
+        r.set(Params.Id.Action, 1.0)
+        for notes in [[55u8, 60, 64, 67], [72, 76, 79, 84], [40, 52, 59, 88]] {
+            for n in notes { r.press(n, 1.0) }
+            let early = vst.peak(play(mut r, 12000))
+            let _ = play(mut r, 36000)
+            assert early < 4.0 && vst.peak(play(mut r, 12000)) < early
+            for n in notes { r.release(n) }
+            let _ = play(mut r, 24000)
+        }
+    }
+}
+
+test "a closed gate leaves nothing of a string that has almost faded, and never cuts one that was just struck" {
+    let last = [0.0f32; 2]
+    for i in 0..2 {
+        let r = bare(RATE)
+        r.set(Params.Id.Gate, i.to_f32())
+        r.press(40, 0.9)
+        assert vst.peak(play(mut r, 9600)) > 0.1
+        r.release(40)
+        let _ = play(mut r, 14400)
+        last[i] = vst.peak(play(mut r, 4800))
+    }
+    assert last[1] < 0.000_01 && last[1] <= last[0]
+}
+
+test "no preset plays by itself or changes the notes, and each strikes just what is pressed" {
+    for preset in Catgut.presets() { for set in preset.set { assert !set.starts_with("Pattern=") && !set.starts_with("Voicing=") } }
+    for voicing in [0.0f32, 1.0] {
+        let r = bare(RATE)
+        r.set(Params.Id.Human, 1.0)
+        r.set(Params.Id.Voicing, voicing)
+        for n in [40u8, 47, 52, 56] { r.press(n, 0.8) }
+        let _ = play(mut r, 12000)
+        assert r.marks().len() >= 4
+        // One more on top leaves the others alone, as often as it's played.
+        for _ in 0..3 {
+            r.press(64, 0.8)
+            let _ = play(mut r, 12000)
+            let marks = r.marks()
+            assert marks.len() == 1 && marks[0][0] == 5.0
+            r.release(64)
+            let _ = play(mut r, 12000)
+            assert r.marks().len() == 0
+        }
+    }
+}
+
+test "a string that's struck again rings on like the first time" {
+    for guitar in [0.0f32, 6.0, 8.0, 9.0] {
+        let r = bare(48000.0)
+        r.set(Params.Id.Guitar, guitar)
+        let n: u8 = if guitar == 6.0 { 38 } else { 62 }
+        let after: [f32; 2] = [0.0, 0.0]
+        for i in 0..2 {
+            r.press(n, 0.7)
+            let _ = play(mut r, 7200)
+            after[i] = loud(play(mut r, 4800))
+            let _ = play(mut r, 7200)
+            // The next one follows at once, as in most of what a sequencer plays.
+            r.release(n)
+            let _ = play(mut r, 256)
+        }
+        assert after[1] > after[0] * 0.6
+    }
+}
+
+test "strings that were played before still ring along on an acoustic" {
+    // What's left once a high note is over: the open strings beside it.
+    let left: [f32; 2] = [0.0, 0.0]
+    for used in 0..2 {
+        let r = bare(48000.0)
+        r.set(Params.Id.Guitar, 8.0)
+        r.set(Params.Id.Noise, 0.5)
+        if used == 1 {
+            for n in [42u8, 47, 52, 57, 61] { r.press(n, 0.6) }
+            let _ = play(mut r, 9600)
+            for n in [42u8, 47, 52, 57, 61] { r.release(n) }
+            let _ = play(mut r, 96_000)
+        }
+        r.press(77, 0.9)
+        let _ = play(mut r, 9600)
+        r.release(77)
+        let _ = play(mut r, 19_200)
+        left[used] = loud(play(mut r, 9600))
+    }
+    assert left[1] > left[0] * 0.5
+}
+
+test "an acoustic that nobody plays any more falls silent" {
+    for guitar in [8.0f32, 9.0] {
+        let r = bare(48000.0)
+        r.set(Params.Id.Guitar, guitar)
+        let _ = play(mut r, 4800)
+        r.press(69, 0.9)
+        let _ = play(mut r, 24_000)
+        r.release(69)
+        let _ = play(mut r, 48_000 * 8)
+        // Not only quiet: its strings are asleep, and cost nothing.
+        assert loud(play(mut r, 4800)) == 0.0
+    }
+}
+
+test "a MIDI guitar has a channel for each string" {
+    let r = bare(48000.0)
+    r.set(Params.Id.Voicing, 2.0)
+    // The same note on three strings: 5 frets apart, and once 4.
+    for (channel, string, fret) in [(0u8, 5u64, 0i32), (1, 4, 5), (2, 3, 9)] {
+        r.event(.NoteOn { note: 64, velocity: 0.8, channel, id: -1 })
+        let _ = play(mut r, 4800)
+        let marks = r.marks()
+        assert marks.len() == 1
+        assert marks[0][0].to_u64() == string && marks[0][1].to_i32() == fret
+        r.event(.NoteOff { note: 64, velocity: 0.5, channel, id: -1 })
+        let _ = play(mut r, 4800)
+        let _ = r.marks()
+    }
 }

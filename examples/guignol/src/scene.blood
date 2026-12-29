@@ -128,7 +128,9 @@ priv fn texture(mut c: panel.Canvas, r: panel.Rect, f: (f32, f32) -> u32) {
 }
 pub fn at(x: f32, y: f32) -> panel.Point { panel.Point { x, y } }
 pub fn write(mut c: panel.Canvas, x: f32, y: f32, size: f32, color: panel.Color, text: str) {
+    c.relief(.Cut)
     c.text(at(x - panel.text_width(text, size) * 0.5, y), size, color, text)
+    c.relief(.Flat)
 }
 /// Light or shade that is `strong` at one end of `r` and gone at the other.
 priv fn shade(mut c: panel.Canvas, r: panel.Rect, color: panel.Color, strong: f32, from_top: bool) {
@@ -145,7 +147,7 @@ priv fn shade(mut c: panel.Canvas, r: panel.Rect, color: panel.Color, strong: f3
 /// What a piano is made of: its wood, dark and light, how much it's flamed and how much it shines, the frame, the soundboard, the
 /// long keys and the short ones, the letters, and the felt.
 @derive(Copy)
-pub struct Finish { dark: u32, light: u32, figure: f32, gloss: f32, frame: u32, board: u32, pub long: u32, pub short: u32, pub ink: u32, pub felt: u32 }
+pub struct Finish { pub dark: u32, pub light: u32, pub figure: f32, pub gloss: f32, pub frame: u32, pub board: u32, pub long: u32, pub short: u32, pub ink: u32, pub felt: u32 }
 pub fn Piano.finish(p: Piano) -> Finish {
     match p {
         .Leviathan => Finish { dark: 0x07_0608, light: 0x16_1417, figure: 0.0, gloss: 1.0, frame: 0xD0_9C48, board: 0xC8_8A48, long: 0xF8_F4EA, short: 0x14_1214, ink: 0xE6_C078, felt: 0xA0_1018 }
@@ -368,11 +370,11 @@ priv fn paint_upright(mut c: panel.Canvas, p: Piano) {
     c.fill(panel.rect(35.0, 352.0, WIDTH - 70.0, 9.0), 2.0, panel.hex(f.dark).mix(panel.hex(f.light), 0.5))
     for key in 0..KEYS { hammer(mut c, p, key, 0.0) }
     for key in 0..FREE - LOWEST { damper(mut c, p, f, key, 0.0) }
-    if p.is_veiled() { veil(mut c, f) }
+    if p.is_veiled() { hang(mut c, f) }
     shade(mut c, panel.rect(18.0, 360.0, WIDTH - 36.0, 12.0), panel.hex(0), 0.55, false)
 }
 /// The strip of felt between the hammers and the strings.
-priv fn veil(mut c: panel.Canvas, f: Finish) {
+priv fn hang(mut c: panel.Canvas, f: Finish) {
     let r = panel.rect(38.0, 262.0, WIDTH - 76.0, 34.0)
     c.fill(panel.rect(r.x, r.y + 5.0, r.width, r.height), 2.0, panel.hex(0).fade(0.4))
     texture(mut c, r) { x, y =>
@@ -480,7 +482,7 @@ priv fn paint_lyre(mut c: panel.Canvas, f: Finish) {
 }
 
 /// Everything that stays where it is, for one of the pianos, and where its strings begin and end.
-pub struct Scene { pub still: panel.Canvas, piano: Piano, pub ends: Vec<(panel.Point, panel.Point)> }
+pub struct Scene { pub still: panel.Canvas, pub piano: Piano, pub ends: Vec<(panel.Point, panel.Point)> }
 pub fn Scene.new(width: u64, height: u64, p: Piano) -> Scene {
     let c = panel.Canvas.new(width, height, panel.Size { width: WIDTH.to_u32(), height: HEIGHT.to_u32() })
     c.clear(panel.hex(0x0C_0809))

@@ -5,7 +5,7 @@
 namespace catgut
 
 @derive(Copy, Eq, vst.Choice)
-pub enum Pedal { Off, Overdrive, Fuzz }
+pub enum Pedal { Off, Overdrive, Fuzz, Chainsaw }
 @derive(Copy, Eq, vst.Choice)
 pub enum Amp {
     /// Straight into the desk.
@@ -94,6 +94,8 @@ priv fn Amp.parts(a: Amp) -> Parts {
         _ => Parts { r1: 220.0e3, r2: 1.0e6, r3: 25.0e3, r4: 33.0e3, c1: 470.0e-12, c2: 22.0e-9, c3: 22.0e-9 }
     }
 }
+/// How far a treble knob at `x` turns its pot. American ones turn logarithmically: halfway up is a fifth of the way.
+priv fn Amp.taper(a: Amp, x: f32) -> f32 { if a == .Glass { x * x * (0.7 + 0.3 * x) } else { x } }
 /// The pots go from 0 to 1.
 pub fn Stack.set(mut k: Stack, amp: Amp, bass: f32, middle: f32, treble: f32, fast: f32) {
     let p = amp.parts()
@@ -137,25 +139,32 @@ priv struct Circuit {
     /// How much the supply gives in, and how much of the speaker's own resonance shows.
     sag: f32, loose: f32
     level: f32
+    /// How much duller its last transformer and the wires behind it make it, in dB.
+    dulls: f32 = 0.0
+    /// Where the speaker's own resonance shows, and how unevenly the gain pot turns.
+    cone: f32 = 88.0, taper: f32 = 0.634
 }
 priv const NONE: Tube = Tube { gain: 1.0, bias: 0.0, low: 0.0, high: 20_000.0 }
+/// The last two were fitted to one of the most used amps from Britain, by what went into it and what came out at the speaker's terminals with
+/// its knobs in eleven positions: the first of them to its lower half of the gain, the other to all of it. Worked out from the Marshall JVM 410H
+/// Dataset (Miklánek, Wright, Välimäki and Schimmel, 2023, CC BY 4.0, https://zenodo.org/records/7970723).
 priv fn Amp.plan(a: Amp) -> Circuit {
     match a {
         .Glass => Circuit {
             tubes: [Tube { gain: 1.7, bias: 0.22, low: 22.0, high: 16_000.0 }, Tube { gain: 2.6, bias: 0.25, low: 28.0, high: 14_000.0 }, NONE, NONE]
-            stack: 1, reach: 6.0, bright: 0.35, lift: 3.4, drive: 1.15, bias: 0.05, sag: 0.22, loose: 0.45, level: 0.80
+            stack: 1, reach: 6.0, bright: 0.12, lift: 3.4, drive: 1.15, bias: 0.05, sag: 0.22, loose: 0.45, level: 0.80, dulls: -5.0
         }
         .Chime => Circuit {
             tubes: [Tube { gain: 3.2, bias: 0.3, low: 60.0, high: 15_000.0 }, Tube { gain: 4.0, bias: 0.42, low: 70.0, high: 12_000.0 }, NONE, NONE]
             stack: 2, reach: 5.5, bright: 0.5, lift: 2.6, drive: 2.1, bias: 0.24, sag: 0.5, loose: 1.0, level: 0.42
         }
         .Stack => Circuit {
-            tubes: [Tube { gain: 3.4, bias: 0.25, low: 70.0, high: 13_000.0 }, Tube { gain: 4.6, bias: 0.75, low: 60.0, high: 9_000.0 }, Tube { gain: 5.0, bias: 0.25, low: 30.0, high: 9_000.0 }, NONE]
-            stack: 3, reach: 9.0, bright: 0.45, lift: 2.1, drive: 1.7, bias: 0.06, sag: 0.35, loose: 0.6, level: 0.36
+            tubes: [Tube { gain: 14.22, bias: 0.325, low: 625.7, high: 19000.0 }, Tube { gain: 0.6675, bias: 0.8061, low: 53.28, high: 8950.0 }, Tube { gain: 14.24, bias: 0.002332, low: 16.4, high: 2500.0 }, NONE]
+            stack: 3, reach: 18.49, bright: 0.9031, lift: 0.8561, drive: 1.643, bias: 0.0, sag: 0.434, loose: 0.0, level: 0.36, dulls: 5.414, cone: 56.35, taper: 0.75
         }
         _ => Circuit {
-            tubes: [Tube { gain: 4.0, bias: 0.25, low: 95.0, high: 12_000.0 }, Tube { gain: 7.0, bias: 0.35, low: 150.0, high: 9_000.0 }, Tube { gain: 6.5, bias: 0.8, low: 90.0, high: 7_500.0 }, Tube { gain: 5.0, bias: 0.2, low: 40.0, high: 7_500.0 }]
-            stack: 4, reach: 14.0, bright: 0.3, lift: 2.1, drive: 1.25, bias: 0.04, sag: 0.12, loose: 0.7, level: 0.34
+            tubes: [Tube { gain: 4.146, bias: 0.2123, low: 68.86, high: 19000.0 }, Tube { gain: 2.755, bias: 0.5358, low: 407.2, high: 10390.0 }, Tube { gain: 2.269, bias: 0.6397, low: 54.36, high: 15840.0 }, Tube { gain: 15.14, bias: -0.2, low: 9.566, high: 3460.0 }]
+            stack: 4, reach: 7.649, bright: 1.02, lift: 0.9775, drive: 1.696, bias: 0.0, sag: 0.1915, loose: 0.5799, level: 0.34, dulls: 2.345, cone: 160.0, taper: 0.2593
         }
     }
 }
@@ -164,8 +173,9 @@ priv fn Amp.plan(a: Amp) -> Circuit {
 @derive(Copy)
 pub struct Dials { gain: f32, bass: f32, middle: f32, treble: f32, presence: f32, master: f32, drive: f32, color: f32, boost: f32 }
 pub fn Dials.of(p: Params) -> Dials {
-    // A logarithmic pot: a tenth in the middle.
-    let turn = (dsp.exp2(p.gain * 0.634) - 1.0) / 80.0
+    // A logarithmic pot. Most have a tenth in the middle.
+    let bent = p.amp.plan().taper
+    let turn = (dsp.exp2(p.gain * bent) - 1.0) / (dsp.exp2(10.0 * bent) - 1.0)
     Dials { gain: turn, bass: p.bass * 0.1, middle: p.middle * 0.1, treble: p.treble * 0.1, presence: p.presence * 0.1, master: (dsp.exp2(p.master * 0.5) - 1.0) / 31.0, drive: p.drive * 0.1, color: p.color * 0.1, boost: dsp.gain(p.boost) }
 }
 priv fn Dials.towards(mut d: Dials, to: Dials, step: f32) {
@@ -188,9 +198,12 @@ pub struct Rig {
     dials: Dials
     coil: dsp.Filter
     squash: dsp.Follower
+    /// How loud the strings are, how far the gate stands open, and whether it's on its way to.
+    listens: dsp.Follower, open: f32, is_open: bool
     lifter: dsp.Four
     // The pedal.
     tight: f32, soft: f32, dull: f32, hold: f32, muddy: f32
+    saw: [dsp.Filter; 3]
     tubes: Tubes
     // The amp.
     stack: Stack
@@ -203,8 +216,8 @@ pub struct Rig {
 pub fn Rig.new(p: Params, rate: f32) -> Rig {
     let flat = dsp.low_pass(20_000.0, 0.7, rate)
     let r = Rig {
-        rate, amp: p.amp, pedal: p.pedal, plan: p.amp.plan(), dials: Dials.of(p), coil: dsp.Filter.new(flat), squash: dsp.Follower.new(rate, 0.004, 0.18), lifter: dsp.Four.new()
-        tight: 0.0, soft: 0.0, dull: 0.0, hold: 0.0, muddy: 0.0, tubes: Tubes.new([NONE; 8], rate * OVER)
+        rate, amp: p.amp, pedal: p.pedal, plan: p.amp.plan(), dials: Dials.of(p), coil: dsp.Filter.new(flat), squash: dsp.Follower.new(rate, 0.004, 0.18), listens: dsp.Follower.new(rate, 0.0003, 0.022), open: 1.0, is_open: true, lifter: dsp.Four.new()
+        tight: 0.0, soft: 0.0, dull: 0.0, hold: 0.0, muddy: 0.0, saw: [dsp.Filter.new(flat); 3], tubes: Tubes.new([NONE; 8], rate * OVER)
         stack: Stack.new(), cut: 0.0, edge: 0.0, supply: 1.0, load: 0.0, swing: 0.0, passes: 0.0, power: 1.0
         cone: dsp.Filter.new(flat), wire: dsp.Filter.new(flat), block: dsp.Filter.new(dsp.high_pass(38.0, 0.7, rate))
     }
@@ -221,7 +234,7 @@ pub fn Rig.plug_in(mut r: Rig, amp: Amp, pedal: Pedal) {
     let transistor = Tube { gain: 1.0, bias: if pedal == .Fuzz { FUZZY } else { 0.0 }, low: 0.0, high: 60_000.0 }
     r.tubes = Tubes.new([Tube { bias: 0.0, ..transistor }, transistor, plan.tubes[0], plan.tubes[1], plan.tubes[2], plan.tubes[3], half, half], r.rate * OVER)
     r.stack = Stack.new()
-    r.stack.set(amp, r.dials.bass, r.dials.middle, r.dials.treble, r.rate * OVER)
+    r.stack.set(amp, r.dials.bass, r.dials.middle, r.amp.taper(r.dials.treble), r.rate * OVER)
     r.cut = 0.0
     r.edge = 0.0
     r.tight = 0.0
@@ -229,11 +242,14 @@ pub fn Rig.plug_in(mut r: Rig, amp: Amp, pedal: Pedal) {
     r.dull = 0.0
     r.hold = 0.0
     r.muddy = 0.0
+    // Two resonances so close together that they make one wide hump, and one far below: the sound of a saw.
+    let fast = r.rate * OVER
+    r.saw = [dsp.Filter.new(dsp.bell(92.0, 0.9, 9.0, fast)), dsp.Filter.new(dsp.bell(980.0, 1.1, 11.0, fast)), dsp.Filter.new(dsp.bell(1420.0, 1.2, 9.0, fast))]
     r.supply = 1.0
     r.load = 0.0
     r.swing = 0.0
-    r.cone.set(dsp.bell(88.0, 1.1, 5.5 * plan.loose, r.rate))
-    r.wire.set(dsp.high_shelf(2600.0, 0.6, 2.0 * plan.loose, r.rate))
+    r.cone.set(dsp.bell(plan.cone, 1.1, 5.5 * plan.loose, r.rate))
+    r.wire.set(dsp.high_shelf(2200.0, 0.5, 2.0 * plan.loose + plan.dulls, r.rate))
 }
 /// Once every [[TICK]] frames: the knobs get where they are going.
 pub fn Rig.tick(mut r: Rig, b: Build, p: Params) {
@@ -243,7 +259,7 @@ pub fn Rig.tick(mut r: Rig, b: Build, p: Params) {
     let d = r.dials
     r.passes = r.plan.bright * d.gain.sqrt() * (1.0 - d.gain)
     r.power = d.master * r.plan.drive * 7.0 / r.supply
-    if (d.bass - was.bass).abs() + (d.middle - was.middle).abs() + (d.treble - was.treble).abs() > 0.000_01 { r.stack.set(r.amp, d.bass, d.middle, d.treble, r.rate * OVER) }
+    if (d.bass - was.bass).abs() + (d.middle - was.middle).abs() + (d.treble - was.treble).abs() > 0.000_01 { r.stack.set(r.amp, d.bass, d.middle, r.amp.taper(d.treble), r.rate * OVER) }
     // The pickups that are switched on ring as one. Turning the tone down first damps them, and then buries them.
     let (hz, q, sum): (f32, f32, f32) = (0.0, 0.0, 0.0001)
     for i in 0..3 { let w = b.blend[vst.Choice.index(p.pickup)][i] * b.pickups[i].level; hz += b.pickups[i].hz * w; q += b.pickups[i].q * w; sum += w }
@@ -256,7 +272,8 @@ pub fn Rig.tick(mut r: Rig, b: Build, p: Params) {
 priv const FUZZY: f32 = 0.55
 /// One frame, from the pickups to the speaker's terminals.
 @inline
-pub fn Rig.next(mut r: Rig, x: f32, squeeze: f32) -> f32 {
+pub fn Rig.next(mut r: Rig, x: f32, squeeze: f32, gate: f32) -> f32 {
+    let through = if gate > 0.0 { r.gated(x, gate) } else { 1.0f32 }
     let x = r.coil.next(x)
     if squeeze > 0.0 {
         let level = r.squash.next(x)
@@ -264,9 +281,20 @@ pub fn Rig.next(mut r: Rig, x: f32, squeeze: f32) -> f32 {
         let over = dsp.log2((level * 50.0).max(1.0))
         x *= dsp.exp2(squeeze * (1.9 - 0.8 * over))
     }
-    let y = lifted(mut r, x)
+    // It listens to the strings and shuts what comes out of the amp, so the noise of the amp is gone as well.
+    let y = lifted(mut r, x) * through
     if r.amp == .Off { return y }
     r.block.next(r.wire.next(r.cone.next(y)))
+}
+/// How much the gate lets through now.
+@inline
+priv fn Rig.gated(mut r: Rig, x: f32, gate: f32) -> f32 {
+    let loud = r.listens.next(x)
+    // From -70 dB up to -24, and it takes twice as much to open it as to keep it open.
+    let least = 0.000_316 * dsp.exp2(7.64 * gate)
+    r.is_open = loud > (if r.is_open { least } else { least * 2.0 })
+    r.open += ((if r.is_open { 1.0f32 } else { 0.0 }) - r.open) * ((if r.is_open { 1600.0f32 } else { 130.0 }) / r.rate).min(1.0)
+    r.open
 }
 priv fn lifted(mut r: Rig, x: f32) -> f32 {
     let four = r.lifter
@@ -288,11 +316,14 @@ priv fn Rig.fast(mut r: Rig, x: f32) -> f32 {
     match r.pedal {
         .Off => {}
         .Overdrive => {
-            // The bass stays out of the diodes, and the clean sound goes along beside them.
-            r.tight += (x - r.tight) * (4524.0 * step)
-            r.hold += ((x - r.tight) * (5.0 + 110.0 * r.dials.drive * r.dials.drive) - r.hold) * (34_000.0 * step).min(0.9)
-            first = r.hold * 2.2
-            r.dull += (x * 0.9 + was.lane(0) * 0.26 - r.dull) * ((3200.0 + 34_000.0 * r.dials.color * r.dials.color) * step).min(0.9)
+            // The bass stays out of the diodes, and the clean sound goes along beside them. Diodes give in slowly, so a note that
+            // fades is heard to fade. With the drive all the way up it's within a decibel of a real one from 60 Hz to 14 kHz, going
+            // by EGFxSet (Pedroza, Meza and Roman, 2022, CC BY 4.0, https://zenodo.org/records/7044411).
+            let d = r.dials.drive
+            r.tight += (x - r.tight) * (4249.0 * step)
+            r.hold += ((x - r.tight) * (5.0 + 365.0 * d * d) - r.hold) * (66_000.0 * step).min(0.9)
+            first = r.hold * 2.535
+            r.dull += (x * (0.9 + 2.4 * d) + was.lane(0) * (0.26 - 0.15 * d) - r.dull) * ((2500.0 + 19_600.0 * r.dials.color * r.dials.color) * step).min(0.9)
             x = r.dull * r.dials.boost
         }
         .Fuzz => {
@@ -305,6 +336,18 @@ priv fn Rig.fast(mut r: Rig, x: f32) -> f32 {
             // The tone knob goes from what's below 500 Hz to what's above it.
             r.muddy += (r.soft - r.muddy) * (3100.0 * step)
             x = (r.muddy * (1.0 - r.dials.color) * 1.5 + (r.soft - r.muddy) * r.dials.color * 1.3) * 0.24 * r.dials.boost
+        }
+        .Chainsaw => {
+            // Clipped twice until nothing is left but edges, and then three filters that carve teeth into them.
+            r.tight += (x - r.tight) * (900.0 * step)
+            first = (x - r.tight) * (14.0 + 160.0 * r.dials.drive * r.dials.drive)
+            r.hold += (was.lane(0) - r.hold) * (380.0 * step)
+            second = (was.lane(0) - r.hold) * 5.0
+            r.soft += (was.lane(1) - r.soft) * (30_000.0 * step).min(0.9)
+            r.muddy += (r.soft - r.muddy) * (1900.0 * step)
+            let y = r.muddy + (r.soft - r.muddy) * (0.35 + 1.3 * r.dials.color)
+            for i in 0..3 { y = r.saw[i].next(y) }
+            x = y * 0.055 * r.dials.boost
         }
     }
     if r.amp == .Off {
