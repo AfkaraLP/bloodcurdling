@@ -54,7 +54,7 @@ runs:
         path: |
           ~/AppData/Local/mise/installs
           ~/AppData/Local/Programs/Blood
-        key: "tools-${{ inputs.os }}-${{ hashFiles('mise.toml', 'workspace.blood') }}-${{ steps.validator.outputs.cache-hit }}"
+        key: "programs-${{ inputs.os }}-${{ hashFiles('mise.toml', 'workspace.blood') }}-${{ steps.validator.outputs.cache-hit }}"
     - if: runner.os == 'Windows'
       shell: pwsh
       run: |
@@ -71,11 +71,16 @@ runs:
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         & "$env:RUNNER_TEMP\mise\bin\mise.exe" install python@3.14.11
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
-    - if: runner.os == 'Windows'
+    # clang and lld come as five copies each, one for every name. As links to one of them they are packed, and unpacked, once.
+    - if: runner.os == 'Windows' && steps.tools.outputs.cache-hit != 'true'
       shell: bash
       run: |
-        cd ~/AppData/Local/mise/installs && du -sm -- * ../../Programs/Blood | sort -rn | head -12
-        find . -type f -size +15M -printf '%s %p\n' | sort -rn | head -40 | awk '{printf "%d MB %s\n", $1/1048576, $2}'
+        cd ~/AppData/Local/mise/installs
+        find . -type f -size +4M -exec sha256sum {} + | sort | while read -r sum file; do
+          file="${file#\*}"
+          if [ "$sum" = "$last" ]; then ln -f "$first" "$file"; else last="$sum"; first="$file"; fi
+        done
+        du -sm -- *
     - if: runner.os == 'Windows' && steps.tools.outputs.cache-hit != 'true'
       uses: actions/cache/save@v4
       with:
