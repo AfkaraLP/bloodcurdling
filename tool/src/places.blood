@@ -14,7 +14,8 @@ pub struct Desk {
     pub here: str
     /// The environment, which parallel jobs can't read for themselves.
     pub vars: Vec<(str, str)>
-    /// The compiler takes over a gigabyte for a large plugin, so only two of them run at a time.
+    /// How many compilers run at a time, as one takes over a gigabyte for a large plugin.
+    pub at_once: u64
     pub compilers: std.sync.Semaphore
 }
 
@@ -52,7 +53,13 @@ pub fn Desk.open() -> Desk needs { std.sys.Env, std.sys.Process, std.sys.Fs } fa
     let here = slashes(std.sys.Env.var_non_empty("MISE_ORIGINAL_CWD") ?? std.sys.Env.var_non_empty("PWD") ?? root.clone())
     let work = if std.sys.Env.var_non_empty("MISE_PROJECT_ROOT") is .Some(w) { resolved(w) } else { root.clone() }
     let vars = [v.clone() for v in std.sys.Env.vars() if !v.0.is_empty() && !v.0.starts_with("=")]
-    Desk { root, work, here, vars, compilers: std.sync.Semaphore.new(2) }
+    let at_once = compilers_for(std.sys.Fs.read_text("/proc/cpuinfo") ?? "", std.sys.Fs.read_text("/proc/meminfo") ?? "")
+    Desk { root, work, here, vars, at_once, compilers: std.sync.Semaphore.new(at_once) }
+}
+/// Three with enough cores and memory, and two for all that don't say what they have.
+priv fn compilers_for(cores: str, memory: str) -> u64 {
+    let free = if find(r"MemAvailable:\s+(\d+) kB", memory) is .Some(m) { number(m.groups[1]) } else { 0 }
+    if find_all(r"(?m)^processor\s*:", cores).len() >= 4 && free >= 8_000_000 { 3 } else { 2 }
 }
 /// A variable, or nothing. Windows doesn't mind how its name is spelled.
 pub fn Desk.var(d: Desk, name: str) -> str {
@@ -146,4 +153,9 @@ test "names and paths" {
     assert title("tape_echo") == "TapeEcho" && title("x-y") == "XY"
     assert leaf("a/b.c") == "b.c" && above("a/b/c") == "a/b" && lower("MyName") == "myname"
     assert whole("/home/me", "in.wav") == "/home/me/in.wav" && whole("/home/me", "../x") == "/home/x" && whole("/home/me", "/tmp/a") == "/tmp/a"
+}
+
+test "three compilers at once, if there is room" {
+    let four = "processor\t: 0\nprocessor\t: 1\nprocessor\t: 2\nprocessor\t: 3\n"
+    assert compilers_for(four, "MemAvailable: 14000000 kB") == 3 && compilers_for(four, "MemAvailable: 4000000 kB") == 2 && compilers_for("", "") == 2
 }

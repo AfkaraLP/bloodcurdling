@@ -21,14 +21,15 @@ priv fn Desk.sound_at(d: Desk, path: str) -> str needs { std.sys.Fs } fails { St
 }
 /// Compiles the plugin's tools as the source is now, with these of its numbers `wanted` in the table. What is wrong with it is
 /// the text.
-priv fn Desk.draft(d: Desk, at: str, name: str, wanted: Vec<str>) -> Draft needs { World } fails { Stop } {
+priv fn Desk.draft(d: Desk, at: str, name: str, wanted: Vec<str>) -> Draft needs { World } fails { Stop } { d.draft_in(.Draft, at, name, wanted)? }
+priv fn Desk.draft_in(d: Desk, kind: Copied, at: str, name: str, wanted: Vec<str>) -> Draft needs { World } fails { Stop } {
     if !wanted.is_empty() { d.ask_for(at, name, wanted)? }
-    d.refresh(at, name, .Draft)?
+    d.refresh(at, name, kind)?
     let (out, r) = d.compile_tool(at, name, false)?
     if r.is_fine() { return d.draft_of(at, name, out)? }
     if d.forget_numbers(at)? {
         // Without the table it may be fine: some numbers have to be known while compiling.
-        d.refresh(at, name, .Draft)?
+        d.refresh(at, name, kind)?
         let (again, clean) = d.compile_tool(at, name, false)?
         r = clean
         if r.is_fine() {
@@ -104,8 +105,10 @@ priv const ORDER: [u64; 7] = [4, 3, 0, 1, 2, 5, 6]
 /// Plays it for long, and draws its window into `picture` meanwhile, if that isn't empty. The same program always plays the same,
 /// so unless it's to play it `anew`, one that was fine before is fine.
 pub fn Desk.why(d: Desk, name: str, picture: str, anew: bool) -> Verdict needs { World, std.tasks.Tasks } fails { Stop } {
-    let at = d.place(name, .Draft)
-    let (program, playing) = try { d.to_play(at, name)? } catch { Stop { text, .. } => return Verdict { wrong: true, text } }
+    // The one that can also draw has everything.
+    let kind: Copied = if picture.is_empty() { .Bare } else { .Draft }
+    let at = d.place(name, kind)
+    let (program, playing) = try { d.to_play(kind, at, name)? } catch { Stop { text, .. } => return Verdict { wrong: true, text } }
     let (fine, ran) = d.played(at, name, program, picture, anew, move playing)?
     if fine is .Some(v) { return v.clone() }
     // Finding out takes the compiler once more.
@@ -115,10 +118,10 @@ pub fn Desk.why(d: Desk, name: str, picture: str, anew: bool) -> Verdict needs {
     if picture.is_empty() { v } else { Verdict { drawn: .Some(ran[PARTS].clone()), ..v } }
 }
 /// Compiles the program, and keeps others from replacing it. They can use the folder already, to compile the tests in.
-priv fn Desk.to_play(d: Desk, at: str, name: str) -> (str, std.os.Fd) needs { World } fails { Stop } {
+priv fn Desk.to_play(d: Desk, kind: Copied, at: str, name: str) -> (str, std.os.Fd) needs { World } fails { Stop } {
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
-    let program = d.with_numbers(d.draft(at, name, [])?, [], 0)?
+    let program = d.with_numbers(d.draft_in(kind, at, name, [])?, [], 0)?
     (program, lock("$at/.made")?)
 }
 /// The long run itself. What each part said, and the verdict if nothing is wrong.

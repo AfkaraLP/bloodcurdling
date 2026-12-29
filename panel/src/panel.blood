@@ -59,7 +59,7 @@ pub fn Ui.controls(mut ui: Ui, area: Rect) {
 
 /// `P`'s window without a host, at its own size times `scale`: what `mise run look` draws with.
 pub struct Film<P> { face: P, ui: Ui }
-pub fn Film.new<P: Panel>(specs: [vst.ParamSpec], sounds: [Slot], presets: [str], preset: u64, scale: u64) -> Film<P> {
+pub fn Film.new<P: Panel + std.Storable>(specs: [vst.ParamSpec], sounds: [Slot], presets: [str], preset: u64, scale: u64) -> Film<P> {
     let size = Panel.size<P>()
     let ui = Ui.new(specs, size, size.width.to_u64() * scale, size.height.to_u64() * scale)
     ui.sync_sounds(sounds.len())
@@ -68,7 +68,7 @@ pub fn Film.new<P: Panel>(specs: [vst.ParamSpec], sounds: [Slot], presets: [str]
     Film { face: Panel.new<P>(), ui }
 }
 /// Draws it with these normalized parameter values, kept numbers, meters and marks.
-pub fn Film.frame<P: Panel>(mut f: Film<P>, normal: [f64], limits: vst.Kept, kept: [f32], meters: [f32], marks: [[f32; 8]], transport: vst.Transport) {
+pub fn Film.frame<P: Panel + std.Storable>(mut f: Film<P>, normal: [f64], limits: vst.Kept, kept: [f32], meters: [f32], marks: [[f32; 8]], transport: vst.Transport) {
     for i in 0..normal.len() { f.ui.sync(i, normal[i]) }
     for i in 0..meters.len() { f.ui.sync_meter(i, meters[i]) }
     f.ui.sync_kept(limits, [x for x in kept])
@@ -79,16 +79,16 @@ pub fn Film.frame<P: Panel>(mut f: Film<P>, normal: [f64], limits: vst.Kept, kep
     let _ = f.ui.end_frame()
 }
 /// Has the processor work out the programs too in what comes next, which can take it many seconds.
-pub fn Film.by_hand<P: Panel>(mut f: Film<P>) { let _ = f.ui.fit(f.ui.canvas.width, f.ui.canvas.height, false); f.ui.canvas.by_hand = true }
+pub fn Film.by_hand<P: Panel + std.Storable>(mut f: Film<P>) { let _ = f.ui.fit(f.ui.canvas.width, f.ui.canvas.height, false); f.ui.canvas.by_hand = true }
 /// What is on the canvas, and what was wrong with a program.
-pub fn Film.canvas<P: Panel>(f: Film<P>) -> Canvas { f.ui.canvas.clone_pixels() }
-pub fn Film.complaint<P: Panel>(f: Film<P>) -> str { f.ui.canvas.complaint.clone() }
+pub fn Film.canvas<P: Panel + std.Storable>(f: Film<P>) -> Canvas { f.ui.canvas.clone_pixels() }
+pub fn Film.complaint<P: Panel + std.Storable>(f: Film<P>) -> str { f.ui.canvas.complaint.clone() }
 /// What a graphics card made of a canvas that only notes shapes.
 pub enum Drawn { Pixels { pixels: Vec<u32> }, Refused, NoCard }
 /// Has it only note shapes, as in a window that a graphics card draws. There's no picture then.
-pub fn Film.notes_shapes<P: Panel>(mut f: Film<P>) { let _ = f.ui.fit(f.ui.canvas.width, f.ui.canvas.height, true) }
+pub fn Film.notes_shapes<P: Panel + std.Storable>(mut f: Film<P>) { let _ = f.ui.fit(f.ui.canvas.width, f.ui.canvas.height, true) }
 /// Presses the mouse at one place of the panel and lets go at another, or clicks if they're the same.
-pub fn Film.drag<P: Panel>(mut f: Film<P>, from: Point, to: Point) {
+pub fn Film.drag<P: Panel + std.Storable>(mut f: Film<P>, from: Point, to: Point) {
     for i in 0..=10 {
         f.hold(from, to, i, 8)
         if i == 9 { f.ui.release() }
@@ -98,7 +98,7 @@ pub fn Film.drag<P: Panel>(mut f: Film<P>, from: Point, to: Point) {
     }
 }
 /// Turns the mouse wheel over a place, up if `steps` is above 0.
-pub fn Film.scroll<P: Panel>(mut f: Film<P>, at: Point, steps: f32) {
+pub fn Film.scroll<P: Panel + std.Storable>(mut f: Film<P>, at: Point, steps: f32) {
     f.ui.mouse.at = at
     f.ui.wheel(steps)
     f.ui.beat()
@@ -106,23 +106,23 @@ pub fn Film.scroll<P: Panel>(mut f: Film<P>, at: Point, steps: f32) {
     let _ = f.ui.end_frame()
 }
 /// Has the mouse at step `i` of `steps` on the way from one place to another, pressed since step 0, for the next frame.
-pub fn Film.hold<P: Panel>(mut f: Film<P>, from: Point, to: Point, i: u64, steps: u64) requires steps > 0 {
+pub fn Film.hold<P: Panel + std.Storable>(mut f: Film<P>, from: Point, to: Point, i: u64, steps: u64) requires steps > 0 {
     let way = (i.to_f32() / steps.to_f32()).min(1.0)
     f.ui.mouse.at = Point { x: from.x + (to.x - from.x) * way, y: from.y + (to.y - from.y) * way }
     if i == 0 { f.ui.press(false) }
 }
 /// How many times a second it's drawn at most. See [[Ui.redraw_at_most]].
-pub fn Film.per_second<P: Panel>(f: Film<P>) -> u64 { 60 / f.ui.pace() }
+pub fn Film.per_second<P: Panel + std.Storable>(f: Film<P>) -> u64 { 60 / f.ui.pace() }
 /// The parameters from 0 to 1 and the kept numbers, as the panel has them.
-pub fn Film.settings<P: Panel>(f: Film<P>) -> (Vec<f64>, Vec<f32>) { ([x for x in f.ui.normal], f.ui.kept.clone()) }
+pub fn Film.settings<P: Panel + std.Storable>(f: Film<P>) -> (Vec<f64>, Vec<f32>) { ([x for x in f.ui.normal], f.ui.kept.clone()) }
 /// The last frame.
-pub fn Film.picture<P: Panel>(move f: Film<P>) -> Canvas {
+pub fn Film.picture<P: Panel + std.Storable>(move f: Film<P>) -> Canvas {
     let Film { ui, .. } = move f
     let Ui { canvas, .. } = move ui
     canvas
 }
 
-pub fn frame<P: Panel>(mut face: P, mut ui: Ui) {
+pub fn frame<P: Panel + std.Storable>(mut face: P, mut ui: Ui) {
     ui.begin_frame()
     ui.unclip()
     ui.canvas.clear(ui.theme.back)

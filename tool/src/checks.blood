@@ -29,10 +29,10 @@ pub enum Job { Check, CheckAlone, Test, Build, Export(Vec<Abroad>) }
 /// What came of one plugin.
 pub struct Report { pub ok: bool, pub text: str }
 
-/// Does the job for each plugin, two at a time, and shows what came of them in order.
+/// Does the job for each plugin, as many at a time as there can be compilers, and shows what came of them in order.
 pub fn Desk.each(d: Desk, names: Vec<str>, job: Job) needs { World, std.tasks.Tasks } fails { Stop } {
     let shown = Mutex.new(Queue { waiting: [Option<Report>.None for _ in names], next: 0, bad: false })
-    let _ = std.tasks.for_n_bounded(names.len(), 2) { i => d.turn(names, i, job, shown) }
+    let _ = std.tasks.for_n_bounded(names.len(), d.at_once) { i => d.turn(names, i, job, shown) }
     if Mutex.into_inner(move shown).bad { fail Stop { text: "" } }
 }
 priv fn Desk.turn(d: Desk, names: Vec<str>, i: u64, job: Job, shown: Mutex<Queue>) needs { World, std.tasks.Tasks } {
@@ -136,18 +136,15 @@ priv fn once(text: str) -> str {
 }
 priv fn passed(text: str) -> u64 { if find(r"passed=(\d+)", text) is .Some(m) { number(m.groups[1]) } else { 0 } }
 
-/// The copy to test a plugin in. In the one for its tools the compiler doesn't play it first, which `check` and `build` have
-/// it do anyway. But not if there are numbers in a table, as then its constants aren't quite what the source says.
-priv fn Desk.tested_in(d: Desk, name: str) -> Copied needs { std.sys.Fs } fails { Stop } {
-    if name == "framework" || !d.numbers(d.place(name, .Draft), name)?.is_empty() { .Fuzz } else { .Draft }
-}
+/// The copy to test a plugin in. In a bare one the compiler doesn't play it first, which `check` and `build` have it do anyway.
+priv fn tested_in(name: str) -> Copied { if name == "framework" { .Fuzz } else { .Bare } }
 /// Plugins' own tests.
 pub fn Desk.test(d: Desk, names: Vec<str>) needs { World, std.tasks.Tasks } fails { Stop } { d.each(names, .Test)? }
 priv fn Desk.test_one(d: Desk, name: str) -> Report needs { World } fails { Stop } {
     let own: u64 = 0
     for (_, text) in d.sources(name)? { own += find_all(r#"(?m)^test ""#, text).len() }
     if own == 0 { return Report { ok: true, text: "$name: has no tests" } }
-    let kind = d.tested_in(name)?
+    let kind = tested_in(name)
     let at = d.place(name, kind)
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)
@@ -181,7 +178,7 @@ pub fn Desk.pick(d: Desk, names: Vec<str>, framework: bool, text: str) needs { W
 }
 priv fn titles_in(code: str) -> Vec<str> { [m.groups[1].clone() for m in find_all(r#"(?m)^test "((?:[^"\\]|\\.)*)""#, code)] }
 priv fn Desk.picked(d: Desk, name: str, where_: Vec<str>, text: str) -> str needs { World } fails { Stop } {
-    let kind = d.tested_in(name)?
+    let kind = tested_in(name)
     let at = d.place(name, kind)
     let mine = lock(at)?
     defer std.sys.Fs.close_quiet(move mine)

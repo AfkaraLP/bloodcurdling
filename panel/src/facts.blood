@@ -32,7 +32,7 @@ impl panel.Panel for Face {
 }
 /// Draws once, and returns the edits: `b`egin, `s`et and `e`nd, each with the parameter's place.
 priv fn frame(mut ui: panel.Ui) -> str { frame_of<Face>(mut ui) }
-priv fn frame_of<P: panel.Panel>(mut ui: panel.Ui) -> str {
+priv fn frame_of<P: panel.Panel + std.Storable>(mut ui: panel.Ui) -> str {
     let face = panel.Panel.new<P>()
     ui.begin_frame()
     panel.Panel.draw(mut face, mut ui)

@@ -222,7 +222,7 @@ priv fn test_event(index: u64, part: u64) -> Option<Event> {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn play_quietly<T: Plugin<P> + Fuzz, P: Params>(mut e: Engine<T, P>, mut s: Stage, frames: u64) { e.run(mut s, frames) }
+priv fn play_quietly<T: Plugin<P> + Fuzz + std.Storable, P: Params>(mut e: Engine<T, P>, mut s: Stage, frames: u64) { e.run(mut s, frames) }
 
 /// A sample as it came out of both ways of cutting blocks.
 @derive(Copy)
@@ -269,7 +269,7 @@ pub struct Trial<T, P> {
     priv back: Vec<u64>
     priv beat: f64
 }
-pub fn Trial.new<T: Plugin<P> + Fuzz, P: Params>(plan: Plan) -> Trial<T, P> {
+pub fn Trial.new<T: Plugin<P> + Fuzz + std.Storable, P: Params>(plan: Plan) -> Trial<T, P> {
     let specs = Params.specs<P>()
     let starts = [specs[i].normal(specs[i].default) for i in 0..specs.len()]
     let setup = plan.setup
@@ -287,17 +287,17 @@ pub fn Trial.new<T: Plugin<P> + Fuzz, P: Params>(plan: Plan) -> Trial<T, P> {
     t
 }
 /// Which case is next, from 0.
-pub fn Trial.case<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>) -> u64 { t.next }
-priv fn Trial.mixes<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>) -> u64 {
+pub fn Trial.case<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>) -> u64 { t.next }
+priv fn Trial.mixes<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>) -> u64 {
     let all = mix_count(t.specs.len())
     if t.plan.mixes == 0 { all } else { std.num.min(all, t.plan.mixes) }
 }
 /// For how many cases one parameter stays turned: longer if there are few, for what takes a while.
-priv fn Trial.stay<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>) -> u64 {
+priv fn Trial.stay<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>) -> u64 {
     let ends = 2 * t.specs.len()
     if ends == 0 || t.plan.alone == 0 { 0 } else { std.num.clamp(t.plan.alone / ends, 1, 20) }
 }
-priv fn Trial.kind<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64) -> Case {
+priv fn Trial.kind<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>, index: u64) -> Case {
     let at = index
     if at < t.mixes() { return .Mix { mix: at } }
     at -= t.mixes()
@@ -311,19 +311,19 @@ priv fn Trial.kind<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64) -
     at -= t.own()
     .Steady { high: at >= t.plan.steady, at: at % t.plan.steady }
 }
-priv fn Trial.cases<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>) -> u64 { t.mixes() + 2 * t.specs.len() * t.stay() + t.plan.wander + t.own() + 2 * t.plan.steady }
+priv fn Trial.cases<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>) -> u64 { t.mixes() + 2 * t.specs.len() * t.stay() + t.plan.wander + t.own() + 2 * t.plan.steady }
 /// How many cases there are for the plugin's presets: two for each, if there's time.
-priv fn Trial.own<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>) -> u64 { if t.plan.steady == 0 { 0 } else { 2 * t.presets.len().saturating_sub(1) } }
+priv fn Trial.own<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>) -> u64 { if t.plan.steady == 0 { 0 } else { 2 * t.presets.len().saturating_sub(1) } }
 /// The values a case starts from.
-priv fn Trial.from<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, kind: Case) -> Vec<f64> { if kind is .Preset { index } { t.presets[index].normal.clone() } else { t.starts.clone() } }
-priv fn Trial.own_kept<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, kind: Case) -> Vec<f32> { if kind is .Preset { index } { t.presets[index].kept.clone() } else { [] } }
+priv fn Trial.from<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>, kind: Case) -> Vec<f64> { if kind is .Preset { index } { t.presets[index].normal.clone() } else { t.starts.clone() } }
+priv fn Trial.own_kept<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>, kind: Case) -> Vec<f32> { if kind is .Preset { index } { t.presets[index].kept.clone() } else { [] } }
 /// How far case `index` is into a stretch of steady noise.
-pub fn Trial.steady<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64) -> Option<u64> { if t.kind(index) is .Steady { at, .. } { .Some(at) } else { .None } }
+pub fn Trial.steady<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>, index: u64) -> Option<u64> { if t.kind(index) is .Steady { at, .. } { .Some(at) } else { .None } }
 /// Whether it says that it goes on for so long after its input that it may still build up after some seconds.
-pub fn Trial.lingers<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>) -> bool { if t.a.tail() is .Seconds { length } { length > 3.0 } else { false } }
+pub fn Trial.lingers<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>) -> bool { if t.a.tail() is .Seconds { length } { length > 3.0 } else { false } }
 /// A note that the last case sent with one way of cutting blocks and not with the other, and whether
 /// the large blocks sent it. Its frame counts from the start of the case.
-pub fn Trial.stray<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>) -> Option<(Sent, bool)> { t.stray }
+pub fn Trial.stray<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>) -> Option<(Sent, bool)> { t.stray }
 /// The first of `these` that isn't in `those`. One frame off is rounding, and at the ends of a case
 /// that can put a note in the next one.
 priv fn find_stray(these: Vec<Sent>, those: Vec<Sent>, hold: u64) -> Option<Sent> {
@@ -342,7 +342,7 @@ priv fn same(a: Event, b: Event) -> bool {
     }
 }
 /// Where the parameters are in case `index`, in words.
-pub fn Trial.settings<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64) -> str {
+pub fn Trial.settings<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>, index: u64) -> str {
     if t.specs.len() == 0 { return "no parameters" }
     let kind = t.kind(index)
     let mix = match kind {
@@ -370,7 +370,7 @@ pub fn Trial.settings<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64
 
 /// From where case `index` can be played again. 0 is from itself, or where its stretch of noise begins, 1 is with the settings
 /// before it too, and 2 is all that was played before it.
-priv fn Trial.lead<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64, lead: u64) -> u64 {
+priv fn Trial.lead<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>, index: u64, lead: u64) -> u64 {
     if lead >= 2 { return t.next }
     let first = if t.kind(index) is .Steady { at, .. } { index - at } else { index }
     if lead == 0 || first <= t.next { return std.num.max(first, t.next) }
@@ -385,19 +385,19 @@ priv fn Trial.lead<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64, l
     first
 }
 /// The parameters that aren't always where they start from there to case `index`.
-pub fn Trial.moved<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64, lead: u64) -> Vec<u64> {
+pub fn Trial.moved<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>, index: u64, lead: u64) -> Vec<u64> {
     let out: Vec<u64> = []
     for i in 0..t.starts.len() {
         if (for c in t.lead(index, lead)..index + 1 { if t.places(c, [])[i] != t.starts[i] { break true } } else { false }) { out.push(i) }
     }
     out
 }
-priv fn Trial.places<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64, back: [u64]) -> Vec<f64> {
+priv fn Trial.places<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>, index: u64, back: [u64]) -> Vec<f64> {
     let (kind, starts) = (t.kind(index), t.from(t.kind(index)))
     [if back.any({ b => b == i }) { t.starts[i] } else { kind.place(i, starts[i]) } for i in 0..starts.len()]
 }
 /// What of that is left, in words, with the parameters `back` where they start.
-pub fn Trial.without<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64, lead: u64, back: [u64]) -> str {
+pub fn Trial.without<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>, index: u64, lead: u64, back: [u64]) -> str {
     if lead >= 2 {
         let names = [t.specs[i].name.clone() for i in t.moved(index, lead) if !back.any({ b => b == i })]
         return if names.is_empty() { "everything where it starts" } else { "turning ${std.text.join(names, ", ")}" }
@@ -407,12 +407,12 @@ pub fn Trial.without<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64,
     let said = t.placed(now)
     if now == then { said } else { "$said, and until then ${t.placed(then)}" }
 }
-priv fn Trial.placed<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, normal: Vec<f64>) -> str {
+priv fn Trial.placed<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>, normal: Vec<f64>) -> str {
     let all = ["${t.specs[i].name}=${t.specs[i].show(t.specs[i].plain(normal[i]))}" for i in 0..normal.len() if normal[i] != t.starts[i]]
     if all.is_empty() { "everything where it starts" } else { std.text.join(all, ", ") }
 }
 /// Has a new trial play only case `index`, from [[Trial.lead]] on, and keep the parameters `back` where they start.
-pub fn Trial.only<T: Plugin<P> + Fuzz, P: Params>(mut t: Trial<T, P>, index: u64, lead: u64, back: [u64]) {
+pub fn Trial.only<T: Plugin<P> + Fuzz + std.Storable, P: Params>(mut t: Trial<T, P>, index: u64, lead: u64, back: [u64]) {
     t.next = t.lead(index, lead)
     t.until = index + 1
     t.back = [b for b in back]
@@ -421,7 +421,7 @@ pub fn Trial.only<T: Plugin<P> + Fuzz, P: Params>(mut t: Trial<T, P>, index: u64
 /// The settings that case `index` needs to go wrong, in words. It's played again on its own, with one
 /// parameter after the other back where it starts. `None` if it doesn't fail alone, or if
 /// [[Trial.settings]] says it already.
-pub fn Trial.culprits<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64) -> Option<str> {
+pub fn Trial.culprits<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>, index: u64) -> Option<str> {
     let kind = t.kind(index)
     if kind is .Preset { .. } | .Alone { .. } | .Mix { mix: 0 } | .Steady { high: false, .. } { return .None }
     let normal = [kind.place(i, t.starts[i]) for i in 0..t.starts.len()]
@@ -436,7 +436,7 @@ pub fn Trial.culprits<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64
     .Some(if left.is_empty() { "everything where it starts" } else { std.text.join(left, ", ") })
 }
 /// Whether case `index` makes something too loud, or no number at all, in a plugin that just started.
-priv fn Trial.fails_alone<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64, normal: Vec<f64>) -> bool {
+priv fn Trial.fails_alone<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>, index: u64, normal: Vec<f64>) -> bool {
     let (setup, kind) = (t.plan.setup, t.kind(index))
     let e = Engine.start<T, P>(setup, normal)
     let s = Stage.new(setup, e.latency().to_u64(), false).keeping(Plugin.info<T>().keeps, first_kept<T, P>()).sounding(first_sounds<T, P>(setup, normal))
@@ -491,7 +491,7 @@ priv fn tempo_in(index: u64) -> f64 { if index % 3 == 0 { 120.0 } else if index 
 
 /// What happened last before frame `frame` of case `index`, how many frames earlier, and how far into one of the small
 /// blocks the frame is.
-pub fn Trial.before<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64, frame: u64) -> (Option<(Event, u64)>, u64) {
+pub fn Trial.before<T: Plugin<P> + Fuzz + std.Storable, P: Params>(t: Trial<T, P>, index: u64, frame: u64) -> (Option<(Event, u64)>, u64) {
     let kind = t.kind(index)
     let part = t.plan.hold / 96
     let from: u64 = 0
@@ -509,7 +509,7 @@ pub fn Trial.before<T: Plugin<P> + Fuzz, P: Params>(t: Trial<T, P>, index: u64, 
 
 /// Makes the sounds the plugin asked for, and picks files now and then: half a second of noise, or
 /// one with nothing in it. Between two cases, so that both ways of cutting blocks get them at once.
-priv fn Trial.prepare<T: Plugin<P> + Fuzz, P: Params>(mut t: Trial<T, P>, kind: Case) {
+priv fn Trial.prepare<T: Plugin<P> + Fuzz + std.Storable, P: Params>(mut t: Trial<T, P>, kind: Case) {
     if t.whole.sounds() == 0 { return }
     let wanted = t.whole.take_wanted() | t.part.take_wanted()
     let normal = t.places(t.next, t.back)
@@ -532,7 +532,7 @@ priv fn Trial.prepare<T: Plugin<P> + Fuzz, P: Params>(mut t: Trial<T, P>, kind: 
 }
 
 /// Plays the next case and hands `each` every sample. Returns false once every case is played.
-pub fn Trial.step<T: Plugin<P> + Fuzz, P: Params>(mut t: Trial<T, P>, each: (Heard) -> ()) -> bool {
+pub fn Trial.step<T: Plugin<P> + Fuzz + std.Storable, P: Params>(mut t: Trial<T, P>, each: (Heard) -> ()) -> bool {
     if t.next >= t.until { return false }
     let index = t.next
     let kind = t.kind(index)
@@ -584,7 +584,7 @@ pub fn Trial.step<T: Plugin<P> + Fuzz, P: Params>(mut t: Trial<T, P>, each: (Hea
 priv const STEREO: Setup = Setup { rate: 48000.0, max_frames: 64, channels: 2 }
 priv const MONO: Setup = Setup { rate: 192000.0, max_frames: 64, channels: 1 }
 
-priv fn played<T: Plugin<P> + Fuzz, P: Params>(setup: Setup, mixes: u64) -> Played {
+priv fn played<T: Plugin<P> + Fuzz + std.Storable, P: Params>(setup: Setup, mixes: u64) -> Played {
     let out = Played { played: true, finite: true, sane: true, seamless: true }
     let t = Trial.new<T, P>(quick(setup, mixes))
     while t.step({ h =>
@@ -611,9 +611,9 @@ pub fn round_trips(spec: ParamSpec) -> bool {
 
 pub fn vst.internal.unplayed() -> Played { Played { played: false, finite: false, sane: false, seamless: false } }
 @budget(max_steps: 500000000, max_heap_allocs: 1000000)
-pub fn vst.internal.play_stereo<T: Plugin<P> + Fuzz, P: Params>(mixes: u64) -> Played { played<T, P>(STEREO, mixes) }
+pub fn vst.internal.play_stereo<T: Plugin<P> + Fuzz + std.Storable, P: Params>(mixes: u64) -> Played { played<T, P>(STEREO, mixes) }
 @budget(max_steps: 500000000, max_heap_allocs: 1000000)
-pub fn vst.internal.play_mono<T: Plugin<P> + Fuzz, P: Params>(mixes: u64) -> Played { played<T, P>(MONO, mixes) }
+pub fn vst.internal.play_mono<T: Plugin<P> + Fuzz + std.Storable, P: Params>(mixes: u64) -> Played { played<T, P>(MONO, mixes) }
 pub fn vst.internal.finite(a: Played, b: Played) -> Known { if a.played && b.played { held(a.finite && b.finite) } else { .NotPlayed } }
 pub fn vst.internal.sane(a: Played, b: Played) -> Known { if a.played && b.played { held(a.sane && b.sane) } else { .NotPlayed } }
 pub fn vst.internal.seamless(a: Played, b: Played) -> Known { if a.played && b.played { held(a.seamless && b.seamless) } else { .NotPlayed } }
@@ -624,7 +624,7 @@ pub fn vst.internal.round_trip<P: Params>() -> Known {
     held(ok)
 }
 @budget(max_steps: 50000000, max_heap_allocs: 1000000)
-pub fn vst.internal.presets_read<T: Plugin<P> + Fuzz, P: Params>() -> Known { held(wrong_preset<T, P>() is .None) }
+pub fn vst.internal.presets_read<T: Plugin<P> + Fuzz + std.Storable, P: Params>() -> Known { held(wrong_preset<T, P>() is .None) }
 /// For derived code.
 pub fn Fuzzed.from_facts<T, P>(finite: Known, sane: Known, seamless: Known, knobs: Known, presets: Known) -> Fuzzed<T, P> {
     Fuzzed { sound: [finite, sane, seamless], knobs, presets }

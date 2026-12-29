@@ -59,7 +59,7 @@ priv fn open<P: Panel + std.Storable>(parent: vst.Parent, link: vst.Link, width:
 }
 /// Opens one, with nothing on it yet. Something other than [[answer]] can show it, as the `gpu` package does: [[Window.turn]]
 /// draws, and what comes of it is on `ui.canvas`.
-pub fn Window.open<P: Panel>(parent: vst.Parent, link: vst.Link, width: u32, height: u32) -> Option<Window<P>> needs { surface.System } {
+pub fn Window.open<P: Panel + std.Storable>(parent: vst.Parent, link: vst.Link, width: u32, height: u32) -> Option<Window<P>> needs { surface.System } {
     let .Some(s) = move surface.Surface.open(parent, width, height) else { return .None }
     let specs = [link.spec_at(i) for i in 0..link.count()]
     let ui = Ui.new(specs, Panel.size<P>(), s.width(), s.height())
@@ -75,7 +75,7 @@ pub fn Window.close<P>(mut w: Window<P>) needs { surface.System } {
 }
 
 /// Handles what the user did, and shows it if anything changed.
-pub fn Window.tick<P: Panel>(mut w: Window<P>) needs { surface.System } {
+pub fn Window.tick<P: Panel + std.Storable>(mut w: Window<P>) needs { surface.System } {
     let begun = surface.milliseconds()
     if w.turn(false) || w.surface.is_exposed() { w.surface.show(w.ui.canvas.pixels.view_of()); let _ = w.took(begun) }
 }
@@ -88,7 +88,7 @@ pub fn Window.took<P>(mut w: Window<P>, begun: f64) -> f64 needs { surface.Syste
     now - begun
 }
 /// Handles what the user did and draws if anything changed, in shapes or in pixels. Returns whether it drew.
-pub fn Window.turn<P: Panel>(mut w: Window<P>, shapes: bool) -> bool needs { surface.System } {
+pub fn Window.turn<P: Panel + std.Storable>(mut w: Window<P>, shapes: bool) -> bool needs { surface.System } {
     w.ui.beat()
     w.sync()
     w.look()
@@ -147,7 +147,7 @@ priv fn Window.look<P>(mut w: Window<P>) needs { surface.System } {
 }
 
 /// Picks up what moved in the plugin.
-priv fn Window.sync<P: Panel>(mut w: Window<P>) {
+priv fn Window.sync<P: Panel + std.Storable>(mut w: Window<P>) {
     for i in 0..w.ui.normal.len() {
         let x = w.link.normal_at(i)
         if x != w.ui.normal[i] { w.ui.normal[i] = x; w.stale = true }
@@ -183,7 +183,7 @@ priv fn Window.sync<P: Panel>(mut w: Window<P>) {
 }
 
 /// Reads events until there are none, or a button went up or down. Returns whether there may be more.
-priv fn Window.read_events<P: Panel>(mut w: Window<P>) -> bool needs { surface.System } {
+priv fn Window.read_events<P: Panel + std.Storable>(mut w: Window<P>) -> bool needs { surface.System } {
     while w.surface.next() is .Some(e) {
         w.dirty = true
         match e {

@@ -77,7 +77,7 @@
 
 ## 🔪 YOUR FIRST VICTIM
 
-**You will need** a haunted house, [mise](https://mise.jdx.dev), and the Blood compiler, version 0.0.25. Three kinds of house will do:
+**You will need** a haunted house, [mise](https://mise.jdx.dev), and the Blood compiler, version 0.0.26. Three kinds of house will do:
 
 - 🐧 **Linux**, x86-64. Nothing else.
 - 🍎 **macOS 15 or newer**, Apple silicon. And Xcode's command line tools: `xcode-select --install`
@@ -88,7 +88,7 @@ On Linux and macOS, summon the compiler like this:
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh
 less install.sh                    # never invite a stranger in without looking
-sh install.sh --version 0.0.25
+sh install.sh --version 0.0.26
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
@@ -97,7 +97,7 @@ On Windows, like this, in PowerShell 7:
 ```powershell
 irm https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile install.ps1
 Get-Content install.ps1            # strangers knock here too
-pwsh -File install.ps1 -Version 0.0.25
+pwsh -File install.ps1 -Version 0.0.26
 $env:PATH = "$env:LOCALAPPDATA\Programs\Blood\bin;$env:PATH"
 ```
 

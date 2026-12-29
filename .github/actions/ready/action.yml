@@ -1,0 +1,67 @@
+# What a computer needs before it can build plugins and try them: Blood, mise with its clang, a screen, and the validator.
+name: ready
+description: Blood, mise, a screen, the validator, and what clang made before
+inputs:
+  os: { description: "The kind of computer", required: true }
+  part: { description: "Whose objects to keep apart", required: true }
+outputs:
+  objects: { description: "Whether nothing has changed since they were kept", value: "${{ steps.objects.outputs.cache-hit }}" }
+  key: { description: "What to keep them as", value: "${{ steps.objects.outputs.cache-primary-key }}" }
+runs:
+  using: composite
+  steps:
+    # In the background, as it takes half a minute and is needed last. `.github/screen.sh` waits for it.
+    - if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        echo DISPLAY=:99 >> "$GITHUB_ENV"
+        nohup bash .github/screen.sh start > "$RUNNER_TEMP/screen.log" 2>&1 &
+    # What clang made of the same code before, by its content. Everything is still compiled and checked by Blood.
+    - shell: bash
+      run: echo "BLOOD_CACHE_DIR=${RUNNER_TEMP//\\//}/blood" >> "$GITHUB_ENV"
+    - id: objects
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          ${{ env.BLOOD_CACHE_DIR }}/objs
+          ${{ env.BLOOD_CACHE_DIR }}/v1/pkgs
+        key: "blood-${{ inputs.os }}-${{ inputs.part }}-${{ hashFiles('mise.toml', 'workspace.blood') }}-${{ hashFiles('**/*.blood', '**/*.c', 'tasks.toml') }}"
+        restore-keys: "blood-${{ inputs.os }}-${{ inputs.part }}-${{ hashFiles('mise.toml', 'workspace.blood') }}-"
+    - id: validator
+      uses: actions/cache/restore@v4
+      with: { path: .cache/validator/bin, key: "validator-${{ inputs.os }}-${{ hashFiles('scripts/vst3sdk.version') }}" }
+    # They only build the validator.
+    - if: steps.validator.outputs.cache-hit == 'true'
+      shell: bash
+      run: echo "MISE_DISABLE_TOOLS=cmake,ninja" >> "$GITHUB_ENV"
+    - if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        curl -fsSL --retry 5 --retry-all-errors -O https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.sh
+        sh install.sh --version 0.0.26
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+    - if: runner.os != 'Windows'
+      uses: jdx/mise-action@v3
+      with: { cache_key_prefix: "mise-${{ steps.validator.outputs.cache-hit == 'true' && 'compile' || 'all' }}" }
+    # Both at once.
+    - if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $blood = Start-Job { Set-Location $using:PWD
+          Invoke-WebRequest -MaximumRetryCount 5 -RetryIntervalSec 3 https://raw.githubusercontent.com/anomalyco/blood/v0.0.26/tools/install/install.ps1 -OutFile $env:RUNNER_TEMP\install.ps1
+          & "$env:RUNNER_TEMP\install.ps1" -Version 0.0.26 }
+        Invoke-WebRequest -MaximumRetryCount 5 -RetryIntervalSec 3 https://github.com/jdx/mise/releases/download/v2026.12.15/mise-v2026.12.15-windows-x64.zip -OutFile $env:RUNNER_TEMP\mise.zip
+        Expand-Archive $env:RUNNER_TEMP\mise.zip $env:RUNNER_TEMP
+        "$env:RUNNER_TEMP\mise\bin" >> $env:GITHUB_PATH
+        "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+        & "$env:RUNNER_TEMP\mise\bin\mise.exe" trust
+        & "$env:RUNNER_TEMP\mise\bin\mise.exe" install
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        Receive-Job $blood -Wait -ErrorAction Stop
+        if (!(Test-Path "$env:LOCALAPPDATA\Programs\Blood\bin")) { exit 1 }
+    - shell: bash
+      run: mise run validator
+    # Right away, so that a run that fails later doesn't build it again.
+    - if: steps.validator.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with: { path: .cache/validator/bin, key: "validator-${{ inputs.os }}-${{ hashFiles('scripts/vst3sdk.version') }}" }

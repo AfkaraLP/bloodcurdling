@@ -1,11 +1,12 @@
 /// Runs the compiler, on a copy with only the framework and one plugin, so a broken neighbour can't get in the way:
 /// .cache/fuzz has the real thing, and .cache/draft one where the framework skips the fuzzing. The tools that run a plugin
-/// natively (why, params, speed, render, listen, look) use that. They can show what is wrong with a plugin the compiler
-/// refuses, and a change takes a few seconds.
+/// natively (params, speed, render, listen, look) use that. They can show what is wrong with a plugin the compiler
+/// refuses, and a change takes a few seconds. .cache/bare is for the long run and the tests. It skips the fuzzing too, and
+/// nothing in there is for a host or the other tools: that's three quarters of all that clang would have to optimize.
 namespace tool
 
 @derive(Copy, Eq)
-pub enum Copied { Fuzz, Draft }
+pub enum Copied { Fuzz, Draft, Bare }
 
 /// A forgotten derive breaks everything that relies on it, so only the cause is worth reading.
 pub fn missing(text: str) -> Option<str> {
@@ -92,12 +93,23 @@ priv fn how_built(kind: Copied, numbers: Vec<Number>) -> str {
     let yes = kind == .Fuzz
     "/// Written by the tool that `mise run` runs.\nnamespace vst\n\npub const PLAY: bool = $yes\npub const LONG_RUN: bool = $yes\n${table(numbers)}"
 }
+/// The `entry.blood` of a copy that only has to play the plugin. Nothing if that of the plugin has no usual `main`.
+priv fn bare_entry(text: str) -> str {
+    let .Some(main) = find(r"\bstudio\.run(?:_with)?<\s*([\w.]+)\s*,\s*([\w.]+)\s*,", text) else { return "" }
+    let .Some(space) = find(r"(?m)^namespace ([\w.]+)", text) else { return "" }
+    "/// Written by the tool that `mise run` runs.\nnamespace ${space.groups[1]}\n\npub fn main() -> u8 { provide { vst.vst3.Floats } { provide { std.sys.Host } { studio.play<${main.groups[1]}, ${main.groups[2]}>() } } }\n"
+}
+/// Without the marks of what C may call. The compiler keeps all that has one, and everything that needs.
+priv fn unmarked(text: str) -> str { swap(r#"(?m)^(?:@target\([^)]*\) )?@(?:c_fn|export)\("[^"]*"\) ?"#, text, "") }
 /// Copies what changed, and removes what's gone, so the compiler only redoes what it has to. Returns whether anything did.
-priv fn copy_tree(from: str, to: str, told: str, numbers: Vec<Number>) -> bool needs { std.sys.Fs } fails { Stop } {
+/// With an `entry`, it's for a [[Copied.Bare]].
+priv fn copy_tree(from: str, to: str, told: str, numbers: Vec<Number>, entry: str) -> bool needs { std.sys.Fs } fails { Stop } {
     let changed = false
     let keep: Set<str> = []
     for f in files_below(from) {
         let bytes = if f == "src/how_built.blood" && from.ends_with("/vst") { std.bytes.of_str(told) }
+            else if !entry.is_empty() && f == "src/entry.blood" { std.bytes.of_str(entry) }
+            else if !entry.is_empty() && f.ends_with(".blood") && from.ends_with("/vst") { std.bytes.of_str(unmarked(read("$from/$f")?)) }
             else if !numbers.is_empty() && f.ends_with(".blood") { std.bytes.of_str(tabled(read("$from/$f")?, leaf(from), numbers)) }
             else { read_bytes("$from/$f")? }
         if !exists("$to/$f") || read_bytes("$to/$f")? != bytes { write_bytes("$to/$f", bytes)?; changed = true }
@@ -107,7 +119,7 @@ priv fn copy_tree(from: str, to: str, told: str, numbers: Vec<Number>) -> bool n
     changed
 }
 /// The folder of a plugin's copy.
-pub fn Desk.place(d: Desk, name: str, kind: Copied) -> str { "${d.work}/.cache/${if kind == .Fuzz { "fuzz" } else { "draft" }}/$name" }
+pub fn Desk.place(d: Desk, name: str, kind: Copied) -> str { "${d.work}/.cache/${match kind { .Fuzz => "fuzz", .Draft => "draft", .Bare => "bare" }}/$name" }
 /// Brings the copy in `at` up to date. [[lock]] it first, as somebody else may be compiling it.
 pub fn Desk.refresh(d: Desk, at: str, name: str, kind: Copied) needs { std.sys.Fs } fails { Stop } {
     // What only some need isn't there for the others: the compiler would read it every time.
@@ -127,7 +139,8 @@ pub fn Desk.refresh(d: Desk, at: str, name: str, kind: Copied) needs { std.sys.F
     let changed = false
     let numbers: Vec<Number> = if kind == .Draft { d.numbers(at, name)? } else { [] }
     let told = how_built(kind, numbers)
-    for (home, from) in copied { if copy_tree(from, "$at/$home", told, if home == d.home(name) { numbers.clone() } else { [] })? { changed = true } }
+    let entry = if kind == .Bare { bare_entry(std.sys.Fs.read_text("${d.work}/${d.home(name)}/src/entry.blood") ?? "") } else { "" }
+    for (home, from) in copied { if copy_tree(from, "$at/$home", told, if home == d.home(name) { numbers.clone() } else { [] }, if home == d.home(name) || home == "vst" { entry.clone() } else { "" })? { changed = true } }
     // One that moved to the other folder would be there twice.
     for h in HOMES { for there in folders("$at/$h") {
         if !copied.any({ c => c.0 == "$h/$there" }) { let _ = try std.sys.Fs.remove_tree("$at/$h/$there"); changed = true }
@@ -144,7 +157,7 @@ pub fn Desk.refresh(d: Desk, at: str, name: str, kind: Copied) needs { std.sys.F
 /// Forgets the copies of plugins that are gone, and what the compiler keeps of them: a hundred megabytes and more for each.
 pub fn Desk.tidy(d: Desk) needs { std.sys.Fs } {
     let there = d.plugins()
-    for kind in ["fuzz", "draft"] {
+    for kind in ["fuzz", "draft", "bare"] {
         for name in folders("${d.work}/.cache/$kind") {
             if name != "framework" && !there.contains(name) { let _ = try std.sys.Fs.remove_tree("${d.work}/.cache/$kind/$name") }
         }
@@ -194,6 +207,11 @@ test "as many clangs as there are cores, if there is memory" {
     let four = "processor\t: 0\nmodel name\t: x\n\nprocessor\t: 1\n\nprocessor\t: 2\n\nprocessor\t: 3\n"
     assert jobs_for(four, "MemTotal: 9 kB\nMemAvailable:   4500000 kB\n") == 4 && jobs_for(four, "MemAvailable: 1600000 kB") == 3
     assert jobs_for(four, "MemAvailable: 1000 kB") == 1 && jobs_for(four, "") == 2 && jobs_for("", "MemAvailable: 4500000 kB") == 1
+}
+test "a bare copy has only what plays the plugin" {
+    assert bare_entry("/// x\nnamespace a_b\npub fn main() -> u8 { studio.run_with<Bell, Params, Face>({ c => gpu.picture(c) }) }").contains("studio.play<Bell, Params>()")
+    assert bare_entry("namespace a\npub fn main() -> u8 { 0 }").is_empty() && bare_entry("").is_empty()
+    assert unmarked("@target(os: \"windows\") @c_fn(\"a\") pub fn a() {}\n    @target(os: \"macos\") fn b() = \"b\"\n@export(\"c\") pub fn c() {}") == "pub fn a() {}\n    @target(os: \"macos\") fn b() = \"b\"\npub fn c() {}"
 }
 test "a forgotten derive is named" {
     assert missing("x unbound_name: Gain_FUZZED y") == .Some("`entry.blood` plays a plugin called `Gain`. If yours has another name, call it that. If not, it needs `@derive(vst.Fuzz)` above it.")

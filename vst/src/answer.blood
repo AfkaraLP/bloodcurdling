@@ -106,7 +106,7 @@ pub fn answer<T: Plugin<P> + Fuzz + std.Portable + std.Storable, P: Params + std
 
 /// Plays a moment of silence, to see what the meters say. An editor can be open before the host
 /// plays anything, and a meter in decibels at 0 would look full.
-priv fn resting<T: Plugin<P> + Fuzz, P: Params>() -> Vec<f32> {
+priv fn resting<T: Plugin<P> + Fuzz + std.Storable, P: Params>() -> Vec<f32> {
     let setup = Setup { rate: 48000.0, max_frames: 64, channels: 2 }
     let specs = Params.specs<P>()
     let e = Engine.start<T, P>(setup, [s.normal(s.default) for s in specs])

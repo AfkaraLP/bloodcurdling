@@ -44,12 +44,22 @@ priv fn on<P: panel.Panel + std.Storable>(view: u64, step: Step) needs { Wgpu, s
     std.hot.box_put<Box<Window<P>>>(view, move boxed)
     if step is .Close { std.hot.box_drop<Box<Window<P>>>(view) }
 }
-priv fn Window.tick<P: panel.Panel>(mut w: Window<P>) needs { Wgpu, surface.System, std.Unsafe } {
+/// For how many milliseconds programs are made ready for a processor that plays a graphics card.
+priv const PATIENCE: f64 = 2000.0
+priv fn Window.tick<P: panel.Panel + std.Storable>(mut w: Window<P>) needs { Wgpu, surface.System, std.Unsafe } {
     let .Some(r) = std.mem.replace(mut w.renderer, .None) else { w.inner.tick(); return }
     let begun = surface.milliseconds()
     if w.inner.turn(true) || w.inner.surface.is_exposed() { w.unseen = true }
     // Drawing for a window that can't be seen would hold the host up on a Mac. It's shown when it can be.
     if w.unseen && w.inner.surface.is_visible() {
+        // Direct3D takes seconds for a large program. Playing it all on the processor would be too slow to look at after that.
+        loop {
+            let since = surface.milliseconds()
+            let size = r.ready_one(w.inner.ui.canvas)
+            if size == 0 { break }
+            say_ready(size, surface.milliseconds() - since)
+            if r.is_processor() && surface.milliseconds() - begun > PATIENCE { r.close(); say_slow(); w.inner.tick(); return }
+        }
         let went = r.show(w.inner.ui.canvas)
         if went is .Broken { r.close(); w.inner.tick(); return }
         // One that came too early is shown the next time.

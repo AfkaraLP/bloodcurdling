@@ -1,6 +1,6 @@
 # What `mise run validate` and `mise run test` do, on every system: the framework, the examples, and a
 # synth and an effect as `mise run new` makes them. Then every system plays what `mise run export` made on each of them.
-# It's in three parts that run side by side: the first has the framework and the exports, and the others share the rest.
+# All of it runs side by side: what is exported, and three parts that share the rest. What they need is in `actions/ready`.
 name: ci
 # Only for what differs between systems. The rest is tried where it's written, and `gh workflow run ci` asks for a run.
 on:
@@ -19,6 +19,8 @@ on:
       - "scripts/**"
       - "tasks.toml"
       - "mise.toml"
+      - "workspace.blood"
+      - ".github/**"
   pull_request: { paths: *differs }
   workflow_dispatch:
 permissions: { contents: read }
@@ -34,67 +36,18 @@ jobs:
     defaults: { run: { shell: bash } }
     steps:
       - uses: actions/checkout@v5
-      - name: Blood, on Linux and macOS
-        if: runner.os != 'Windows'
-        run: |
-          curl -fsSL --retry 5 --retry-all-errors -O https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh
-          sh install.sh --version 0.0.25
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - name: Blood, on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Invoke-WebRequest -MaximumRetryCount 5 -RetryIntervalSec 3 https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1 -OutFile install.ps1
-          ./install.ps1 -Version 0.0.25
-          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
-      # What clang made of the same code before, by its content. Everything is still compiled and checked by Blood.
-      - run: echo "BLOOD_CACHE_DIR=${RUNNER_TEMP//\\//}/blood" >> "$GITHUB_ENV"
-      - id: objects
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ${{ env.BLOOD_CACHE_DIR }}/objs
-            ${{ env.BLOOD_CACHE_DIR }}/v1/pkgs
-          key: "blood-${{ matrix.os }}-${{ matrix.part }}-${{ hashFiles('mise.toml', 'workspace.blood') }}-${{ hashFiles('**/*.blood', '**/*.c', 'tasks.toml') }}"
-          restore-keys: "blood-${{ matrix.os }}-${{ matrix.part }}-${{ hashFiles('mise.toml', 'workspace.blood') }}-"
-      - uses: jdx/mise-action@v3
-        if: runner.os != 'Windows'
-      - name: mise, on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Invoke-WebRequest -MaximumRetryCount 5 -RetryIntervalSec 3 https://github.com/jdx/mise/releases/download/v2026.12.15/mise-v2026.12.15-windows-x64.zip -OutFile $env:RUNNER_TEMP\mise.zip
-          Expand-Archive $env:RUNNER_TEMP\mise.zip $env:RUNNER_TEMP
-          "$env:RUNNER_TEMP\mise\bin" >> $env:GITHUB_PATH
-          & "$env:RUNNER_TEMP\mise\bin\mise.exe" trust
-          & "$env:RUNNER_TEMP\mise\bin\mise.exe" install
-      - name: A screen, on Linux
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update -q && sudo apt-get install -qy xvfb libx11-6 libxcomposite1 libxcb1 mesa-vulkan-drivers
-          Xvfb :99 -screen 0 1280x1024x24 +extension Composite -noreset &
-          echo DISPLAY=:99 >> "$GITHUB_ENV"
-      # Saved right away, so that a run that fails later doesn't build it again.
-      - id: validator
-        uses: actions/cache/restore@v4
-        with: { path: .cache/validator/bin, key: "validator-${{ matrix.os }}-${{ hashFiles('scripts/vst3sdk.version') }}" }
       - id: ready
-        run: mise run validator
-      - uses: actions/cache/save@v4
-        if: steps.validator.outputs.cache-hit != 'true'
-        with: { path: .cache/validator/bin, key: "validator-${{ matrix.os }}-${{ hashFiles('scripts/vst3sdk.version') }}" }
+        uses: ./.github/actions/ready
+        with: { os: "${{ matrix.os }}", part: "${{ matrix.part }}" }
       - name: Which plugins
         run: |
-          first="beep echo ectoplasm"  # what is rendered and exported below
-          if [ $PART = 1 ]; then names=$first; else
-            names=$(for p in examples/*/package.blood; do basename "$(dirname "$p")"; done | grep -vxF "$(echo $first | tr ' ' '\n')" | awk "NR % 2 == $PART % 2" | xargs)
-          fi
-          if [ $PART = 3 ]; then mise run new my_synth instrument && mise run new my_effect effect gpu && names="$names my_synth my_effect"; fi
+          names=$(for p in examples/*/package.blood; do basename "$(dirname "$p")"; done | grep -vxE "$EXPORTED" | awk "NR % 3 == $PART % 3" | xargs)
+          if [ $PART = 2 ]; then mise run new my_synth instrument && mise run new my_effect effect gpu && names="$names my_synth my_effect"; fi
           echo "$names" && [ -n "$names" ] && echo "PLUGINS=$names" >> "$GITHUB_ENV"
-        env: { PART: "${{ matrix.part }}" }
-      - run: mise run validate $PLUGINS
+        env: { PART: "${{ matrix.part }}", EXPORTED: "beep|echo|ectoplasm" }
+      - run: bash .github/screen.sh && mise run validate $PLUGINS
         if: "!cancelled() && steps.ready.outcome == 'success'"
-      - run: mise run test ${{ matrix.part == 1 && 'framework' || '' }} $PLUGINS
+      - run: mise run test ${{ matrix.part == 2 && 'framework' || '' }} $PLUGINS
         if: "!cancelled() && steps.ready.outcome == 'success'"
       # It would look the same without.
       - name: The graphics card draws, or what plays one here
@@ -102,7 +55,42 @@ jobs:
           mise x python@3.14.11 -- python scripts/host.py build/MyEffect.vst3 --both 2>&1 | tee said.txt
           grep "gpu: .* draws, through" said.txt
         env: { PYTHONUTF8: "1" }
-        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 3"
+        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 2"
+      - uses: actions/upload-artifact@v4
+        if: "!cancelled()"
+        with: { name: "windows-of-the-plugins-${{ matrix.os }}-${{ matrix.part }}", path: "build/*.png", retention-days: 7 }
+      # Also after a failure, as what did compile is as good. Without what is only for this checkout, and what is old.
+      - run: rm -rf "$BLOOD_CACHE_DIR/v1/ws" && blood cache prune --max-gb 1
+        if: "!cancelled() && steps.ready.outcome == 'success' && steps.ready.outputs.objects != 'true'"
+      - uses: actions/cache/save@v4
+        if: "!cancelled() && steps.ready.outcome == 'success' && steps.ready.outputs.objects != 'true'"
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}/objs
+            ${{ env.BLOOD_CACHE_DIR }}/v1/pkgs
+          key: "${{ steps.ready.outputs.key }}"
+
+  # The three that are rendered and exported.
+  exports:
+    strategy:
+      fail-fast: false
+      matrix: { os: [ubuntu-24.04, macos-15, windows-2025] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v5
+      - id: ready
+        uses: ./.github/actions/ready
+        with: { os: "${{ matrix.os }}", part: exports }
+      # First, as the other computers wait for it.
+      - run: mise run export beep ectoplasm
+      - uses: actions/upload-artifact@v4
+        with: { name: "exported-on-${{ matrix.os }}", path: build/export, retention-days: 7 }
+      - run: bash .github/screen.sh && mise run validate beep echo ectoplasm
+        if: "!cancelled() && steps.ready.outcome == 'success'"
+      - run: mise run test beep echo ectoplasm
+        if: "!cancelled() && steps.ready.outcome == 'success'"
       # Writes into a compiled program, which each system has its own rules for.
       - run: |
           mise run render beep real.wav notes=C3:1 "Release=700 ms"
@@ -110,28 +98,23 @@ jobs:
           grep "0.[01] dB apart" said.txt
           mise run render echo click "Feedback=0 %" "LONGEST=0.1|2" | tee said.txt
           [ "$(grep -c "^0.1 .* 0.1 s |" said.txt)" = 1 ]
-        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 1"
+        if: "!cancelled() && steps.ready.outcome == 'success'"
       - uses: actions/upload-artifact@v4
         if: "!cancelled()"
-        with: { name: "windows-of-the-plugins-${{ matrix.os }}-${{ matrix.part }}", path: "build/*.png", retention-days: 7 }
-      - run: mise run export beep ectoplasm
-        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 1"
-      - uses: actions/upload-artifact@v4
-        if: "!cancelled() && matrix.part == 1"
-        with: { name: "exported-on-${{ matrix.os }}", path: build/export, retention-days: 7 }
+        with: { name: "windows-of-the-plugins-${{ matrix.os }}-exports", path: "build/*.png", retention-days: 7 }
       # Also after a failure, as what did compile is as good. Without what is only for this checkout, and what is old.
       - run: rm -rf "$BLOOD_CACHE_DIR/v1/ws" && blood cache prune --max-gb 1
-        if: "!cancelled() && steps.objects.outputs.cache-hit != 'true'"
+        if: "!cancelled() && steps.ready.outcome == 'success' && steps.ready.outputs.objects != 'true'"
       - uses: actions/cache/save@v4
-        if: "!cancelled() && steps.objects.outputs.cache-hit != 'true'"
+        if: "!cancelled() && steps.ready.outcome == 'success' && steps.ready.outputs.objects != 'true'"
         with:
           path: |
             ${{ env.BLOOD_CACHE_DIR }}/objs
             ${{ env.BLOOD_CACHE_DIR }}/v1/pkgs
-          key: "${{ steps.objects.outputs.cache-primary-key }}"
+          key: "${{ steps.ready.outputs.key }}"
 
   exported:
-    needs: plugins
+    needs: exports
     if: "!cancelled()"
     strategy:
       fail-fast: false
@@ -146,12 +129,11 @@ jobs:
         with: { path: .cache/validator/bin, key: "validator-${{ matrix.os }}-${{ hashFiles('scripts/vst3sdk.version') }}", fail-on-cache-miss: true }
       - uses: actions/download-artifact@v4
         with: { pattern: "exported-on-*", path: exported }
-      - name: A screen, on Linux
-        if: runner.os == 'Linux'
+      - if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -q && sudo apt-get install -qy xvfb libx11-6 libxcomposite1 libxcb1 mesa-vulkan-drivers
-          Xvfb :99 -screen 0 1280x1024x24 +extension Composite -noreset &
           echo DISPLAY=:99 >> "$GITHUB_ENV"
+          nohup bash .github/screen.sh start > "$RUNNER_TEMP/screen.log" 2>&1 &
+          bash .github/screen.sh
       - run: |
           validator=$(find .cache/validator/bin -name validator -o -name validator.exe | head -1)
           bad=0; played=0

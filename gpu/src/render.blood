@@ -433,6 +433,18 @@ priv fn Renderer.prepare(mut r: Renderer, source: str) -> u64 needs { Wgpu, std.
     }
     k
 }
+/// Gets the next program of the panel ready that isn't yet, and returns how long it is. 0 if all are.
+pub fn Renderer.ready_one(mut r: Renderer, c: panel.Canvas) -> u64 needs { Wgpu, std.Unsafe } {
+    for source in c.tape().sources {
+        if (for l in r.loaded { if l.source == source { break true } } else { false }) { continue }
+        let next = source.clone()
+        r.compile_look(next)
+        return next.len()
+    }
+    0
+}
+/// How long that took, for whoever set `BLOOD_GPU=say`.
+pub fn say_ready(size: u64, took: f64) needs { Wgpu, std.Unsafe } { if wish() == "say" { say("gpu: a program of $size characters is ready after ${took.to_u64()} ms\n") } }
 priv fn Renderer.compile_look(mut r: Renderer, source: str) needs { Wgpu, std.Unsafe } {
     let l = Loaded { source: source.clone(), works: false, line: Pipeline { raw: 0 }, group: Group { raw: 0 }, tied: 0 }
     try {
