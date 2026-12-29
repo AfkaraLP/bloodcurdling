@@ -41,7 +41,8 @@ jobs:
         if: "!cancelled() && steps.ready.outcome == 'success' && steps.ready.outputs.kept != 'true'"
         with: { path: "${{ steps.ready.outputs.paths }}", key: "${{ steps.ready.outputs.key }}" }
 
-  # Blood proves types and effects, and plays each for a while. That's the same on every system.
+  # Blood proves types and effects, and plays each for a moment, except what is marked `huge`. That's the same on every
+  # system. Their own tests take minutes, so those are in `full`.
   examples:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
