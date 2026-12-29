@@ -257,11 +257,13 @@ priv fn Renderer.grown(r: Renderer, s: Store, bytes: u64) -> Store needs { Wgpu 
     Wgpu.release(r.f.drop_buffer, s.buffer.raw)
     r.store(s.usage, std.num.max(bytes, s.room * 2))
 }
+/// What came of a frame: it's on the screen, the window had no room for it yet, or the card is of no use any more.
+@derive(Copy) pub enum Went { Shown, Later, Broken }
 
-/// Shows what is on the tape. Returns false if the card can't any more: then [[Renderer.close]] it.
-pub fn Renderer.show(mut r: Renderer, c: panel.Canvas) -> bool needs { Wgpu, std.Unsafe } {
+/// Shows what is on the tape. If the card is `.Broken`, [[Renderer.close]] it.
+pub fn Renderer.show(mut r: Renderer, c: panel.Canvas) -> Went needs { Wgpu, std.Unsafe } {
     let (width, height) = (c.width.to_u32(), c.height.to_u32())
-    if width == 0 || height == 0 { return true }
+    if width == 0 || height == 0 { return .Shown }
     r.desk.wipe()
     let changed = width != r.width || height != r.height
     if changed { r.fit(width, height) }
@@ -275,7 +277,7 @@ pub fn Renderer.show(mut r: Renderer, c: panel.Canvas) -> bool needs { Wgpu, std
         r.fit(width, height)
         next = NextTexture {}
         Wgpu.next_texture(r.f.next_texture, r.shown, mut next)
-        if next.status > 2 || next.texture.raw == 0 { return next.status < 5 && !r.desk.failed() }
+        if next.status > 2 || next.texture.raw == 0 { return if next.status < 5 && !r.desk.failed() { .Later } else { .Broken } }
     }
     let e = Wgpu.create_encoder(r.f.create_encoder, r.device, 0)
     let same = if changed { 0 } else { in_common(r.last, t) }
@@ -285,7 +287,7 @@ pub fn Renderer.show(mut r: Renderer, c: panel.Canvas) -> bool needs { Wgpu, std
     if same < t.turns.len() || same < r.last.turns.len() { r.last = t.clone_of() }
     let _ = Wgpu.present(r.f.present, r.shown)
     Wgpu.release(r.f.drop_texture, next.texture.raw)
-    !r.desk.failed()
+    if r.desk.failed() { .Broken } else { .Shown }
 }
 /// Draws the tape on a texture, in commands that are still to be sent. The first of them are in a picture already.
 priv fn Renderer.paint_on(mut r: Renderer, e: Encoder, texture: Texture, t: panel.Tape) needs { Wgpu, std.Unsafe } {

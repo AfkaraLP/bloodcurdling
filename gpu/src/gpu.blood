@@ -50,9 +50,10 @@ priv fn Window.tick<P: panel.Panel>(mut w: Window<P>) needs { Wgpu, surface.Syst
     if w.inner.turn(true) || w.inner.surface.is_exposed() { w.unseen = true }
     // Drawing for a window that can't be seen would hold the host up on a Mac. It's shown when it can be.
     if w.unseen && w.inner.surface.is_visible() {
-        if !r.show(w.inner.ui.canvas) { r.close(); w.inner.tick(); return }
-        w.unseen = false
-        w.inner.surface.was_shown()
+        let went = r.show(w.inner.ui.canvas)
+        if went is .Broken { r.close(); w.inner.tick(); return }
+        // One that came too early is shown the next time.
+        if went is .Shown { w.unseen = false; w.inner.surface.was_shown() }
         // The first one also gets the programs ready.
         w.slow = if w.inner.took(begun) > 40.0 { w.slow + 1 } else { 0 }
         if w.slow > 3 && r.is_processor() { r.close(); say_slow(); w.inner.tick(); return }
